@@ -20,6 +20,7 @@ import type { SafeLogger } from './logging.js'
 import { harnessSessionGeneration } from './harness-version.js'
 import { RemoteHarnessApiProxy } from './remote-api-proxy.js'
 import { RemoteTypertGateway } from './remote-typert-gateway.js'
+import { MergedHarnessTarget } from './merged-harness.js'
 import {
   codexProjectWorkspaceId,
   CodexVirtualHarness,
@@ -770,7 +771,17 @@ export class ClientModeRuntime {
   private selectRemoteTarget(remote: ConnectedRemote, transport = this.selectHarnessRemoteTransport(remote)): void {
     const target = { deviceId: remote.target.deviceId, name: remote.target.name }
     if (transport === 'remoteGateway') {
-      this.gatewaySwitch.selectRemote(this.remoteTypertGateway(remote), undefined, target)
+      // Fork S1: present local + remote hosts as ONE merged workspace list.
+      // Remote entries carry `remote:<deviceId>:` id tags and a [远端] title
+      // marker; every call is routed by id ownership. Local entries stay raw,
+      // so local workspaces/sessions run on this machine even while the UI is
+      // connected to the remote host.
+      const merged = new MergedHarnessTarget(
+        this.remoteTypertGateway(remote),
+        this.gatewaySwitch.local(),
+        remote.target.deviceId,
+      )
+      this.gatewaySwitch.selectRemote(merged, undefined, target)
       return
     }
     this.proxySwitch?.selectRemote(new RemoteHarnessApiProxy(remote.client, remote.harnessVersion).api, target)

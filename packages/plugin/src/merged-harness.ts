@@ -1,0 +1,353 @@
+/**
+ * MergedHarnessTarget — fork slice S1: one gateway target presenting the LOCAL
+ * host and the REMOTE host as a single merged workspace projection.
+ *
+ * Model:
+ *   - Local ids stay raw; remote ids are tagged `remote:<deviceId>:<id>` at the
+ *     boundary (same convention spirit as the upstream codex: prefix).
+ *   - Every inbound UI call is routed by ownership of the ids it carries:
+ *     tagged -> remote carrier (tag stripped), untagged -> local in-process
+ *     gateway. Unknown/id-less calls default to REMOTE, preserving today's
+ *     remote-mode behavior.
+ *   - `workspace/follow` is synthesized: one merged baseline (local items +
+ *     tagged remote items titled `[远端] …`), then both increment streams
+ *     forwarded; registry-global arrays (order/archived/pinned) are merged
+ *     because the native client treats them as full replacements.
+ *
+ * Slice S1 limitations (documented, fixed in S2):
+ *   - `$events` forwards REMOTE only, so live sidebar activity for LOCAL
+ *     sessions does not update until reload. Chat itself uses session/follow,
+ *     which is prefix-routed and fully works for both sides.
+ *   - Legacy apiProxy transport is not merged (remoteGateway/Typert only).
+ */
+
+import type {
+  LocalTypertGateway,
+  RemoteTypertGatewayTarget,
+  TypertGatewayRequest,
+  TypertRpcResult,
+} from './typert-gateway-contract.js'
+
+const TAG = 'remote:'
+export const REMOTE_TITLE_MARKER = '[远端] '
+
+// ---------------------------------------------------------------------------
+// Id tagging (pure, unit-tested)
+// ---------------------------------------------------------------------------
+
+export function tagId(deviceId: string, id: string): string {
+  return id.startsWith(TAG) ? id : `${TAG}${deviceId}:${id}`
+}
+
+export interface ParsedId {
+  readonly remote: boolean
+  readonly raw: string
+}
+
+export function parseId(deviceId: string, id: string): ParsedId {
+  const prefix = `${TAG}${deviceId}:`
+  return id.startsWith(prefix) ? { remote: true, raw: id.slice(prefix.length) } : { remote: false, raw: id }
+}
+
+export function isTagged(id: unknown): id is string {
+  return typeof id === 'string' && id.startsWith(TAG)
+}
+
+/** Keys whose string values are workspace/session ids. */
+const ID_KEYS = new Set(['workspaceId', 'sessionId'])
+/** Keys whose values are arrays of workspace/session ids. */
+const ID_LIST_KEYS = new Set(['sessionIds', 'workspaceIds', 'archivedSessionIds', 'pinnedSessionIds'])
+
+/**
+ * Deep-copy `value`, applying `mapId` to every id-shaped leaf. Depth-capped and
+ * string-opaque: message/content payloads are never id keys, so they pass
+ * through untouched. Used both directions (strip outbound, tag inbound).
+ */
+export function rewriteIds(value: unknown, mapId: (id: string) => string, depth = 0): unknown {
+  if (depth > 14 || value === null || typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.map((v) => rewriteIds(v, mapId, depth + 1))
+  const out: Record<string, unknown> = {}
+  for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+    if (ID_KEYS.has(key) && typeof v === 'string') out[key] = mapId(v)
+    else if (ID_LIST_KEYS.has(key) && Array.isArray(v)) out[key] = v.map((x) => (typeof x === 'string' ? mapId(x) : x))
+    else out[key] = rewriteIds(v, mapId, depth + 1)
+  }
+  return out
+}
+
+// ---------------------------------------------------------------------------
+// workspace/follow frame merging (pure, unit-tested)
+// ---------------------------------------------------------------------------
+
+interface WorkspaceViewLike {
+  workspaceId: string
+  title?: string
+  sessionIds?: readonly string[]
+  [k: string]: unknown
+}
+
+function tagView(deviceId: string, view: WorkspaceViewLike): WorkspaceViewLike {
+  return {
+    ...view,
+    workspaceId: tagId(deviceId, view.workspaceId),
+    title: view.title && view.title.startsWith(REMOTE_TITLE_MARKER) ? view.title : `${REMOTE_TITLE_MARKER}${view.title ?? ''}`,
+    sessionIds: (view.sessionIds ?? []).map((s) => tagId(deviceId, s)),
+  }
+}
+
+function tagList(deviceId: string, list: readonly string[] | undefined): string[] {
+  return (list ?? []).map((s) => tagId(deviceId, s))
+}
+
+/**
+ * Registry-global arrays arrive as FULL replacements from each side. The native
+ * client replaces its whole array on each frame, so the merged stream must emit
+ * the union: this side's fresh array (tagged if remote) concatenated with the
+ * other side's last known array.
+ */
+export class MergedArrayState {
+  local: string[] = []
+  remote: string[] = []
+  constructor(private readonly deviceId: string) {}
+  setLocal(values: readonly string[]): string[] {
+    this.local = [...values]
+    return [...this.local, ...this.remote]
+  }
+  setRemote(values: readonly string[]): string[] {
+    this.remote = tagList(this.deviceId, values)
+    return [...this.local, ...this.remote]
+  }
+}
+
+export function mergeBaseline(deviceId: string, local: any, remote: any): any {
+  return {
+    type: 'baseline',
+    value: {
+      items: [...(local?.items ?? []), ...(remote?.items ?? []).map((v: WorkspaceViewLike) => tagView(deviceId, v))],
+      archivedSessionIds: [...(local?.archivedSessionIds ?? []), ...tagList(deviceId, remote?.archivedSessionIds)],
+      pinnedSessionIds: [...(local?.pinnedSessionIds ?? []), ...tagList(deviceId, remote?.pinnedSessionIds)],
+    },
+  }
+}
+
+/** Re-tag one remote increment frame; returns null when the frame is merged elsewhere. */
+export function retagIncrement(deviceId: string, frame: any): any {
+  switch (frame?.type) {
+    case 'upsert':
+      return { type: 'upsert', workspace: tagView(deviceId, frame.workspace) }
+    case 'remove':
+      return { type: 'remove', workspaceId: tagId(deviceId, frame.workspaceId) }
+    default:
+      return frame
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal signal-aware frame queue (self-contained; upstream's is private)
+// ---------------------------------------------------------------------------
+
+class FrameQueue {
+  private items: unknown[] = []
+  private waiter: ((v: void) => void) | null = null
+  private closed = false
+  push(frame: unknown): void {
+    if (this.closed) return
+    this.items.push(frame)
+    this.waiter?.()
+    this.waiter = null
+  }
+  close(): void {
+    this.closed = true
+    this.waiter?.()
+    this.waiter = null
+  }
+  async *iterate(): AsyncGenerator<unknown> {
+    while (true) {
+      if (this.items.length > 0) {
+        yield this.items.shift()
+        continue
+      }
+      if (this.closed) return
+      await new Promise<void>((resolve) => { this.waiter = resolve })
+    }
+  }
+}
+
+async function firstFrame(it: AsyncIterator<unknown>): Promise<any> {
+  const r = await it.next()
+  if (r.done) throw new Error('workspace/follow closed before baseline')
+  return r.value
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint routing tables
+// ---------------------------------------------------------------------------
+
+/** Routed by args.request.workspaceId (untagged/create -> local for create). */
+const WORKSPACE_SCOPED = new Set([
+  'workspace/rename', 'workspace/delete', 'workspace/insertBefore',
+  'workspace/insertSessionBefore', 'workspace/archiveSession', 'workspace/unarchiveSession',
+  'workspace/pinSession', 'workspace/unpinSession',
+])
+/** Routed by args.request.sessionId. */
+const SESSION_SCOPED = new Set([
+  'session/prompt', 'session/cancel', 'session/history', 'session/page', 'session/fork',
+  'session/rename', 'session/attachment', 'session/updateQueue', 'session/delete',
+  'session/modelCatalog', 'session/systemPrompt',
+])
+/** Both-sides merge (unary lists). */
+const MERGE_LISTS = new Set(['workspace/list', 'session/list', 'session/search'])
+
+function requestArg(payload: unknown): Record<string, any> {
+  const args = (payload as any)?.args
+  const req = args?.request ?? args
+  return (req && typeof req === 'object' ? req : {}) as Record<string, any>
+}
+
+// ---------------------------------------------------------------------------
+// The merged target
+// ---------------------------------------------------------------------------
+
+export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
+  constructor(
+    private readonly remote: RemoteTypertGatewayTarget,
+    private readonly local: LocalTypertGateway,
+    readonly deviceId: string,
+  ) {}
+
+  private strip = (id: string): string => parseId(this.deviceId, id).raw
+  private stripPayload = (payload: unknown): unknown => rewriteIds(payload, (s) => (isTagged(s) ? this.strip(s) : s))
+  private tagPayload = (value: unknown): unknown => rewriteIds(value, (s) => tagId(this.deviceId, s))
+
+  /** Which carrier owns this call: 'local' | 'remote' | 'both'. */
+  private route(endpoint: string, payload: unknown): 'local' | 'remote' | 'both' {
+    const req = requestArg(payload)
+    if (endpoint === 'workspace/follow') return 'both'
+    if (MERGE_LISTS.has(endpoint)) return 'both'
+    if (endpoint === 'workspace/create' || endpoint === 'workspace/initializeDefault') return 'local'
+    if (endpoint === 'session/create') {
+      const ws = req.workspaceId
+      if (isTagged(ws)) return 'remote'
+      const sid = req.sessionId
+      if (isTagged(sid)) return 'remote'
+      return 'local'
+    }
+    if (WORKSPACE_SCOPED.has(endpoint)) {
+      const ws = req.workspaceId
+      const sid = req.sessionId
+      return isTagged(ws) || isTagged(sid) ? 'remote' : 'local'
+    }
+    if (SESSION_SCOPED.has(endpoint) || endpoint === 'session/follow') {
+      const sid = req.sessionId ?? req.address?.sessionId
+      return isTagged(sid) ? 'remote' : 'local'
+    }
+    return 'remote'
+  }
+
+  async dispatch(endpoint: string, payload: unknown, signal: AbortSignal): Promise<TypertRpcResult> {
+    const owner = this.route(endpoint, payload)
+    if (owner === 'both') return this.dispatchMergedList(endpoint, payload, signal)
+    if (owner === 'local') return this.local.dispatch(endpoint, payload, signal)
+    const result = await this.remote.dispatch(endpoint, this.stripPayload(payload), signal)
+    return result.ok ? { ok: true, value: this.tagPayload(result.value) } : result
+  }
+
+  private async dispatchMergedList(endpoint: string, payload: unknown, signal: AbortSignal): Promise<TypertRpcResult> {
+    const [l, r] = await Promise.all([
+      this.local.dispatch(endpoint, payload, signal),
+      this.remote.dispatch(endpoint, this.stripPayload(payload), signal).catch((e) => ({ ok: false as const, error: { code: 'remote-unavailable', message: String(e?.message ?? e), details: {} } })),
+    ])
+    if (!r.ok && !l.ok) return l
+    const lv: any = l.ok ? l.value : { items: [] }
+    const rv: any = r.ok ? this.tagPayload(r.value) : { items: [] }
+    const mergeArray = (key: string): unknown[] => [...(Array.isArray(lv?.[key]) ? lv[key] : []), ...(Array.isArray(rv?.[key]) ? rv[key] : [])]
+    const value: Record<string, unknown> = { ...(l.ok ? lv : {}), ...(r.ok ? rv : {}) }
+    for (const key of ['items', 'workspaces', 'sessions']) {
+      if (Array.isArray(lv?.[key]) || Array.isArray(rv?.[key])) value[key] = mergeArray(key)
+    }
+    if (typeof rv?.hasMore === 'boolean' && typeof lv?.hasMore === 'boolean') value.hasMore = lv.hasMore || rv.hasMore
+    return { ok: true, value }
+  }
+
+  async open(endpoint: string, payload: unknown, signal: AbortSignal): Promise<AsyncIterable<unknown>> {
+    if (endpoint === 'workspace/follow') return this.mergedWorkspaceFollow(signal)
+    const owner = this.route(endpoint, payload)
+    if (owner === 'local') return this.local.open(endpoint, payload, signal)
+    return this.remote.open(endpoint, this.stripPayload(payload), signal)
+  }
+
+  async invoke(request: TypertGatewayRequest): Promise<unknown> {
+    const endpoint = `${request.namespace}/${request.method}`
+    const owner = this.route(endpoint, { args: request.args })
+    if (owner === 'local') return this.local.invoke(request)
+    const stripped = { ...request, args: this.stripPayload(request.args) as Readonly<Record<string, unknown>> }
+    return this.tagPayload(await this.remote.invoke(stripped))
+  }
+
+  private async mergedWorkspaceFollow(signal: AbortSignal): Promise<AsyncIterable<unknown>> {
+    const [localStream, remoteStream] = await Promise.all([
+      this.local.open('workspace/follow', {}, signal),
+      this.remote.open('workspace/follow', {}, signal),
+    ])
+    const localIt = localStream[Symbol.asyncIterator]()
+    const remoteIt = remoteStream[Symbol.asyncIterator]()
+    const lb = await firstFrame(localIt)
+    const rb = await firstFrame(remoteIt)
+
+    const queue = new FrameQueue()
+    const order = new MergedArrayState(this.deviceId)
+    const archived = new MergedArrayState(this.deviceId)
+    const pinned = new MergedArrayState(this.deviceId)
+
+    // Seed the union state from both baselines so the first increment from
+    // either side already merges against the other side's full array.
+    order.local = (lb?.value?.items ?? []).map((v: WorkspaceViewLike) => v.workspaceId)
+    order.remote = tagList(this.deviceId, (rb?.value?.items ?? []).map((v: WorkspaceViewLike) => v.workspaceId))
+    archived.local = [...(lb?.value?.archivedSessionIds ?? [])]
+    archived.remote = tagList(this.deviceId, rb?.value?.archivedSessionIds)
+    pinned.local = [...(lb?.value?.pinnedSessionIds ?? [])]
+    pinned.remote = tagList(this.deviceId, rb?.value?.pinnedSessionIds)
+
+    queue.push(mergeBaseline(this.deviceId, lb?.value, rb?.value))
+
+    let activePumps = 2
+    const pump = async (it: AsyncIterator<unknown>, remoteSide: boolean): Promise<void> => {
+      try {
+        while (!signal.aborted) {
+          const r = await it.next()
+          if (r.done) break
+          const frame: any = r.value
+          if (frame?.type === 'order') {
+            const ids = remoteSide ? order.setRemote(frame.workspaceIds ?? []) : order.setLocal(frame.workspaceIds ?? [])
+            queue.push({ type: 'order', workspaceIds: ids })
+          } else if (frame?.type === 'archived') {
+            const ids = remoteSide ? archived.setRemote(frame.archivedSessionIds ?? []) : archived.setLocal(frame.archivedSessionIds ?? [])
+            queue.push({ type: 'archived', archivedSessionIds: ids })
+          } else if (frame?.type === 'pinned') {
+            const ids = remoteSide ? pinned.setRemote(frame.pinnedSessionIds ?? []) : pinned.setLocal(frame.pinnedSessionIds ?? [])
+            queue.push({ type: 'pinned', pinnedSessionIds: ids })
+          } else if (remoteSide) {
+            queue.push(retagIncrement(this.deviceId, frame))
+          } else {
+            queue.push(frame)
+          }
+        }
+      } catch {
+        // One side dying must not kill the merged stream; the surviving side
+        // keeps serving and the native UI reconnects wholesale on mode change.
+      } finally {
+        if (--activePumps === 0) queue.close()
+      }
+    }
+
+    signal.addEventListener('abort', () => {
+      queue.close()
+      void localIt.return?.()
+      void remoteIt.return?.()
+    }, { once: true })
+
+    void pump(localIt, false)
+    void pump(remoteIt, true)
+    return queue.iterate()
+  }
+}

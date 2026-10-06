@@ -1,0 +1,207 @@
+/**
+ * MergedHarnessTarget unit tests (fork slice S1).
+ *
+ * Covers the routing contract and the pure merge helpers with fake carriers —
+ * no network, no gateway. Per repo test policy this is core routing state, so
+ * it gets the test budget.
+ */
+
+import { describe, expect, it } from 'vitest'
+import {
+  MergedHarnessTarget,
+  mergeBaseline,
+  retagIncrement,
+  rewriteIds,
+  tagId,
+  parseId,
+  isTagged,
+  MergedArrayState,
+  REMOTE_TITLE_MARKER,
+} from '../src/merged-harness.js'
+import type { LocalTypertGateway, RemoteTypertGatewayTarget, TypertRpcResult } from '../src/typert-gateway-contract.js'
+
+const DEV = 'device-abc'
+
+interface Call { endpoint: string; payload: unknown }
+
+function fakeLocal(log: Call[]): LocalTypertGateway {
+  return {
+    supportsCarrier: true,
+    failure: (e) => ({ code: 'x', message: String(e), details: {} }),
+    invoke: async () => { throw new Error('unused') },
+    dispatch: async (endpoint, payload) => {
+      log.push({ endpoint, payload })
+      return { ok: true, value: { items: [{ id: 'local-item' }] } } as TypertRpcResult
+    },
+    open: async (endpoint, payload) => {
+      log.push({ endpoint, payload })
+      return (async function* () { /* empty */ })()
+    },
+  } as unknown as LocalTypertGateway
+}
+
+function fakeRemote(log: Call[], respond: (endpoint: string, payload: unknown) => TypertRpcResult): RemoteTypertGatewayTarget {
+  return {
+    invoke: async () => { throw new Error('unused') },
+    dispatch: async (endpoint, payload) => {
+      log.push({ endpoint, payload })
+      return respond(endpoint, payload)
+    },
+    open: async () => { throw new Error('unused in these tests') },
+  }
+}
+
+const args = (request: unknown) => ({ args: { request } })
+const signal = new AbortController().signal
+
+describe('id tagging', () => {
+  it('round-trips tagged ids and leaves local ids alone', () => {
+    const tagged = tagId(DEV, 'ws-1')
+    expect(tagged).toBe(`remote:${DEV}:ws-1`)
+    expect(parseId(DEV, tagged)).toEqual({ remote: true, raw: 'ws-1' })
+    expect(parseId(DEV, 'ws-1')).toEqual({ remote: false, raw: 'ws-1' })
+    expect(tagId(DEV, tagged)).toBe(tagged) // idempotent
+    expect(isTagged(tagged)).toBe(true)
+    expect(isTagged('ws-1')).toBe(false)
+  })
+
+  it('rewriteIds strips outbound and tags inbound, depth-safe, non-id strings untouched', () => {
+    const payload = args({
+      sessionId: tagId(DEV, 'session-9'),
+      address: { sessionId: tagId(DEV, 'session-9'), cwd: '/data/x' },
+      sessionIds: [tagId(DEV, 'a'), 'b'],
+      prompt: { text: `mentions ${tagId(DEV, 'session-9')} inside prose` },
+    })
+    const stripped: any = rewriteIds(payload, (s) => (isTagged(s) ? parseId(DEV, s).raw : s))
+    expect(stripped.args.request.sessionId).toBe('session-9')
+    expect(stripped.args.request.address.sessionId).toBe('session-9')
+    expect(stripped.args.request.sessionIds).toEqual(['a', 'b'])
+    // prose under a non-id key is NEVER rewritten
+    expect(stripped.args.request.prompt.text).toContain(`remote:${DEV}:session-9`)
+  })
+})
+
+describe('routing', () => {
+  it('tagged session/prompt goes remote with stripped id; untagged stays local', async () => {
+    const lc: Call[] = []; const rc: Call[] = []
+    const merged = new MergedHarnessTarget(fakeRemote(rc, () => ({ ok: true, value: {} })), fakeLocal(lc), DEV)
+    await merged.dispatch('session/prompt', args({ sessionId: tagId(DEV, 'session-1'), prompt: 'hi' }), signal)
+    expect(rc.length).toBe(1); expect(lc.length).toBe(0)
+    expect((rc[0].payload as any).args.request.sessionId).toBe('session-1')
+
+    await merged.dispatch('session/prompt', args({ sessionId: 'session-local', prompt: 'hi' }), signal)
+    expect(lc.length).toBe(1)
+    expect(lc[0].endpoint).toBe('session/prompt')
+  })
+
+  it('session/create routes by workspaceId and tags ids in the remote response', async () => {
+    const lc: Call[] = []; const rc: Call[] = []
+    const merged = new MergedHarnessTarget(
+      fakeRemote(rc, () => ({ ok: true, value: { session: { sessionId: 'session-new', workspaceId: 'ws-r' } } })),
+      fakeLocal(lc), DEV)
+    const r = await merged.dispatch('session/create', args({ workspaceId: tagId(DEV, 'ws-r') }), signal)
+    expect(rc.length).toBe(1)
+    expect((r as any).value.session.sessionId).toBe(tagId(DEV, 'session-new'))
+    expect((r as any).value.session.workspaceId).toBe(tagId(DEV, 'ws-r'))
+
+    await merged.dispatch('session/create', args({ workspaceId: 'ws-local' }), signal)
+    expect(lc.length).toBe(1)
+  })
+
+  it('workspace/create always goes local (the desktop picker is local)', async () => {
+    const lc: Call[] = []; const rc: Call[] = []
+    const merged = new MergedHarnessTarget(fakeRemote(rc, () => ({ ok: true, value: {} })), fakeLocal(lc), DEV)
+    await merged.dispatch('workspace/create', args({ path: 'D:\\DS Remote' }), signal)
+    expect(lc.length).toBe(1); expect(rc.length).toBe(0)
+  })
+
+  it('unknown endpoints default to remote (preserves stock remote-mode behavior)', async () => {
+    const lc: Call[] = []; const rc: Call[] = []
+    const merged = new MergedHarnessTarget(fakeRemote(rc, () => ({ ok: true, value: {} })), fakeLocal(lc), DEV)
+    await merged.dispatch('skills/list', args({}), signal)
+    expect(rc.length).toBe(1); expect(lc.length).toBe(0)
+  })
+
+  it('workspace/list merges both sides, remote items tagged', async () => {
+    const merged = new MergedHarnessTarget(
+      fakeRemote([], () => ({ ok: true, value: { items: [{ workspaceId: 'ws-r', title: 'ecs' }] } })),
+      fakeLocal([]), DEV)
+    const r: any = await merged.dispatch('workspace/list', args({}), signal)
+    expect(r.ok).toBe(true)
+    expect(r.value.items).toEqual([
+      { id: 'local-item' }, // local fake shape
+      { workspaceId: tagId(DEV, 'ws-r'), title: 'ecs' },
+    ])
+  })
+})
+
+describe('workspace/follow merge helpers', () => {
+  it('baseline merges items and registry arrays, tagging + titling remote rows', () => {
+    const lb = { items: [{ workspaceId: 'wl', title: 'local', sessionIds: ['sl'] }], archivedSessionIds: ['al'], pinnedSessionIds: ['pl'] }
+    const rb = { items: [{ workspaceId: 'wr', title: 'remote-ws', sessionIds: ['sr'] }], archivedSessionIds: ['ar'], pinnedSessionIds: ['pr'] }
+    const frame = mergeBaseline(DEV, lb, rb)
+    expect(frame.type).toBe('baseline')
+    expect(frame.value.items[0]).toEqual(lb.items[0])
+    expect(frame.value.items[1].workspaceId).toBe(tagId(DEV, 'wr'))
+    expect(frame.value.items[1].title).toBe(`${REMOTE_TITLE_MARKER}remote-ws`)
+    expect(frame.value.items[1].sessionIds).toEqual([tagId(DEV, 'sr')])
+    expect(frame.value.archivedSessionIds).toEqual(['al', tagId(DEV, 'ar')])
+    expect(frame.value.pinnedSessionIds).toEqual(['pl', tagId(DEV, 'pr')])
+  })
+
+  it('retagIncrement tags upsert/remove and passes others through', () => {
+    const up = retagIncrement(DEV, { type: 'upsert', workspace: { workspaceId: 'wr', title: 't', sessionIds: ['s'] } })
+    expect(up.workspace.workspaceId).toBe(tagId(DEV, 'wr'))
+    expect(up.workspace.title).toBe(`${REMOTE_TITLE_MARKER}t`)
+    const rm = retagIncrement(DEV, { type: 'remove', workspaceId: 'wr' })
+    expect(rm.workspaceId).toBe(tagId(DEV, 'wr'))
+    const other = { type: 'weird', x: 1 }
+    expect(retagIncrement(DEV, other)).toBe(other)
+  })
+
+  it('MergedArrayState keeps the union across full-replacement frames', () => {
+    const st = new MergedArrayState(DEV)
+    expect(st.setLocal(['a', 'b'])).toEqual(['a', 'b'])
+    expect(st.setRemote(['r1'])).toEqual(['a', 'b', tagId(DEV, 'r1')])
+    // full replacement on one side keeps the other side intact
+    expect(st.setLocal(['c'])).toEqual(['c', tagId(DEV, 'r1')])
+  })
+})
+
+describe('merged workspace/follow stream', () => {
+  it('emits one merged baseline then re-tagged remote increments', async () => {
+    const localFrames = [
+      { type: 'baseline', value: { items: [{ workspaceId: 'wl', title: 'L', sessionIds: [] }], archivedSessionIds: [], pinnedSessionIds: [] } },
+      { type: 'upsert', workspace: { workspaceId: 'wl', title: 'L2', sessionIds: [] } },
+    ]
+    const remoteFrames = [
+      { type: 'baseline', value: { items: [{ workspaceId: 'wr', title: 'R', sessionIds: ['sr'] }], archivedSessionIds: [], pinnedSessionIds: [] } },
+      { type: 'upsert', workspace: { workspaceId: 'wr', title: 'R2', sessionIds: ['sr'] } },
+      { type: 'order', workspaceIds: ['wr'] },
+    ]
+    const stream = (frames: unknown[]) => (async function* () { yield* frames })()
+    const local = {
+      dispatch: async () => ({ ok: true }), open: async () => stream(localFrames),
+      invoke: async () => { throw new Error('unused') }, failure: () => ({ code: '', message: '', details: {} }), supportsCarrier: true,
+    } as unknown as LocalTypertGateway
+    const remote: RemoteTypertGatewayTarget = {
+      invoke: async () => { throw new Error('unused') },
+      dispatch: async () => ({ ok: true }),
+      open: async () => stream(remoteFrames),
+    }
+    const merged = new MergedHarnessTarget(remote, local, DEV)
+    const ac = new AbortController()
+    const out: any[] = []
+    for await (const frame of await merged.open('workspace/follow', {}, ac.signal)) {
+      out.push(frame)
+      if (out.length >= 5) ac.abort()
+    }
+    expect(out[0].type).toBe('baseline')
+    expect(out[0].value.items.map((i: any) => i.workspaceId)).toEqual(['wl', tagId(DEV, 'wr')])
+    const ups = out.filter((f) => f.type === 'upsert')
+    expect(ups.some((f) => f.workspace.workspaceId === 'wl' && f.workspace.title === 'L2')).toBe(true)
+    expect(ups.some((f) => f.workspace.workspaceId === tagId(DEV, 'wr') && f.workspace.title === `${REMOTE_TITLE_MARKER}R2`)).toBe(true)
+    const order = out.find((f) => f.type === 'order')
+    expect(order.workspaceIds).toEqual(['wl', tagId(DEV, 'wr')])
+  })
+})
