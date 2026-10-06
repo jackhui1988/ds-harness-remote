@@ -174,6 +174,11 @@ describe('merged workspace/follow stream', () => {
       { type: 'ready', clientId: 'c1', host: { home: '/home/x' } },
       { type: 'emit', event: { name: 'api-session/added', sessionId: 'session-r1', workspaceId: 'ws-r' } },
       { type: 'emit', event: { name: 'api-session/status', sessionId: tagId(DEV, 'already-tagged') } },
+      // 真实线格式：会话摘要用通用 `id` 键、事件参数是位置数组——必须按值打标
+      { type: 'emit', event: { name: 'api-session/added', args: [{ id: 'session-12345678-1234-1234-1234-123456789abc', title: 'chat' }] } },
+      { type: 'emit', event: { name: 'api-session/removed', args: ['session-12345678-1234-1234-1234-123456789abc'] } },
+      // 非会话形状的字符串绝不能被误标
+      { type: 'emit', event: { name: 'x', args: [{ cwd: '/data/projects/session-like', text: 'mentions session-12345678-1234-1234-1234-123456789abc in prose session-12345678-1234-1234-1234-123456789abc' }] } },
     ]
     const remote: RemoteTypertGatewayTarget = {
       invoke: async () => { throw new Error('unused') },
@@ -187,6 +192,11 @@ describe('merged workspace/follow stream', () => {
     expect(out[1].event.sessionId).toBe(tagId(DEV, 'session-r1'))
     expect(out[1].event.workspaceId).toBe(tagId(DEV, 'ws-r'))
     expect(out[2].event.sessionId).toBe(tagId(DEV, 'already-tagged')) // idempotent
+    const uid = 'session-12345678-1234-1234-1234-123456789abc'
+    expect(out[3].event.args[0].id).toBe(tagId(DEV, uid)) // generic `id` key, value-shaped
+    expect(out[4].event.args[0]).toBe(tagId(DEV, uid))    // positional arg
+    expect(out[5].event.args[0].cwd).toBe('/data/projects/session-like') // path untouched
+    expect(out[5].event.args[0].text.startsWith('mentions')).toBe(true)  // prose string is not an exact id: untouched
   })
 
   it('emits one merged baseline then re-tagged remote increments', async () => {

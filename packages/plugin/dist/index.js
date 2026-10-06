@@ -15616,14 +15616,32 @@ function isTagged(id4) {
 }
 var ID_KEYS = /* @__PURE__ */ new Set(["workspaceId", "sessionId"]);
 var ID_LIST_KEYS = /* @__PURE__ */ new Set(["sessionIds", "workspaceIds", "archivedSessionIds", "pinnedSessionIds"]);
-function rewriteIds(value, mapId, depth = 0) {
-  if (depth > 14 || value === null || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map((v) => rewriteIds(v, mapId, depth + 1));
+var SESSION_ID_RE = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function tagRemoteValues(value, deviceId, depth = 0) {
+  if (depth > 14) return value;
+  if (typeof value === "string") {
+    if (value.startsWith(TAG)) return value;
+    if (SESSION_ID_RE.test(value)) return tagId(deviceId, value);
+    return value;
+  }
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => tagRemoteValues(v, deviceId, depth + 1));
   const out = {};
   for (const [key, v] of Object.entries(value)) {
-    if (ID_KEYS.has(key) && typeof v === "string") out[key] = mapId(v);
-    else if (ID_LIST_KEYS.has(key) && Array.isArray(v)) out[key] = v.map((x) => typeof x === "string" ? mapId(x) : x);
-    else out[key] = rewriteIds(v, mapId, depth + 1);
+    if (ID_KEYS.has(key) && typeof v === "string") out[key] = v.startsWith(TAG) ? v : tagId(deviceId, v);
+    else if (ID_LIST_KEYS.has(key) && Array.isArray(v)) out[key] = v.map((x) => typeof x === "string" && !x.startsWith(TAG) ? tagId(deviceId, x) : x);
+    else out[key] = tagRemoteValues(v, deviceId, depth + 1);
+  }
+  return out;
+}
+function stripRemoteValues(value, deviceId, depth = 0) {
+  if (depth > 14) return value;
+  if (typeof value === "string") return parseId(deviceId, value).raw;
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => stripRemoteValues(v, deviceId, depth + 1));
+  const out = {};
+  for (const [key, v] of Object.entries(value)) {
+    out[key] = stripRemoteValues(v, deviceId, depth + 1);
   }
   return out;
 }
@@ -15742,8 +15760,8 @@ var MergedHarnessTarget = class {
     this.deviceId = deviceId;
   }
   strip = (id4) => parseId(this.deviceId, id4).raw;
-  stripPayload = (payload) => rewriteIds(payload, (s2) => isTagged(s2) ? this.strip(s2) : s2);
-  tagPayload = (value) => rewriteIds(value, (s2) => tagId(this.deviceId, s2));
+  stripPayload = (payload) => stripRemoteValues(payload, this.deviceId);
+  tagPayload = (value) => tagRemoteValues(value, this.deviceId);
   /** Which carrier owns this call: 'local' | 'remote' | 'both'. */
   route(endpoint, payload) {
     const req = requestArg(payload);
@@ -15801,7 +15819,7 @@ var MergedHarnessTarget = class {
   }
   async *tagStream(stream) {
     for await (const frame of stream) {
-      yield rewriteIds(frame, (s2) => isTagged(s2) ? s2 : tagId(this.deviceId, s2));
+      yield tagRemoteValues(frame, this.deviceId);
     }
   }
   async invoke(request) {
@@ -18675,7 +18693,7 @@ function normalizeServerUrl(value) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION = "0.4.27-fork.2";
+var PLUGIN_VERSION = "0.4.27-fork.3";
 
 // src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;

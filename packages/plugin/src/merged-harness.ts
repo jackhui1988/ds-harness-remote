@@ -57,11 +57,17 @@ export function isTagged(id: unknown): id is string {
 const ID_KEYS = new Set(['workspaceId', 'sessionId'])
 /** Keys whose values are arrays of workspace/session ids. */
 const ID_LIST_KEYS = new Set(['sessionIds', 'workspaceIds', 'archivedSessionIds', 'pinnedSessionIds'])
+/**
+ * Harness session ids are self-describing: `session-<uuid>`. Event payloads and
+ * list responses carry them under generic keys (`id`) or as positional args, so
+ * inbound tagging must also match by VALUE shape, not only by key name.
+ */
+const SESSION_ID_RE = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
  * Deep-copy `value`, applying `mapId` to every id-shaped leaf. Depth-capped and
- * string-opaque: message/content payloads are never id keys, so they pass
- * through untouched. Used both directions (strip outbound, tag inbound).
+ * string-opaque below the cap. Used both directions (strip outbound, tag
+ * inbound).
  */
 export function rewriteIds(value: unknown, mapId: (id: string) => string, depth = 0): unknown {
   if (depth > 14 || value === null || typeof value !== 'object') return value
@@ -71,6 +77,44 @@ export function rewriteIds(value: unknown, mapId: (id: string) => string, depth 
     if (ID_KEYS.has(key) && typeof v === 'string') out[key] = mapId(v)
     else if (ID_LIST_KEYS.has(key) && Array.isArray(v)) out[key] = v.map((x) => (typeof x === 'string' ? mapId(x) : x))
     else out[key] = rewriteIds(v, mapId, depth + 1)
+  }
+  return out
+}
+
+/**
+ * Inbound (remote -> UI) tagging. Besides the id-named keys, ANY string that is
+ * exactly a harness session id gets tagged: session summaries travel as
+ * `{ id: 'session-…' }` objects and as positional event args, and the sidebar
+ * groups by matching those against the tagged workspace rosters — miss one and
+ * every session lands in "ungrouped".
+ */
+export function tagRemoteValues(value: unknown, deviceId: string, depth = 0): unknown {
+  if (depth > 14) return value
+  if (typeof value === 'string') {
+    if (value.startsWith(TAG)) return value
+    if (SESSION_ID_RE.test(value)) return tagId(deviceId, value)
+    return value
+  }
+  if (value === null || typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.map((v) => tagRemoteValues(v, deviceId, depth + 1))
+  const out: Record<string, unknown> = {}
+  for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+    if (ID_KEYS.has(key) && typeof v === 'string') out[key] = v.startsWith(TAG) ? v : tagId(deviceId, v)
+    else if (ID_LIST_KEYS.has(key) && Array.isArray(v)) out[key] = v.map((x) => (typeof x === 'string' && !x.startsWith(TAG) ? tagId(deviceId, x) : x))
+    else out[key] = tagRemoteValues(v, deviceId, depth + 1)
+  }
+  return out
+}
+
+/** Outbound (UI -> remote) stripping: the tag prefix is unambiguous, so strip by value under any key. */
+export function stripRemoteValues(value: unknown, deviceId: string, depth = 0): unknown {
+  if (depth > 14) return value
+  if (typeof value === 'string') return parseId(deviceId, value).raw
+  if (value === null || typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.map((v) => stripRemoteValues(v, deviceId, depth + 1))
+  const out: Record<string, unknown> = {}
+  for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+    out[key] = stripRemoteValues(v, deviceId, depth + 1)
   }
   return out
 }
@@ -216,8 +260,8 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
   ) {}
 
   private strip = (id: string): string => parseId(this.deviceId, id).raw
-  private stripPayload = (payload: unknown): unknown => rewriteIds(payload, (s) => (isTagged(s) ? this.strip(s) : s))
-  private tagPayload = (value: unknown): unknown => rewriteIds(value, (s) => tagId(this.deviceId, s))
+  private stripPayload = (payload: unknown): unknown => stripRemoteValues(payload, this.deviceId)
+  private tagPayload = (value: unknown): unknown => tagRemoteValues(value, this.deviceId)
 
   /** Which carrier owns this call: 'local' | 'remote' | 'both'. */
   private route(endpoint: string, payload: unknown): 'local' | 'remote' | 'both' {
@@ -284,7 +328,7 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
 
   private async *tagStream(stream: AsyncIterable<unknown>): AsyncGenerator<unknown> {
     for await (const frame of stream) {
-      yield rewriteIds(frame, (s) => (isTagged(s) ? s : tagId(this.deviceId, s)))
+      yield tagRemoteValues(frame, this.deviceId)
     }
   }
 
