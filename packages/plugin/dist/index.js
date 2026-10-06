@@ -15795,7 +15795,14 @@ var MergedHarnessTarget = class {
     if (endpoint === "workspace/follow") return this.mergedWorkspaceFollow(signal);
     const owner = this.route(endpoint, payload);
     if (owner === "local") return this.local.open(endpoint, payload, signal);
-    return this.remote.open(endpoint, this.stripPayload(payload), signal);
+    const stream = await this.remote.open(endpoint, this.stripPayload(payload), signal);
+    if (endpoint === "$events") return this.tagStream(stream);
+    return stream;
+  }
+  async *tagStream(stream) {
+    for await (const frame of stream) {
+      yield rewriteIds(frame, (s2) => isTagged(s2) ? s2 : tagId(this.deviceId, s2));
+    }
   }
   async invoke(request) {
     const endpoint = `${request.namespace}/${request.method}`;
@@ -18668,7 +18675,7 @@ function normalizeServerUrl(value) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION = "0.4.27-fork.1";
+var PLUGIN_VERSION = "0.4.27-fork.2";
 
 // src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;

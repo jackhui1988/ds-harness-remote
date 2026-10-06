@@ -273,7 +273,19 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     if (endpoint === 'workspace/follow') return this.mergedWorkspaceFollow(signal)
     const owner = this.route(endpoint, payload)
     if (owner === 'local') return this.local.open(endpoint, payload, signal)
-    return this.remote.open(endpoint, this.stripPayload(payload), signal)
+    const stream = await this.remote.open(endpoint, this.stripPayload(payload), signal)
+    // $events frames carry raw remote session/workspace ids; the merged UI keys
+    // its rows by the TAGGED ids from workspace/follow, so every id inside the
+    // event stream must be tagged too — otherwise sessions fall out of their
+    // workspace rosters into "ungrouped".
+    if (endpoint === '$events') return this.tagStream(stream)
+    return stream
+  }
+
+  private async *tagStream(stream: AsyncIterable<unknown>): AsyncGenerator<unknown> {
+    for await (const frame of stream) {
+      yield rewriteIds(frame, (s) => (isTagged(s) ? s : tagId(this.deviceId, s)))
+    }
   }
 
   async invoke(request: TypertGatewayRequest): Promise<unknown> {

@@ -169,6 +169,26 @@ describe('workspace/follow merge helpers', () => {
 })
 
 describe('merged workspace/follow stream', () => {
+  it('$events frames get remote ids tagged so session rows match workspace rosters', async () => {
+    const frames = [
+      { type: 'ready', clientId: 'c1', host: { home: '/home/x' } },
+      { type: 'emit', event: { name: 'api-session/added', sessionId: 'session-r1', workspaceId: 'ws-r' } },
+      { type: 'emit', event: { name: 'api-session/status', sessionId: tagId(DEV, 'already-tagged') } },
+    ]
+    const remote: RemoteTypertGatewayTarget = {
+      invoke: async () => { throw new Error('unused') },
+      dispatch: async () => ({ ok: true }),
+      open: async () => (async function* () { yield* frames })(),
+    }
+    const merged = new MergedHarnessTarget(remote, fakeLocal([]), DEV)
+    const out: any[] = []
+    for await (const f of await merged.open('$events', {}, new AbortController().signal)) out.push(f)
+    expect(out[0]).toEqual(frames[0]) // ready frame has no id keys: untouched
+    expect(out[1].event.sessionId).toBe(tagId(DEV, 'session-r1'))
+    expect(out[1].event.workspaceId).toBe(tagId(DEV, 'ws-r'))
+    expect(out[2].event.sessionId).toBe(tagId(DEV, 'already-tagged')) // idempotent
+  })
+
   it('emits one merged baseline then re-tagged remote increments', async () => {
     const localFrames = [
       { type: 'baseline', value: { items: [{ workspaceId: 'wl', title: 'L', sessionIds: [] }], archivedSessionIds: [], pinnedSessionIds: [] } },
