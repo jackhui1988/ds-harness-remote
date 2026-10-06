@@ -169,9 +169,17 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
     loopback: { ports: [...new Set(parsed.loopback?.ports ?? [])] },
     forceRelay: parsed.forceRelay ?? false,
     logLevel: parsed.logLevel ?? 'info',
-    autoConnect: parsed.autoConnect ?? false,
-    ...(parsed.autoConnectTarget ? { autoConnectTarget: parsed.autoConnectTarget } : {}),
-    ...(parsed.defaultWorkspace ? { defaultWorkspace: parsed.defaultWorkspace } : {}),
+    // Fork S3: env fallbacks survive the settings service rewriting the patch
+    // entry from its own snapshot (which drops manually inserted keys).
+    autoConnect: parsed.autoConnect ?? env.DSH_REMOTE_AUTOCONNECT === 'true',
+    ...(() => {
+      const target = parsed.autoConnectTarget ?? env.DSH_REMOTE_AUTOCONNECT_TARGET
+      return target === undefined || target.trim() === '' ? {} : { autoConnectTarget: target.trim() }
+    })(),
+    ...(() => {
+      const ws = parsed.defaultWorkspace ?? env.DSH_REMOTE_DEFAULT_WORKSPACE
+      return ws === undefined || ws.trim() === '' ? {} : { defaultWorkspace: ws.trim() }
+    })(),
     reconnect: {
       enabled: parsed.reconnect !== false,
       initialDelayMs,
