@@ -15,6 +15,12 @@ export interface Config {
   loopback?: { ports?: number[] }
   forceRelay?: boolean
   logLevel?: 'debug' | 'info' | 'warn' | 'error'
+  /** Fork S3: on startup, silently reconnect to the remote Host using stored credentials. */
+  autoConnect?: boolean
+  /** Fork S3: pin the auto-connect target by device id; omit to auto-pick the single online foreign Host. */
+  autoConnectTarget?: string
+  /** Fork S3: after connecting, pre-select this remote workspace (exact title, then path, then id, then substring). */
+  defaultWorkspace?: string
   reconnect?: boolean | {
     initialDelayMs?: number
     maxDelayMs?: number
@@ -49,6 +55,9 @@ export interface ResolvedConfig {
   terminal: { enabled: boolean }
   hostControl?: { enabled: boolean }
   loopback: { ports: number[] }
+  autoConnect: boolean
+  autoConnectTarget?: string
+  defaultWorkspace?: string
   codex: ResolvedCodexConfig
   acp?: { enabled: boolean; backends: Array<{ id:string; enabled:boolean; command:string; args:string[]; cwd?:string }> }
 }
@@ -77,6 +86,9 @@ const entryConfigSchema = s.object({
   loopback: s.object({ ports: s.array(s.number()) }),
   forceRelay: s.boolean(),
   logLevel: s.union(['debug', 'info', 'warn', 'error'] as const),
+  autoConnect: s.boolean(),
+  autoConnectTarget: s.string(),
+  defaultWorkspace: s.string(),
   reconnect: s.union([
     s.boolean(),
     s.object({
@@ -126,6 +138,9 @@ const configSchema = z.object({
   loopback: z.object({ ports: z.array(z.number().int().min(1024).max(65535)).max(16).optional() }).strict().optional(),
   forceRelay: z.boolean().optional(),
   logLevel: z.enum(['debug', 'info', 'warn', 'error']).optional(),
+  autoConnect: z.boolean().optional(),
+  autoConnectTarget: z.string().trim().max(128).optional(),
+  defaultWorkspace: z.string().trim().max(512).optional(),
   reconnect: reconnectSchema.optional(),
   codex: z.object({
     enabled: z.boolean().optional(),
@@ -154,6 +169,9 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
     loopback: { ports: [...new Set(parsed.loopback?.ports ?? [])] },
     forceRelay: parsed.forceRelay ?? false,
     logLevel: parsed.logLevel ?? 'info',
+    autoConnect: parsed.autoConnect ?? false,
+    ...(parsed.autoConnectTarget ? { autoConnectTarget: parsed.autoConnectTarget } : {}),
+    ...(parsed.defaultWorkspace ? { defaultWorkspace: parsed.defaultWorkspace } : {}),
     reconnect: {
       enabled: parsed.reconnect !== false,
       initialDelayMs,

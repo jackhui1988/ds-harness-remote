@@ -5108,6 +5108,9 @@ var LoopbackPreview = class {
   }
 };
 
+// src/client-runtime.ts
+import { join as join4 } from "node:path";
+
 // ../client-core/dist/remote-gateway.js
 var DIRECT_REMOTE_CALL_BYTES = 2 * 1024 * 1024;
 var RemoteGatewayError = class extends Error {
@@ -15602,6 +15605,7 @@ function patchWelcomeDescribe2(value) {
 }
 
 // src/merged-harness.ts
+import { writeFileSync } from "node:fs";
 var TAG = "remote:";
 var REMOTE_TITLE_MARKER = "[\u8FDC\u7AEF] ";
 function tagId(deviceId, id4) {
@@ -15754,10 +15758,41 @@ function requestArg(payload) {
   return req && typeof req === "object" ? req : {};
 }
 var MergedHarnessTarget = class {
-  constructor(remote, local, deviceId) {
+  constructor(remote, local, deviceId, debugPath) {
     this.remote = remote;
     this.local = local;
     this.deviceId = deviceId;
+    this.debugPath = debugPath;
+  }
+  /** Fork S3 diagnostics: what the merge layer actually saw, for headless debugging. */
+  stats = {
+    installedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    followsOpened: 0,
+    baselines: [],
+    increments: { local: 0, remote: 0 },
+    dispatch: { local: 0, remote: 0, byEndpoint: {} },
+    streams: { local: 0, remote: 0 },
+    errors: []
+  };
+  lastDebugWrite = 0;
+  debugSnapshot() {
+    return { ...this.stats, deviceId: this.deviceId, dumpedAt: (/* @__PURE__ */ new Date()).toISOString() };
+  }
+  /** Throttled (>=5s) best-effort dump so `node_exec cat` can read ground truth. */
+  writeDebug(force = false) {
+    if (!this.debugPath) return;
+    const now = Date.now();
+    if (!force && now - this.lastDebugWrite < 5e3) return;
+    this.lastDebugWrite = now;
+    try {
+      writeFileSync(this.debugPath, JSON.stringify(this.debugSnapshot(), null, 2));
+    } catch {
+    }
+  }
+  noteError(where, error) {
+    this.stats.errors.push({ at: (/* @__PURE__ */ new Date()).toISOString(), where, message: String(error?.message ?? error) });
+    if (this.stats.errors.length > 20) this.stats.errors.shift();
+    this.writeDebug();
   }
   strip = (id4) => parseId(this.deviceId, id4).raw;
   stripPayload = (payload) => stripRemoteValues(payload, this.deviceId);
@@ -15789,6 +15824,9 @@ var MergedHarnessTarget = class {
   async dispatch(endpoint, payload, signal) {
     const owner = this.route(endpoint, payload);
     if (owner === "both") return this.dispatchMergedList(endpoint, payload, signal);
+    this.stats.dispatch[owner]++;
+    this.stats.dispatch.byEndpoint[`${owner}:${endpoint}`] = (this.stats.dispatch.byEndpoint[`${owner}:${endpoint}`] ?? 0) + 1;
+    this.writeDebug();
     if (owner === "local") return this.local.dispatch(endpoint, payload, signal);
     const result = await this.remote.dispatch(endpoint, this.stripPayload(payload), signal);
     return result.ok ? { ok: true, value: this.tagPayload(result.value) } : result;
@@ -15849,6 +15887,15 @@ var MergedHarnessTarget = class {
     pinned.local = [...lb?.value?.pinnedSessionIds ?? []];
     pinned.remote = tagList(this.deviceId, rb?.value?.pinnedSessionIds);
     queue.push(mergeBaseline(this.deviceId, lb?.value, rb?.value));
+    this.stats.followsOpened++;
+    this.stats.baselines.push({
+      at: (/* @__PURE__ */ new Date()).toISOString(),
+      localItems: Array.isArray(lb?.value?.items) ? lb.value.items.length : 0,
+      remoteItems: Array.isArray(rb?.value?.items) ? rb.value.items.length : 0,
+      sampleRemoteTagged: (Array.isArray(rb?.value?.items) ? rb.value.items : []).slice(0, 3).map((v) => tagId(this.deviceId, v.workspaceId))
+    });
+    if (this.stats.baselines.length > 10) this.stats.baselines.shift();
+    this.writeDebug(true);
     let activePumps = 2;
     const pump = async (it, remoteSide) => {
       try {
@@ -15866,12 +15913,16 @@ var MergedHarnessTarget = class {
             const ids = remoteSide ? pinned.setRemote(frame.pinnedSessionIds ?? []) : pinned.setLocal(frame.pinnedSessionIds ?? []);
             queue.push({ type: "pinned", pinnedSessionIds: ids });
           } else if (remoteSide) {
+            this.stats.increments.remote++;
             queue.push(retagIncrement(this.deviceId, frame));
           } else {
+            this.stats.increments.local++;
             queue.push(frame);
           }
+          this.writeDebug();
         }
-      } catch {
+      } catch (error) {
+        this.noteError(remoteSide ? "pump:remote" : "pump:local", error);
       } finally {
         if (--activePumps === 0) queue.close();
       }
@@ -18593,6 +18644,9 @@ var entryConfigSchema = s.object({
   loopback: s.object({ ports: s.array(s.number()) }),
   forceRelay: s.boolean(),
   logLevel: s.union(["debug", "info", "warn", "error"]),
+  autoConnect: s.boolean(),
+  autoConnectTarget: s.string(),
+  defaultWorkspace: s.string(),
   reconnect: s.union([
     s.boolean(),
     s.object({
@@ -18630,6 +18684,9 @@ var configSchema = external_exports.object({
   loopback: external_exports.object({ ports: external_exports.array(external_exports.number().int().min(1024).max(65535)).max(16).optional() }).strict().optional(),
   forceRelay: external_exports.boolean().optional(),
   logLevel: external_exports.enum(["debug", "info", "warn", "error"]).optional(),
+  autoConnect: external_exports.boolean().optional(),
+  autoConnectTarget: external_exports.string().trim().max(128).optional(),
+  defaultWorkspace: external_exports.string().trim().max(512).optional(),
   reconnect: reconnectSchema.optional(),
   codex: external_exports.object({
     enabled: external_exports.boolean().optional(),
@@ -18657,6 +18714,9 @@ function resolveConfig(input2 = {}, env = process.env) {
     loopback: { ports: [...new Set(parsed.loopback?.ports ?? [])] },
     forceRelay: parsed.forceRelay ?? false,
     logLevel: parsed.logLevel ?? "info",
+    autoConnect: parsed.autoConnect ?? false,
+    ...parsed.autoConnectTarget ? { autoConnectTarget: parsed.autoConnectTarget } : {},
+    ...parsed.defaultWorkspace ? { defaultWorkspace: parsed.defaultWorkspace } : {},
     reconnect: {
       enabled: parsed.reconnect !== false,
       initialDelayMs,
@@ -18693,7 +18753,7 @@ function normalizeServerUrl(value) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION = "0.4.27-fork.3";
+var PLUGIN_VERSION = "0.4.27-fork.4";
 
 // src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -20401,6 +20461,10 @@ var ClientModeRuntime = class {
   connectionProgress;
   connectionProgressRun = 0;
   closed = false;
+  /** Fork S3: merged (local+remote) gateway target, kept for diagnostics. */
+  mergedTarget;
+  autoConnectTimer;
+  autoConnectInFlight = false;
   async start() {
     if (this.closed) throw new Error("client remote-mode runtime is closed");
     this.identity = await this.identities.loadOrCreate(this.config.deviceName);
@@ -20419,6 +20483,93 @@ var ClientModeRuntime = class {
       } catch (error) {
         this.logger.warn("automatic Host authorization failed", { code: safeErrorCode(error) });
       }
+    }
+    if (this.config.autoConnect) {
+      await Promise.race([
+        this.tryAutoConnect(true),
+        new Promise((resolve4) => {
+          const t = setTimeout(resolve4, 8e3);
+          t.unref?.();
+        })
+      ]);
+      this.scheduleAutoConnect();
+    }
+  }
+  async tryAutoConnect(initial = false) {
+    if (this.closed || this.connected || this.autoConnectInFlight) return this.connected !== void 0;
+    this.autoConnectInFlight = true;
+    try {
+      const targetDeviceId = await this.resolveAutoConnectTarget();
+      if (targetDeviceId === void 0) {
+        if (initial) this.logger.info("auto-connect: no single online foreign Host yet; will retry");
+        return false;
+      }
+      await this.setMode("remote", targetDeviceId);
+      this.logger.info("auto-connected to remote Host", { targetDeviceId: shortId(targetDeviceId) });
+      await this.applyDefaultWorkspace(targetDeviceId);
+      return true;
+    } catch (error) {
+      this.logger.warn("auto-connect attempt failed", { code: safeErrorCode(error) });
+      return false;
+    } finally {
+      this.autoConnectInFlight = false;
+    }
+  }
+  scheduleAutoConnect() {
+    if (this.closed || this.connected || this.autoConnectTimer !== void 0) return;
+    this.autoConnectTimer = setTimeout(() => {
+      this.autoConnectTimer = void 0;
+      void this.tryAutoConnect().then((done) => {
+        if (!done) this.scheduleAutoConnect();
+      });
+    }, 15e3);
+    this.autoConnectTimer.unref?.();
+  }
+  /**
+   * Pick the auto-connect target: the pinned `autoConnectTarget` device, else
+   * the single online Host that is not this machine's own Host/Client identity.
+   * Ambiguity (0 or 2+ online foreign Hosts) refuses to guess.
+   */
+  async resolveAutoConnectTarget() {
+    const pinned = this.config.autoConnectTarget?.trim();
+    const devices = await this.server.listDevices();
+    const ownHostId = this.host?.hostStatus().deviceId;
+    const ownClientId = this.identity?.deviceId;
+    if (pinned !== void 0 && pinned.length > 0) {
+      if (!devices.some((d) => d.deviceId === pinned)) {
+        this.logger.warn("autoConnectTarget is not a member device; check the id");
+        return void 0;
+      }
+      const presence = await this.server.presenceFor(pinned).catch(() => ({ online: false }));
+      return presence.online ? pinned : void 0;
+    }
+    const candidates = devices.filter(
+      (d) => d.role === "host" && d.deviceId !== ownHostId && d.deviceId !== ownClientId
+    );
+    const online = [];
+    for (const candidate of candidates) {
+      const presence = await this.server.presenceFor(candidate.deviceId).catch(() => ({ online: false }));
+      if (presence.online) online.push(candidate.deviceId);
+    }
+    if (online.length === 1) return online[0];
+    if (online.length > 1) this.logger.warn("auto-connect: multiple online Hosts; set autoConnectTarget to choose one");
+    return void 0;
+  }
+  /** Pre-select the configured default workspace so the booted page lands in it directly. */
+  async applyDefaultWorkspace(targetDeviceId) {
+    const spec = this.config.defaultWorkspace?.trim();
+    if (spec === void 0 || spec.length === 0) return;
+    try {
+      const workspaces = await this.listRemoteWorkspaces(targetDeviceId);
+      const match = workspaces.find((w) => w.title === spec) ?? workspaces.find((w) => w.path === spec) ?? workspaces.find((w) => w.workspaceId === spec) ?? workspaces.find((w) => (w.title ?? "").includes(spec) || (w.path ?? "").includes(spec));
+      if (match === void 0) {
+        this.logger.warn("defaultWorkspace matched no remote workspace", { spec });
+        return;
+      }
+      this.pendingWorkspaceSelection = { targetDeviceId, workspaceId: match.workspaceId };
+      this.logger.info("default workspace pre-selected", { title: match.title });
+    } catch (error) {
+      this.logger.warn("defaultWorkspace resolution failed", { code: safeErrorCode(error) });
     }
   }
   async authorizeHostByDefault() {
@@ -20578,6 +20729,7 @@ var ClientModeRuntime = class {
       this.connected = void 0;
       this.connectionProgress = void 0;
       this.pendingWorkspaceSelection = void 0;
+      this.mergedTarget = void 0;
       await this.closeCodexStreams(previous2?.client);
       await previous2?.client.close().catch(() => void 0);
       this.logger.info("Harness target switched", { mode: "local" });
@@ -20734,6 +20886,10 @@ var ClientModeRuntime = class {
     await this.closePreview();
     if (this.closed) return;
     this.closed = true;
+    if (this.autoConnectTimer !== void 0) {
+      clearTimeout(this.autoConnectTimer);
+      this.autoConnectTimer = void 0;
+    }
     this.proxySwitch?.selectLocal();
     await this.closePreview();
     this.gatewaySwitch.selectLocal();
@@ -20894,8 +21050,10 @@ var ClientModeRuntime = class {
       const merged = new MergedHarnessTarget(
         this.remoteTypertGateway(remote),
         this.gatewaySwitch.local(),
-        remote.target.deviceId
+        remote.target.deviceId,
+        join4(this.identities.directory, "merged-debug.json")
       );
+      this.mergedTarget = merged;
       this.gatewaySwitch.selectRemote(merged, void 0, target2);
       return;
     }
@@ -21178,6 +21336,16 @@ var ClientModeRuntime = class {
           throw new ClientModeError("INVALID_MESSAGE", "A Host and working directory are required.");
         }
         return ok2(await this.openRemoteWorkspace(value.targetDeviceId, value.path, signal));
+      }
+      if (endpoint === "merged.debug") {
+        return ok2({
+          mode: this.connected === void 0 ? "local" : "remote",
+          targetDeviceId: this.connected?.target.deviceId,
+          autoConnect: this.config.autoConnect,
+          defaultWorkspace: this.config.defaultWorkspace,
+          pendingSelection: this.pendingWorkspaceSelection,
+          merged: this.mergedTarget?.debugSnapshot() ?? null
+        });
       }
       if (endpoint === "codex.workspace.open") {
         const value = record4(payload);
@@ -21525,7 +21693,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod as chmod2, mkdir as mkdir2, readFile as readFile3, rename as rename2, rm as rm2, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname as dirname4, join as join4 } from "node:path";
+import { dirname as dirname4, join as join5 } from "node:path";
 var identitySchema = external_exports.object({
   schemaVersion: external_exports.literal(1),
   deviceId: external_exports.string().uuid(),
@@ -21554,14 +21722,14 @@ var IdentityStore = class {
   peers = /* @__PURE__ */ new Map();
   constructor(options = {}) {
     const env = options.env ?? process.env;
-    const dshHome = env.DSH_HOME || join4(options.homeDirectory ?? homedir(), ".dsh");
-    this.directory = options.directory ?? join4(dshHome, "remote");
+    const dshHome = env.DSH_HOME || join5(options.homeDirectory ?? homedir(), ".dsh");
+    this.directory = options.directory ?? join5(dshHome, "remote");
   }
   async loadOrCreate(deviceName) {
     await mkdir2(this.directory, { recursive: true, mode: 448 });
     await chmod2(this.directory, 448);
-    const devicePath = join4(this.directory, "device.json");
-    const keyPath = join4(this.directory, "device.key");
+    const devicePath = join5(this.directory, "device.json");
+    const keyPath = join5(this.directory, "device.key");
     const [hasDevice, hasKey] = await Promise.all([exists2(devicePath), exists2(keyPath)]);
     if (hasDevice !== hasKey) {
       throw new IdentityInvalidError("device identity is incomplete; repair it explicitly before reconnecting");
@@ -21630,7 +21798,7 @@ var IdentityStore = class {
     return removed;
   }
   async loadPeers() {
-    const path = join4(this.directory, "trusted-peers.json");
+    const path = join5(this.directory, "trusted-peers.json");
     if (!await exists2(path)) {
       await atomicJsonWrite(path, { schemaVersion: 1, peers: [] }, 384);
     }
@@ -21646,7 +21814,7 @@ var IdentityStore = class {
     this.peers = peers;
   }
   async savePeers() {
-    await atomicJsonWrite(join4(this.directory, "trusted-peers.json"), {
+    await atomicJsonWrite(join5(this.directory, "trusted-peers.json"), {
       schemaVersion: 1,
       peers: [...this.peers.values()]
     }, 384);
@@ -21655,7 +21823,7 @@ var IdentityStore = class {
 function serverStorageDirectory(root, serverUrl, role) {
   const origin = new URL(serverUrl).origin;
   const scope = createHash("sha256").update(origin).digest("hex").slice(0, 24);
-  return join4(root, "servers", scope, role);
+  return join5(root, "servers", scope, role);
 }
 function fingerprint(publicKey) {
   const compact = createHash("sha256").update(fromBase64Url2(publicKey)).digest("hex").slice(0, 12).toUpperCase();
@@ -25051,7 +25219,7 @@ import { randomUUID as randomUUID2 } from "node:crypto";
 import { accessSync, constants, existsSync as existsSync2, readFileSync } from "node:fs";
 import { readdir as readdir2, realpath, stat as stat4 } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
-import { basename as basename3, isAbsolute as isAbsolute3, join as join5, relative, resolve as resolve2 } from "node:path";
+import { basename as basename3, isAbsolute as isAbsolute3, join as join6, relative, resolve as resolve2 } from "node:path";
 
 // src/codex/app-server.ts
 import { spawn as spawn2 } from "node:child_process";
@@ -26499,15 +26667,15 @@ function codexBinaryCandidates(configured, hostPlatform = process.platform, user
   if (configured !== "codex" || hostPlatform !== "darwin") return [configured];
   const bundledCandidates = [
     "/Applications/ChatGPT.app",
-    join5(userHome, "Applications", "ChatGPT.app")
+    join6(userHome, "Applications", "ChatGPT.app")
   ].flatMap((chatGptApp) => {
-    const codexCli = join5(chatGptApp, "Contents", "Resources", "codex-cli");
+    const codexCli = join6(chatGptApp, "Contents", "Resources", "codex-cli");
     try {
-      const manifest = JSON.parse(readFileSync(join5(codexCli, "codex-package.json"), "utf8"));
+      const manifest = JSON.parse(readFileSync(join6(codexCli, "codex-package.json"), "utf8"));
       if (!isRecord13(manifest) || typeof manifest.entrypoint !== "string" || manifest.entrypoint.length === 0) {
         return [];
       }
-      const candidate = join5(codexCli, manifest.entrypoint);
+      const candidate = join6(codexCli, manifest.entrypoint);
       if (!existsSync2(candidate)) return [];
       accessSync(candidate, constants.X_OK);
       return [candidate];
@@ -26518,7 +26686,7 @@ function codexBinaryCandidates(configured, hostPlatform = process.platform, user
   return [.../* @__PURE__ */ new Set([
     ...bundledCandidates,
     "/Applications/ChatGPT.app/Contents/Resources/codex",
-    join5(userHome, "Applications", "ChatGPT.app", "Contents", "Resources", "codex"),
+    join6(userHome, "Applications", "ChatGPT.app", "Contents", "Resources", "codex"),
     configured
   ])];
 }
@@ -26867,7 +27035,7 @@ import { execFileSync as execFileSync2 } from "node:child_process";
 // src/codex-workspace-bridge.ts
 import { spawn as spawn4 } from "node:child_process";
 import { realpath as realpath2, lstat, readdir as readdir3, readFile as readFile4, stat as stat5, watch } from "node:fs/promises";
-import { isAbsolute as isAbsolute4, join as join6, relative as relative2, resolve as resolve3 } from "node:path";
+import { isAbsolute as isAbsolute4, join as join7, relative as relative2, resolve as resolve3 } from "node:path";
 var MAX_READ_BYTES = 4 * 1024 * 1024;
 var MAX_INPUT_BYTES = 64 * 1024;
 var MAX_COLS = 240;
@@ -26957,7 +27125,7 @@ var CodexWorkspaceBridge = class {
         const entries = await readdir3(target2, { withFileTypes: true });
         const result = [];
         for (const entry of entries.slice(0, 500)) {
-          const item = join6(target2, entry.name);
+          const item = join7(target2, entry.name);
           const info2 = await lstat(item);
           if (info2.isSymbolicLink()) continue;
           result.push({ name: entry.name, type: info2.isDirectory() ? "directory" : info2.isFile() ? "file" : "other", ...info2.isFile() ? { size: info2.size } : {} });
@@ -27695,7 +27863,7 @@ function isPlainRecord(value) {
 // src/cli.ts
 import { stat as stat6 } from "node:fs/promises";
 import { hostname as hostname3 } from "node:os";
-import { join as join7 } from "node:path";
+import { join as join8 } from "node:path";
 var QR_POLL_INTERVAL_MS = 2e3;
 var TERMINAL_QR_MARGIN = 4;
 async function runCli(args = process.argv.slice(2), dependencies = {}) {
@@ -27782,7 +27950,7 @@ async function status(args, runtime) {
     `Server: ${serverUrl}`,
     "Host control: enabled (dsh-TUI default)"
   ];
-  if (!await exists3(join7(directory, "device.json"))) {
+  if (!await exists3(join8(directory, "device.json"))) {
     lines.push("Device: not initialized", "Authorization: logged out", "Credential: unavailable");
     write(runtime.stdout, `${lines.join("\n")}
 
@@ -27826,7 +27994,7 @@ async function logout(args, runtime) {
   const serverUrl = selectedServer();
   const root = new IdentityStore({ env: runtime.env }).directory;
   const directory = serverStorageDirectory(root, serverUrl, "host");
-  if (!await exists3(join7(directory, "device.json"))) {
+  if (!await exists3(join8(directory, "device.json"))) {
     await new ServerCredentialStore(directory).clear();
     write(runtime.stdout, "This Host is already logged out.\n");
     return 0;

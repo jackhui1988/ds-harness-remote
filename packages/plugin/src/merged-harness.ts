@@ -21,6 +21,7 @@
  *   - Legacy apiProxy transport is not merged (remoteGateway/Typert only).
  */
 
+import { writeFileSync } from 'node:fs'
 import type {
   LocalTypertGateway,
   RemoteTypertGatewayTarget,
@@ -253,11 +254,43 @@ function requestArg(payload: unknown): Record<string, any> {
 // ---------------------------------------------------------------------------
 
 export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
+  /** Fork S3 diagnostics: what the merge layer actually saw, for headless debugging. */
+  private stats = {
+    installedAt: new Date().toISOString(),
+    followsOpened: 0,
+    baselines: [] as Array<{ at: string; localItems: number; remoteItems: number; sampleRemoteTagged: string[] }>,
+    increments: { local: 0, remote: 0 },
+    dispatch: { local: 0, remote: 0, byEndpoint: {} as Record<string, number> },
+    streams: { local: 0, remote: 0 },
+    errors: [] as Array<{ at: string; where: string; message: string }>,
+  }
+  private lastDebugWrite = 0
+
   constructor(
     private readonly remote: RemoteTypertGatewayTarget,
     private readonly local: LocalTypertGateway,
     readonly deviceId: string,
+    private readonly debugPath?: string,
   ) {}
+
+  debugSnapshot(): unknown {
+    return { ...this.stats, deviceId: this.deviceId, dumpedAt: new Date().toISOString() }
+  }
+
+  /** Throttled (>=5s) best-effort dump so `node_exec cat` can read ground truth. */
+  private writeDebug(force = false): void {
+    if (!this.debugPath) return
+    const now = Date.now()
+    if (!force && now - this.lastDebugWrite < 5000) return
+    this.lastDebugWrite = now
+    try { writeFileSync(this.debugPath, JSON.stringify(this.debugSnapshot(), null, 2)) } catch { /* diagnostics never break sync */ }
+  }
+
+  private noteError(where: string, error: unknown): void {
+    this.stats.errors.push({ at: new Date().toISOString(), where, message: String((error as Error)?.message ?? error) })
+    if (this.stats.errors.length > 20) this.stats.errors.shift()
+    this.writeDebug()
+  }
 
   private strip = (id: string): string => parseId(this.deviceId, id).raw
   private stripPayload = (payload: unknown): unknown => stripRemoteValues(payload, this.deviceId)
@@ -291,6 +324,9 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
   async dispatch(endpoint: string, payload: unknown, signal: AbortSignal): Promise<TypertRpcResult> {
     const owner = this.route(endpoint, payload)
     if (owner === 'both') return this.dispatchMergedList(endpoint, payload, signal)
+    this.stats.dispatch[owner]++
+    this.stats.dispatch.byEndpoint[`${owner}:${endpoint}`] = (this.stats.dispatch.byEndpoint[`${owner}:${endpoint}`] ?? 0) + 1
+    this.writeDebug()
     if (owner === 'local') return this.local.dispatch(endpoint, payload, signal)
     const result = await this.remote.dispatch(endpoint, this.stripPayload(payload), signal)
     return result.ok ? { ok: true, value: this.tagPayload(result.value) } : result
@@ -366,6 +402,19 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
 
     queue.push(mergeBaseline(this.deviceId, lb?.value, rb?.value))
 
+    // Diagnostics: record exactly what the merge produced, then force a dump so
+    // the very first baseline is on disk even if nothing else ever happens.
+    this.stats.followsOpened++
+    this.stats.baselines.push({
+      at: new Date().toISOString(),
+      localItems: Array.isArray(lb?.value?.items) ? lb.value.items.length : 0,
+      remoteItems: Array.isArray(rb?.value?.items) ? rb.value.items.length : 0,
+      sampleRemoteTagged: (Array.isArray(rb?.value?.items) ? rb.value.items : []).slice(0, 3)
+        .map((v: WorkspaceViewLike) => tagId(this.deviceId, v.workspaceId)),
+    })
+    if (this.stats.baselines.length > 10) this.stats.baselines.shift()
+    this.writeDebug(true)
+
     let activePumps = 2
     const pump = async (it: AsyncIterator<unknown>, remoteSide: boolean): Promise<void> => {
       try {
@@ -383,14 +432,18 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
             const ids = remoteSide ? pinned.setRemote(frame.pinnedSessionIds ?? []) : pinned.setLocal(frame.pinnedSessionIds ?? [])
             queue.push({ type: 'pinned', pinnedSessionIds: ids })
           } else if (remoteSide) {
+            this.stats.increments.remote++
             queue.push(retagIncrement(this.deviceId, frame))
           } else {
+            this.stats.increments.local++
             queue.push(frame)
           }
+          this.writeDebug()
         }
-      } catch {
+      } catch (error) {
         // One side dying must not kill the merged stream; the surviving side
         // keeps serving and the native UI reconnects wholesale on mode change.
+        this.noteError(remoteSide ? 'pump:remote' : 'pump:local', error)
       } finally {
         if (--activePumps === 0) queue.close()
       }

@@ -1,4 +1,5 @@
 import { LoopbackPreview } from './loopback-preview.js'
+import { join } from 'node:path'
 import type { ApiProxy, RpcResult } from '@deepseek-ai/dsh-host-apiproxy/api'
 import type { CodexAppFrameData, CodexAppStreamClosedData } from '@dsh-remote/protocol'
 import { CodexRemoteClient, RemoteClientCore } from '@dsh-remote/client-core'
@@ -192,6 +193,10 @@ export class ClientModeRuntime {
   private connectionProgress?: ConnectionProgressState
   private connectionProgressRun = 0
   private closed = false
+  /** Fork S3: merged (local+remote) gateway target, kept for diagnostics. */
+  private mergedTarget?: MergedHarnessTarget
+  private autoConnectTimer?: ReturnType<typeof setTimeout>
+  private autoConnectInFlight = false
 
   constructor(
     private readonly config: ResolvedConfig,
@@ -231,6 +236,98 @@ export class ClientModeRuntime {
       } catch (error) {
         this.logger.warn('automatic Host authorization failed', { code: safeErrorCode(error) })
       }
+    }
+    // Fork S3: silently reconnect to the remote Host on startup so the user
+    // never re-enters credentials. The first attempt is time-boxed so a dead
+    // network cannot stall Desktop boot; the retry loop keeps trying after.
+    if (this.config.autoConnect) {
+      await Promise.race([
+        this.tryAutoConnect(true),
+        new Promise<void>((resolve) => { const t = setTimeout(resolve, 8000); t.unref?.() }),
+      ])
+      this.scheduleAutoConnect()
+    }
+  }
+
+  private async tryAutoConnect(initial = false): Promise<boolean> {
+    if (this.closed || this.connected || this.autoConnectInFlight) return this.connected !== undefined
+    this.autoConnectInFlight = true
+    try {
+      const targetDeviceId = await this.resolveAutoConnectTarget()
+      if (targetDeviceId === undefined) {
+        if (initial) this.logger.info('auto-connect: no single online foreign Host yet; will retry')
+        return false
+      }
+      await this.setMode('remote', targetDeviceId)
+      this.logger.info('auto-connected to remote Host', { targetDeviceId: shortId(targetDeviceId) })
+      await this.applyDefaultWorkspace(targetDeviceId)
+      return true
+    } catch (error) {
+      this.logger.warn('auto-connect attempt failed', { code: safeErrorCode(error) })
+      return false
+    } finally {
+      this.autoConnectInFlight = false
+    }
+  }
+
+  private scheduleAutoConnect(): void {
+    if (this.closed || this.connected || this.autoConnectTimer !== undefined) return
+    this.autoConnectTimer = setTimeout(() => {
+      this.autoConnectTimer = undefined
+      void this.tryAutoConnect().then((done) => { if (!done) this.scheduleAutoConnect() })
+    }, 15000)
+    this.autoConnectTimer.unref?.()
+  }
+
+  /**
+   * Pick the auto-connect target: the pinned `autoConnectTarget` device, else
+   * the single online Host that is not this machine's own Host/Client identity.
+   * Ambiguity (0 or 2+ online foreign Hosts) refuses to guess.
+   */
+  private async resolveAutoConnectTarget(): Promise<string | undefined> {
+    const pinned = this.config.autoConnectTarget?.trim()
+    const devices = await this.server.listDevices()
+    const ownHostId = this.host?.hostStatus().deviceId
+    const ownClientId = this.identity?.deviceId
+    if (pinned !== undefined && pinned.length > 0) {
+      if (!devices.some((d) => d.deviceId === pinned)) {
+        this.logger.warn('autoConnectTarget is not a member device; check the id')
+        return undefined
+      }
+      const presence = await this.server.presenceFor(pinned).catch(() => ({ online: false }))
+      return presence.online ? pinned : undefined
+    }
+    const candidates = devices.filter(
+      (d) => (d as { role?: string }).role === 'host' && d.deviceId !== ownHostId && d.deviceId !== ownClientId,
+    )
+    const online: string[] = []
+    for (const candidate of candidates) {
+      const presence = await this.server.presenceFor(candidate.deviceId).catch(() => ({ online: false }))
+      if (presence.online) online.push(candidate.deviceId)
+    }
+    if (online.length === 1) return online[0]
+    if (online.length > 1) this.logger.warn('auto-connect: multiple online Hosts; set autoConnectTarget to choose one')
+    return undefined
+  }
+
+  /** Pre-select the configured default workspace so the booted page lands in it directly. */
+  private async applyDefaultWorkspace(targetDeviceId: string): Promise<void> {
+    const spec = this.config.defaultWorkspace?.trim()
+    if (spec === undefined || spec.length === 0) return
+    try {
+      const workspaces = await this.listRemoteWorkspaces(targetDeviceId)
+      const match = workspaces.find((w) => w.title === spec)
+        ?? workspaces.find((w) => w.path === spec)
+        ?? workspaces.find((w) => w.workspaceId === spec)
+        ?? workspaces.find((w) => (w.title ?? '').includes(spec) || (w.path ?? '').includes(spec))
+      if (match === undefined) {
+        this.logger.warn('defaultWorkspace matched no remote workspace', { spec })
+        return
+      }
+      this.pendingWorkspaceSelection = { targetDeviceId, workspaceId: match.workspaceId }
+      this.logger.info('default workspace pre-selected', { title: match.title })
+    } catch (error) {
+      this.logger.warn('defaultWorkspace resolution failed', { code: safeErrorCode(error) })
     }
   }
 
@@ -410,6 +507,7 @@ export class ClientModeRuntime {
       this.connected = undefined
       this.connectionProgress = undefined
       this.pendingWorkspaceSelection = undefined
+      this.mergedTarget = undefined
       await this.closeCodexStreams(previous?.client)
       await previous?.client.close().catch(() => undefined)
       this.logger.info('Harness target switched', { mode: 'local' })
@@ -584,6 +682,10 @@ export class ClientModeRuntime {
     await this.closePreview()
     if (this.closed) return
     this.closed = true
+    if (this.autoConnectTimer !== undefined) {
+      clearTimeout(this.autoConnectTimer)
+      this.autoConnectTimer = undefined
+    }
     this.proxySwitch?.selectLocal()
     await this.closePreview()
     this.gatewaySwitch.selectLocal()
@@ -780,7 +882,9 @@ export class ClientModeRuntime {
         this.remoteTypertGateway(remote),
         this.gatewaySwitch.local(),
         remote.target.deviceId,
+        join(this.identities.directory, 'merged-debug.json'),
       )
+      this.mergedTarget = merged
       this.gatewaySwitch.selectRemote(merged, undefined, target)
       return
     }
@@ -1090,6 +1194,17 @@ export class ClientModeRuntime {
           throw new ClientModeError('INVALID_MESSAGE', 'A Host and working directory are required.')
         }
         return ok(await this.openRemoteWorkspace(value.targetDeviceId, value.path, signal))
+      }
+      if (endpoint === 'merged.debug') {
+        // Fork S3 diagnostics: what the merged gateway target actually saw.
+        return ok({
+          mode: this.connected === undefined ? 'local' : 'remote',
+          targetDeviceId: this.connected?.target.deviceId,
+          autoConnect: this.config.autoConnect,
+          defaultWorkspace: this.config.defaultWorkspace,
+          pendingSelection: this.pendingWorkspaceSelection,
+          merged: this.mergedTarget?.debugSnapshot() ?? null,
+        })
       }
       if (endpoint === 'codex.workspace.open') {
         const value = record(payload)
