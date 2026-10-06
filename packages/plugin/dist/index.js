@@ -7486,11 +7486,11 @@ var ApiProxySwitch = class {
   }
 };
 
-// ../crypto/node_modules/@noble/ciphers/esm/cryptoNode.js
+// ../../node_modules/.pnpm/@noble+ciphers@1.3.0/node_modules/@noble/ciphers/esm/cryptoNode.js
 import * as nc from "node:crypto";
 var crypto = nc && typeof nc === "object" && "webcrypto" in nc ? nc.webcrypto : nc && typeof nc === "object" && "randomBytes" in nc ? nc : void 0;
 
-// ../crypto/node_modules/@noble/ciphers/esm/webcrypto.js
+// ../../node_modules/.pnpm/@noble+ciphers@1.3.0/node_modules/@noble/ciphers/esm/webcrypto.js
 function randomBytes2(bytesLength = 32) {
   if (crypto && typeof crypto.getRandomValues === "function") {
     return crypto.getRandomValues(new Uint8Array(bytesLength));
@@ -15601,6 +15601,267 @@ function patchWelcomeDescribe2(value) {
   return { ...value, namespaces };
 }
 
+// src/merged-harness.ts
+var TAG = "remote:";
+var REMOTE_TITLE_MARKER = "[\u8FDC\u7AEF] ";
+function tagId(deviceId, id4) {
+  return id4.startsWith(TAG) ? id4 : `${TAG}${deviceId}:${id4}`;
+}
+function parseId(deviceId, id4) {
+  const prefix = `${TAG}${deviceId}:`;
+  return id4.startsWith(prefix) ? { remote: true, raw: id4.slice(prefix.length) } : { remote: false, raw: id4 };
+}
+function isTagged(id4) {
+  return typeof id4 === "string" && id4.startsWith(TAG);
+}
+var ID_KEYS = /* @__PURE__ */ new Set(["workspaceId", "sessionId"]);
+var ID_LIST_KEYS = /* @__PURE__ */ new Set(["sessionIds", "workspaceIds", "archivedSessionIds", "pinnedSessionIds"]);
+function rewriteIds(value, mapId, depth = 0) {
+  if (depth > 14 || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => rewriteIds(v, mapId, depth + 1));
+  const out = {};
+  for (const [key, v] of Object.entries(value)) {
+    if (ID_KEYS.has(key) && typeof v === "string") out[key] = mapId(v);
+    else if (ID_LIST_KEYS.has(key) && Array.isArray(v)) out[key] = v.map((x) => typeof x === "string" ? mapId(x) : x);
+    else out[key] = rewriteIds(v, mapId, depth + 1);
+  }
+  return out;
+}
+function tagView(deviceId, view) {
+  return {
+    ...view,
+    workspaceId: tagId(deviceId, view.workspaceId),
+    title: view.title && view.title.startsWith(REMOTE_TITLE_MARKER) ? view.title : `${REMOTE_TITLE_MARKER}${view.title ?? ""}`,
+    sessionIds: (view.sessionIds ?? []).map((s2) => tagId(deviceId, s2))
+  };
+}
+function tagList(deviceId, list) {
+  return (list ?? []).map((s2) => tagId(deviceId, s2));
+}
+var MergedArrayState = class {
+  constructor(deviceId) {
+    this.deviceId = deviceId;
+  }
+  local = [];
+  remote = [];
+  setLocal(values) {
+    this.local = [...values];
+    return [...this.local, ...this.remote];
+  }
+  setRemote(values) {
+    this.remote = tagList(this.deviceId, values);
+    return [...this.local, ...this.remote];
+  }
+};
+function mergeBaseline(deviceId, local, remote) {
+  return {
+    type: "baseline",
+    value: {
+      items: [...local?.items ?? [], ...(remote?.items ?? []).map((v) => tagView(deviceId, v))],
+      archivedSessionIds: [...local?.archivedSessionIds ?? [], ...tagList(deviceId, remote?.archivedSessionIds)],
+      pinnedSessionIds: [...local?.pinnedSessionIds ?? [], ...tagList(deviceId, remote?.pinnedSessionIds)]
+    }
+  };
+}
+function retagIncrement(deviceId, frame) {
+  switch (frame?.type) {
+    case "upsert":
+      return { type: "upsert", workspace: tagView(deviceId, frame.workspace) };
+    case "remove":
+      return { type: "remove", workspaceId: tagId(deviceId, frame.workspaceId) };
+    default:
+      return frame;
+  }
+}
+var FrameQueue = class {
+  items = [];
+  waiter = null;
+  closed = false;
+  push(frame) {
+    if (this.closed) return;
+    this.items.push(frame);
+    this.waiter?.();
+    this.waiter = null;
+  }
+  close() {
+    this.closed = true;
+    this.waiter?.();
+    this.waiter = null;
+  }
+  async *iterate() {
+    while (true) {
+      if (this.items.length > 0) {
+        yield this.items.shift();
+        continue;
+      }
+      if (this.closed) return;
+      await new Promise((resolve4) => {
+        this.waiter = resolve4;
+      });
+    }
+  }
+};
+async function firstFrame(it) {
+  const r = await it.next();
+  if (r.done) throw new Error("workspace/follow closed before baseline");
+  return r.value;
+}
+var WORKSPACE_SCOPED = /* @__PURE__ */ new Set([
+  "workspace/rename",
+  "workspace/delete",
+  "workspace/insertBefore",
+  "workspace/insertSessionBefore",
+  "workspace/archiveSession",
+  "workspace/unarchiveSession",
+  "workspace/pinSession",
+  "workspace/unpinSession"
+]);
+var SESSION_SCOPED = /* @__PURE__ */ new Set([
+  "session/prompt",
+  "session/cancel",
+  "session/history",
+  "session/page",
+  "session/fork",
+  "session/rename",
+  "session/attachment",
+  "session/updateQueue",
+  "session/delete",
+  "session/modelCatalog",
+  "session/systemPrompt"
+]);
+var MERGE_LISTS = /* @__PURE__ */ new Set(["workspace/list", "session/list", "session/search"]);
+function requestArg(payload) {
+  const args = payload?.args;
+  const req = args?.request ?? args;
+  return req && typeof req === "object" ? req : {};
+}
+var MergedHarnessTarget = class {
+  constructor(remote, local, deviceId) {
+    this.remote = remote;
+    this.local = local;
+    this.deviceId = deviceId;
+  }
+  strip = (id4) => parseId(this.deviceId, id4).raw;
+  stripPayload = (payload) => rewriteIds(payload, (s2) => isTagged(s2) ? this.strip(s2) : s2);
+  tagPayload = (value) => rewriteIds(value, (s2) => tagId(this.deviceId, s2));
+  /** Which carrier owns this call: 'local' | 'remote' | 'both'. */
+  route(endpoint, payload) {
+    const req = requestArg(payload);
+    if (endpoint === "workspace/follow") return "both";
+    if (MERGE_LISTS.has(endpoint)) return "both";
+    if (endpoint === "workspace/create" || endpoint === "workspace/initializeDefault") return "local";
+    if (endpoint === "session/create") {
+      const ws = req.workspaceId;
+      if (isTagged(ws)) return "remote";
+      const sid = req.sessionId;
+      if (isTagged(sid)) return "remote";
+      return "local";
+    }
+    if (WORKSPACE_SCOPED.has(endpoint)) {
+      const ws = req.workspaceId;
+      const sid = req.sessionId;
+      return isTagged(ws) || isTagged(sid) ? "remote" : "local";
+    }
+    if (SESSION_SCOPED.has(endpoint) || endpoint === "session/follow") {
+      const sid = req.sessionId ?? req.address?.sessionId;
+      return isTagged(sid) ? "remote" : "local";
+    }
+    return "remote";
+  }
+  async dispatch(endpoint, payload, signal) {
+    const owner = this.route(endpoint, payload);
+    if (owner === "both") return this.dispatchMergedList(endpoint, payload, signal);
+    if (owner === "local") return this.local.dispatch(endpoint, payload, signal);
+    const result = await this.remote.dispatch(endpoint, this.stripPayload(payload), signal);
+    return result.ok ? { ok: true, value: this.tagPayload(result.value) } : result;
+  }
+  async dispatchMergedList(endpoint, payload, signal) {
+    const [l, r] = await Promise.all([
+      this.local.dispatch(endpoint, payload, signal),
+      this.remote.dispatch(endpoint, this.stripPayload(payload), signal).catch((e) => ({ ok: false, error: { code: "remote-unavailable", message: String(e?.message ?? e), details: {} } }))
+    ]);
+    if (!r.ok && !l.ok) return l;
+    const lv = l.ok ? l.value : { items: [] };
+    const rv = r.ok ? this.tagPayload(r.value) : { items: [] };
+    const mergeArray = (key) => [...Array.isArray(lv?.[key]) ? lv[key] : [], ...Array.isArray(rv?.[key]) ? rv[key] : []];
+    const value = { ...l.ok ? lv : {}, ...r.ok ? rv : {} };
+    for (const key of ["items", "workspaces", "sessions"]) {
+      if (Array.isArray(lv?.[key]) || Array.isArray(rv?.[key])) value[key] = mergeArray(key);
+    }
+    if (typeof rv?.hasMore === "boolean" && typeof lv?.hasMore === "boolean") value.hasMore = lv.hasMore || rv.hasMore;
+    return { ok: true, value };
+  }
+  async open(endpoint, payload, signal) {
+    if (endpoint === "workspace/follow") return this.mergedWorkspaceFollow(signal);
+    const owner = this.route(endpoint, payload);
+    if (owner === "local") return this.local.open(endpoint, payload, signal);
+    return this.remote.open(endpoint, this.stripPayload(payload), signal);
+  }
+  async invoke(request) {
+    const endpoint = `${request.namespace}/${request.method}`;
+    const owner = this.route(endpoint, { args: request.args });
+    if (owner === "local") return this.local.invoke(request);
+    const stripped = { ...request, args: this.stripPayload(request.args) };
+    return this.tagPayload(await this.remote.invoke(stripped));
+  }
+  async mergedWorkspaceFollow(signal) {
+    const [localStream, remoteStream] = await Promise.all([
+      this.local.open("workspace/follow", {}, signal),
+      this.remote.open("workspace/follow", {}, signal)
+    ]);
+    const localIt = localStream[Symbol.asyncIterator]();
+    const remoteIt = remoteStream[Symbol.asyncIterator]();
+    const lb = await firstFrame(localIt);
+    const rb = await firstFrame(remoteIt);
+    const queue = new FrameQueue();
+    const order = new MergedArrayState(this.deviceId);
+    const archived = new MergedArrayState(this.deviceId);
+    const pinned = new MergedArrayState(this.deviceId);
+    order.local = (lb?.value?.items ?? []).map((v) => v.workspaceId);
+    order.remote = tagList(this.deviceId, (rb?.value?.items ?? []).map((v) => v.workspaceId));
+    archived.local = [...lb?.value?.archivedSessionIds ?? []];
+    archived.remote = tagList(this.deviceId, rb?.value?.archivedSessionIds);
+    pinned.local = [...lb?.value?.pinnedSessionIds ?? []];
+    pinned.remote = tagList(this.deviceId, rb?.value?.pinnedSessionIds);
+    queue.push(mergeBaseline(this.deviceId, lb?.value, rb?.value));
+    let activePumps = 2;
+    const pump = async (it, remoteSide) => {
+      try {
+        while (!signal.aborted) {
+          const r = await it.next();
+          if (r.done) break;
+          const frame = r.value;
+          if (frame?.type === "order") {
+            const ids = remoteSide ? order.setRemote(frame.workspaceIds ?? []) : order.setLocal(frame.workspaceIds ?? []);
+            queue.push({ type: "order", workspaceIds: ids });
+          } else if (frame?.type === "archived") {
+            const ids = remoteSide ? archived.setRemote(frame.archivedSessionIds ?? []) : archived.setLocal(frame.archivedSessionIds ?? []);
+            queue.push({ type: "archived", archivedSessionIds: ids });
+          } else if (frame?.type === "pinned") {
+            const ids = remoteSide ? pinned.setRemote(frame.pinnedSessionIds ?? []) : pinned.setLocal(frame.pinnedSessionIds ?? []);
+            queue.push({ type: "pinned", pinnedSessionIds: ids });
+          } else if (remoteSide) {
+            queue.push(retagIncrement(this.deviceId, frame));
+          } else {
+            queue.push(frame);
+          }
+        }
+      } catch {
+      } finally {
+        if (--activePumps === 0) queue.close();
+      }
+    };
+    signal.addEventListener("abort", () => {
+      queue.close();
+      void localIt.return?.();
+      void remoteIt.return?.();
+    }, { once: true });
+    void pump(localIt, false);
+    void pump(remoteIt, true);
+    return queue.iterate();
+  }
+};
+
 // src/codex/permissions.ts
 function codexPermissionPresetFromResponse(value) {
   const root = record(value);
@@ -15985,9 +16246,9 @@ var CodexVirtualHarness = class _CodexVirtualHarness {
           }));
         }
         case "workspace/create":
-          return business(await this.createWorkspace(requestArg(args), signal));
+          return business(await this.createWorkspace(requestArg2(args), signal));
         case "workspace/rename":
-          return business(await this.renameWorkspace(requestArg(args)));
+          return business(await this.renameWorkspace(requestArg2(args)));
         case "workspace/delete":
           return business(failure("workspace-read-only", "CodeX virtual Workspaces cannot be deleted."));
         case "workspace/insertBefore":
@@ -15995,35 +16256,35 @@ var CodexVirtualHarness = class _CodexVirtualHarness {
             workspaceIds: nativeVisibleWorkspaces(await this.currentCatalog(signal), this.selectedWorkspaceId).map((item) => item.workspaceId)
           });
         case "workspace/insertSessionBefore":
-          return business(await this.workspaceForSession(requestArg(args), signal));
+          return business(await this.workspaceForSession(requestArg2(args), signal));
         case "workspace/archiveSession":
-          return business(await this.archiveSession(requestArg(args), signal));
+          return business(await this.archiveSession(requestArg2(args), signal));
         case "session/list":
           return business(success({ items: await this.sessionSummaries(signal) }));
         case "session/search":
-          return business(await this.searchSessions(requestArg(args), signal));
+          return business(await this.searchSessions(requestArg2(args), signal));
         case "session/create":
-          return business(await this.createSession(requestArg(args), signal));
+          return business(await this.createSession(requestArg2(args), signal));
         case "session/fork":
-          return business(await this.forkSession(requestArg(args), signal));
+          return business(await this.forkSession(requestArg2(args), signal));
         case "session/history":
-          return business(await this.sessionHistory(requestArg(args), signal));
+          return business(await this.sessionHistory(requestArg2(args), signal));
         case "session/page":
-          return business(await this.sessionPage(requestArg(args), signal));
+          return business(await this.sessionPage(requestArg2(args), signal));
         case "session/prompt":
-          return business(await this.prompt(requestArg(args), signal));
+          return business(await this.prompt(requestArg2(args), signal));
         case "session/cancel":
-          return business(await this.cancel(requestArg(args), signal));
+          return business(await this.cancel(requestArg2(args), signal));
         case "session/rename":
-          return business(await this.renameSession(requestArg(args), signal));
+          return business(await this.renameSession(requestArg2(args), signal));
         case "session/updateQueue":
           return business(failure("queue-item-not-found", "CodeX does not expose a DSH inbox queue."));
         case "session/attachment":
-          return business(await this.attachment(requestArg(args), signal));
+          return business(await this.attachment(requestArg2(args), signal));
         case "session/modelCatalog":
           return business(success(modelCatalog(await this.models(signal))));
         case "session/models": {
-          const sessionId = requiredString(requestArg(args).sessionId, "sessionId");
+          const sessionId = requiredString(requestArg2(args).sessionId, "sessionId");
           nativeThreadId(sessionId);
           const directory = await this.models(signal);
           return business(success({
@@ -16034,7 +16295,7 @@ var CodexVirtualHarness = class _CodexVirtualHarness {
           }));
         }
         case "session/selectModel":
-          return business(await this.selectModel(requestArg(args), signal));
+          return business(await this.selectModel(requestArg2(args), signal));
         case "session/canOpenWorkspacePath":
           return business(this.selectedWorkspaceId !== void 0);
         case "session/openWorkspacePath":
@@ -16042,9 +16303,9 @@ var CodexVirtualHarness = class _CodexVirtualHarness {
         case "host/describe":
           return business(success(await this.describeHost(signal)));
         case "host/listDirectory":
-          return business(await this.listDirectory(requestArg(args), signal));
+          return business(await this.listDirectory(requestArg2(args), signal));
         case "directoryPicker/list":
-          return business(await this.listDirectory(requestArg(args), signal));
+          return business(await this.listDirectory(requestArg2(args), signal));
         case "skills/list":
           return business(success({ items: [] }));
         case "commands/list":
@@ -16072,7 +16333,7 @@ var CodexVirtualHarness = class _CodexVirtualHarness {
     const args = carrierArgs(payload);
     if (endpoint === "workspace/follow") return this.workspaceFollow(signal);
     if (endpoint === "session/control") return this.sessionControl(signal);
-    if (endpoint === "session/follow") return this.sessionFollow(requestArg(args), signal);
+    if (endpoint === "session/follow") return this.sessionFollow(requestArg2(args), signal);
     if (endpoint === "$events") return this.remoteEvents(signal);
     throw Object.assign(new Error(`CodeX virtual Harness does not implement stream ${endpoint}.`), {
       isDSHRemoteError: true,
@@ -18020,7 +18281,7 @@ function isActiveCodexTurn(turn) {
 function carrierArgs(payload) {
   return record3(record3(payload).args);
 }
-function requestArg(args) {
+function requestArg2(args) {
   return record3(args.request ?? args._request ?? args);
 }
 function rcEndpoint(endpoint) {
@@ -18407,7 +18668,7 @@ function normalizeServerUrl(value) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION = "0.4.27";
+var PLUGIN_VERSION = "0.4.27-fork.1";
 
 // src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -20605,7 +20866,12 @@ var ClientModeRuntime = class {
   selectRemoteTarget(remote, transport = this.selectHarnessRemoteTransport(remote)) {
     const target2 = { deviceId: remote.target.deviceId, name: remote.target.name };
     if (transport === "remoteGateway") {
-      this.gatewaySwitch.selectRemote(this.remoteTypertGateway(remote), void 0, target2);
+      const merged = new MergedHarnessTarget(
+        this.remoteTypertGateway(remote),
+        this.gatewaySwitch.local(),
+        remote.target.deviceId
+      );
+      this.gatewaySwitch.selectRemote(merged, void 0, target2);
       return;
     }
     this.proxySwitch?.selectRemote(new RemoteHarnessApiProxy(remote.client, remote.harnessVersion).api, target2);
