@@ -74,6 +74,33 @@ const REMOTE_COMMAND_LIST_MIN_VERSION = [0, 3, 16] as const
 const REMOTE_FILE_VIEWER_MIN_VERSION = [0, 3, 17] as const
 const DIRECT_WEBRTC_NEGOTIATE_TIMEOUT_MS = 12_000
 const DIRECT_LAN_PROGRESS_DISPLAY_MS = 1_400
+/**
+ * Fork S5 liveness: a laptop that slept leaves a half-open tunnel whose close
+ * never arrives, so the runtime probes the tunnel and declares it dead.
+ */
+const TUNNEL_HEARTBEAT_INTERVAL_MS = 20_000
+const TUNNEL_PROBE_TIMEOUT_MS = 8_000
+/** Reconnect backoff after an unexpected loss (was connected, then lost it). */
+const RECONNECT_DELAYS_MS = [2_000, 5_000, 10_000, 20_000, 30_000]
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.() })
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('probe timed out')), ms)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
 const HOST_AUTHORIZATION_ERRORS = new Set([
   'ACCOUNT_AUTH_REQUIRED',
   'AUTH_INVALID',
@@ -203,6 +230,14 @@ export class ClientModeRuntime {
   private mergedTarget?: MergedHarnessTarget
   private autoConnectTimer?: ReturnType<typeof setTimeout>
   private autoConnectInFlight = false
+  /** Fork S5: tunnel liveness. A slept laptop leaves a half-open TCP whose close never fires. */
+  private heartbeatTimer?: ReturnType<typeof setInterval>
+  private heartbeatInFlight = false
+  private heartbeatFailures = 0
+  private reconnectTimer?: ReturnType<typeof setTimeout>
+  private reconnectAttempts = 0
+  private lastTargetDeviceId?: string
+  private readonly connectionDiagPath: string
 
   constructor(
     private readonly config: ResolvedConfig,
@@ -218,6 +253,18 @@ export class ClientModeRuntime {
   ) {
     this.proxySwitch = apiProxy === undefined ? undefined : new ApiProxySwitch(apiProxy)
     this.gatewaySwitch = new TypertGatewaySwitch(typertGateway)
+    this.connectionDiagPath = join(identities.directory, 'connection-diag.json')
+  }
+
+  /** Append one connection-lifecycle event for headless verification. */
+  private diag(event: string, data: Record<string, unknown> = {}): void {
+    try {
+      const previous = existsSync(this.connectionDiagPath)
+        ? (JSON.parse(readFileSync(this.connectionDiagPath, 'utf8')) as unknown[])
+        : []
+      const entries = [...(Array.isArray(previous) ? previous : []), { at: new Date().toISOString(), event, ...data }].slice(-300)
+      writeFileSync(this.connectionDiagPath, JSON.stringify(entries, null, 2))
+    } catch { /* diagnostics never break the connection */ }
   }
 
   async start(): Promise<void> {
@@ -507,6 +554,10 @@ export class ClientModeRuntime {
 
   async setMode(mode: HarnessMode, targetDeviceId?: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
     if (mode === 'local') {
+      // A deliberate switch to local must not be undone by the liveness watchdog.
+      this.stopHeartbeat()
+      this.clearReconnect()
+      this.lastTargetDeviceId = undefined
       await this.closeCodexVirtual()
       this.proxySwitch?.selectLocal()
       await this.closePreview()
@@ -686,10 +737,126 @@ export class ClientModeRuntime {
     return this.status()
   }
 
+  /**
+   * Fork S5: probe the tunnel periodically. Sleep/network-move leaves a
+   * half-open connection that never emits `close`, so the runtime would keep
+   * claiming "connected" while every call hangs.
+   */
+  private startHeartbeat(client: RemoteClientCore, targetDeviceId: string): void {
+    this.stopHeartbeat()
+    this.heartbeatFailures = 0
+    const timer = setInterval(() => { void this.checkTunnel(client) }, TUNNEL_HEARTBEAT_INTERVAL_MS)
+    timer.unref?.()
+    this.heartbeatTimer = timer
+    this.diag('heartbeat.start', { targetDeviceId: shortId(targetDeviceId) })
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== undefined) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = undefined
+    }
+    this.heartbeatInFlight = false
+    this.heartbeatFailures = 0
+  }
+
+  private async probeTunnel(client: RemoteClientCore): Promise<boolean> {
+    try {
+      await withTimeout(client.rpc('harness.transport.describe', {}), TUNNEL_PROBE_TIMEOUT_MS)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private async checkTunnel(client: RemoteClientCore): Promise<void> {
+    if (this.closed || this.connected?.client !== client || this.heartbeatInFlight) return
+    this.heartbeatInFlight = true
+    try {
+      let alive = await this.probeTunnel(client)
+      // One retry inside the same tick separates a slow moment from a dead tunnel.
+      if (!alive) {
+        await delay(2_000)
+        if (this.connected?.client !== client) return
+        alive = await this.probeTunnel(client)
+      }
+      if (alive) { this.heartbeatFailures = 0; return }
+      this.heartbeatFailures++
+      this.diag('heartbeat.failed', { failures: this.heartbeatFailures })
+      this.logger.warn('remote Harness tunnel did not answer the liveness probe', { failures: this.heartbeatFailures })
+      this.handleConnectionLost(client, 'heartbeat-timeout')
+    } finally {
+      this.heartbeatInFlight = false
+    }
+  }
+
+  /** Shared teardown for both a real close and a watchdog verdict. */
+  private handleConnectionLost(client: RemoteClientCore, reason: string): void {
+    if (this.connected?.client !== client) return
+    const deviceId = this.connected.target.deviceId
+    this.stopHeartbeat()
+    void this.closePreview()
+    this.connected = undefined
+    this.connectionProgress = undefined
+    this.pendingWorkspaceSelection = undefined
+    this.mergedTarget = undefined
+    void this.closeCodexVirtual()
+    this.proxySwitch?.selectLocal()
+    this.gatewaySwitch.selectLocal()
+    void client.close().catch(() => undefined)
+    this.diag('connection.lost', { reason, targetDeviceId: shortId(deviceId) })
+    this.logger.warn('remote Harness connection lost; falling back to local mode and reconnecting', {
+      reason,
+      targetDeviceId: shortId(deviceId),
+    })
+    this.scheduleReconnect()
+  }
+
+  private clearReconnect(): void {
+    if (this.reconnectTimer !== undefined) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = undefined
+    }
+    this.reconnectAttempts = 0
+  }
+
+  /** Restore a lost connection regardless of the startup autoConnect setting. */
+  private scheduleReconnect(): void {
+    if (this.closed || this.reconnectTimer !== undefined || this.connected !== undefined) return
+    const delayMs = RECONNECT_DELAYS_MS[Math.min(this.reconnectAttempts, RECONNECT_DELAYS_MS.length - 1)]!
+    this.reconnectAttempts++
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined
+      void this.runReconnect()
+    }, delayMs)
+    this.reconnectTimer.unref?.()
+    this.diag('reconnect.scheduled', { attempt: this.reconnectAttempts, delayMs })
+  }
+
+  private async runReconnect(): Promise<void> {
+    if (this.closed || this.connected !== undefined) return
+    const target = this.lastTargetDeviceId ?? this.config.autoConnectTarget
+    if (target === undefined || target.length === 0) {
+      this.scheduleAutoConnect()
+      return
+    }
+    try {
+      await this.setMode('remote', target)
+      this.reconnectAttempts = 0
+      this.diag('reconnect.done', { targetDeviceId: shortId(target) })
+      this.logger.info('remote Harness reconnected after a connection loss', { targetDeviceId: shortId(target) })
+    } catch (error) {
+      this.diag('reconnect.failed', { code: safeErrorCode(error) })
+      this.scheduleReconnect()
+    }
+  }
+
   async close(): Promise<void> {
     await this.closePreview()
     if (this.closed) return
     this.closed = true
+    this.stopHeartbeat()
+    this.clearReconnect()
     if (this.autoConnectTimer !== undefined) {
       clearTimeout(this.autoConnectTimer)
       this.autoConnectTimer = undefined
@@ -1052,20 +1219,10 @@ export class ClientModeRuntime {
         'connected',
         connectedPreference === undefined ? undefined : [connectedPreference],
       )
-      connectedClient.onClose(() => {
-        if (this.connected?.client !== connectedClient) return
-        void this.closePreview()
-        this.connected = undefined
-        this.connectionProgress = undefined
-        this.pendingWorkspaceSelection = undefined
-        void this.closeCodexVirtual()
-        this.proxySwitch?.selectLocal()
-        this.gatewaySwitch.selectLocal()
-        void connectedClient.close().catch(() => undefined)
-        this.logger.warn('remote Harness transport closed; falling back to local mode', {
-          targetDeviceId: shortId(target.deviceId),
-        })
-      })
+      this.lastTargetDeviceId = target.deviceId
+      this.reconnectAttempts = 0
+      connectedClient.onClose(() => { this.handleConnectionLost(connectedClient, 'transport-closed') })
+      this.startHeartbeat(connectedClient, target.deviceId)
       const connectionDetails = await connectedTransport.connectionDetails().catch(() => undefined)
       this.logger.info('remote Harness transport ready', {
         targetDeviceId: shortId(target.deviceId),
