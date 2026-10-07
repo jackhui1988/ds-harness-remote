@@ -2900,22 +2900,28 @@ window.__ModuleLoader__.load({
       // once to adopt the merged target — the same reload the UI-driven connect
       // performs. A page that boots already-remote never reloads.
       ctx.effect(() => {
+        const RELOAD_KEY = 'ds-harness-remote:auto-switch-reload-at'
+        const lastReload = Number(window.sessionStorage.getItem(RELOAD_KEY) ?? 0)
+        let sawLocal = false
         let done = false
-        const reloadOnSwitch = (mode: string | undefined): void => {
-          if (done || mode !== 'remote') return
+        const observe = (mode: string | undefined): void => {
+          if (done) return
+          if (mode === 'local') { sawLocal = true; return }
+          if (mode !== 'remote' || !sawLocal) return
           done = true
+          // subscribe() replays the CURRENT snapshot, so a page that boots while
+          // the Host is already remote would otherwise reload forever. Reload only
+          // after this page actually observed local mode, and at most once a
+          // minute as a hard stop against any flicker loop.
+          if (Date.now() - lastReload < 60_000) return
+          try { window.sessionStorage.setItem(RELOAD_KEY, String(Date.now())) } catch { /* private mode */ }
           window.location.reload()
         }
         void control<RemoteStatus>('status')
-          .then((initial) => {
-            if (initial?.mode !== 'local') { done = true; return }
-            reloadOnSwitch(statusFeed.getSnapshot()?.mode as string | undefined)
-          })
-          .catch(() => { done = true })
-        return statusFeed.subscribe((status) => {
-          reloadOnSwitch(status?.mode as string | undefined)
-        })
-      }, 'ds-harness-remote: reload after a Host-side mode switch')
+          .then((initial) => observe(initial?.mode as string | undefined))
+          .catch(() => { /* the feed still drives observation */ })
+        return statusFeed.subscribe((status) => observe(status?.mode as string | undefined))
+      }, 'ds-harness-remote: reload once after a Host-side mode switch')
       ctx.effect(() => {
         let disposed = false
         let unsubscribeWorkspaces: (() => void) | undefined

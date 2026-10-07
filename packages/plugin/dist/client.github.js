@@ -4054,21 +4054,24 @@ Minimum version required to store current data is: ` + bestVersion + `.
           }
         });
         ctx.effect(() => () => statusFeed.close(), "ds-harness-remote: status stream"), ctx.effect(() => {
-          let done = !1, reloadOnSwitch = (mode) => {
-            done || mode !== "remote" || (done = !0, window.location.reload());
-          };
-          return control("status").then((initial) => {
-            if (initial?.mode !== "local") {
-              done = !0;
-              return;
+          let RELOAD_KEY = "ds-harness-remote:auto-switch-reload-at", lastReload = Number(window.sessionStorage.getItem(RELOAD_KEY) ?? 0), sawLocal = !1, done = !1, observe = (mode) => {
+            if (!done) {
+              if (mode === "local") {
+                sawLocal = !0;
+                return;
+              }
+              if (!(mode !== "remote" || !sawLocal) && (done = !0, !(Date.now() - lastReload < 6e4))) {
+                try {
+                  window.sessionStorage.setItem(RELOAD_KEY, String(Date.now()));
+                } catch {
+                }
+                window.location.reload();
+              }
             }
-            reloadOnSwitch(statusFeed.getSnapshot()?.mode);
-          }).catch(() => {
-            done = !0;
-          }), statusFeed.subscribe((status) => {
-            reloadOnSwitch(status?.mode);
-          });
-        }, "ds-harness-remote: reload after a Host-side mode switch"), ctx.effect(() => {
+          };
+          return control("status").then((initial) => observe(initial?.mode)).catch(() => {
+          }), statusFeed.subscribe((status) => observe(status?.mode));
+        }, "ds-harness-remote: reload once after a Host-side mode switch"), ctx.effect(() => {
           let disposed = !1, unsubscribeWorkspaces, unsubscribeSessions, selection, opening = !1, reconcile = () => {
             if (disposed || opening || selection === void 0) return;
             let pending = selection, workspaceSnapshot = ctx.workspaces.list.getSnapshot();
