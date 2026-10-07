@@ -9,6 +9,7 @@ import {
 } from './remote-file-content-provider.js'
 import { CONTROL_RPC_PREFIX, STATUS_STREAM_PATH } from './control-route.js'
 import { createStatusFeed, type StatusFeed } from './status-stream.js'
+import { installWorkspaceExtras } from './workspace-extras.js'
 
 declare global {
   interface Window {
@@ -2922,6 +2923,15 @@ window.__ModuleLoader__.load({
           .catch(() => { /* the feed still drives observation */ })
         return statusFeed.subscribe((status) => observe(status?.mode as string | undefined))
       }, 'ds-harness-remote: reload once after a Host-side mode switch')
+      // Fork S4: workspace-surface affordances the native sidebar has no slot for
+      // (explicit local/remote "add workspace" pair, and a per-remote-workspace
+      // "bind this machine's sync folder" menu entry).
+      ctx.effect(() => installWorkspaceExtras({
+        control: (endpoint: string, payload?: unknown) => control(endpoint, payload),
+        diag: (event: string, data?: Record<string, unknown>) => {
+          void control('ui.diag', { event, ...(data ?? {}) }).catch(() => undefined)
+        },
+      }), 'ds-harness-remote: workspace extras')
       ctx.effect(() => {
         let disposed = false
         let unsubscribeWorkspaces: (() => void) | undefined

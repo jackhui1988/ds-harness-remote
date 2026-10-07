@@ -1,5 +1,6 @@
 import { LoopbackPreview } from './loopback-preview.js'
 import { join } from 'node:path'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import type { ApiProxy, RpcResult } from '@deepseek-ai/dsh-host-apiproxy/api'
 import type { CodexAppFrameData, CodexAppStreamClosedData } from '@dsh-remote/protocol'
 import { CodexRemoteClient, RemoteClientCore } from '@dsh-remote/client-core'
@@ -181,6 +182,11 @@ export interface HostAuthorizationControl {
   codexCloseStream?(input: unknown): Promise<unknown>
 }
 
+/** The slice of the local dsh-sync service this plugin calls (fork S4). */
+export interface SyncBindServiceLike {
+  bind(args: { remotePath: string; localPath: string; title?: string; slug?: string }): Promise<{ ok?: boolean; slug?: string; text?: string }>
+}
+
 export class ClientModeRuntime {
   private preview?: LoopbackPreview
   private identity?: HostIdentity
@@ -206,6 +212,8 @@ export class ClientModeRuntime {
     typertGateway: TypertGatewayLike,
     private readonly logger: SafeLogger,
     private readonly host?: HostAuthorizationControl,
+    /** Fork S4: the local dsh-sync service, resolved lazily so plugin order never matters. */
+    private readonly syncService?: () => SyncBindServiceLike | undefined,
     private readonly rtcFactoryProvider: (options?: WeriftFactoryOptions) => Promise<RtcPeerConnectionFactory | undefined> = loadNodeRtcFactory,
   ) {
     this.proxySwitch = apiProxy === undefined ? undefined : new ApiProxySwitch(apiProxy)
@@ -1205,6 +1213,44 @@ export class ClientModeRuntime {
           pendingSelection: this.pendingWorkspaceSelection,
           merged: this.mergedTarget?.debugSnapshot() ?? null,
         })
+      }
+      if (endpoint === 'ui.diag') {
+        // The page reports what it actually injected / clicked; written next to
+        // the merged diagnostics so a headless `node_exec` can read it.
+        try {
+          const value = record(payload)
+          const path = join(this.identities.directory, 'ui-diag.json')
+          const previous = existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as unknown[]) : []
+          const entries = [...(Array.isArray(previous) ? previous : []), { at: new Date().toISOString(), ...value }].slice(-300)
+          writeFileSync(path, JSON.stringify(entries, null, 2))
+        } catch { /* diagnostics must never break the UI */ }
+        return ok({ written: true })
+      }
+      if (endpoint === 'sync.bind') {
+        // Fork S4: a workspace menu entry asks THIS machine to bind one of the
+        // connected Host's workspaces to a local folder.
+        const value = record(payload)
+        const wanted = typeof value.workspaceTitle === 'string' ? value.workspaceTitle.trim() : ''
+        const localPath = typeof value.localPath === 'string' ? value.localPath.trim() : ''
+        if (wanted.length === 0 || localPath.length === 0) {
+          throw new ClientModeError('INVALID_MESSAGE', 'A workspace title and a local path are required.')
+        }
+        const connected = this.connected
+        if (connected === undefined) throw new ClientModeError('HOST_OFFLINE', 'Not connected to a Host; connect first.')
+        const service = this.syncService?.()
+        if (service === undefined) {
+          throw new ClientModeError('UNSUPPORTED', 'dsh-sync is not installed in this Host, so nothing can be bound.')
+        }
+        const workspaces = await this.listRemoteWorkspaces(connected.target.deviceId)
+        const stripped = (text: string | undefined): string => (text ?? '').replace(/^\[远端\]\s*/, '')
+        const match = workspaces.find((w) => w.title === wanted)
+          ?? workspaces.find((w) => stripped(w.title) === wanted)
+          ?? workspaces.find((w) => (w.title ?? '').includes(wanted) || (w.path ?? '').includes(wanted))
+        if (match === undefined) {
+          throw new ClientModeError('NOT_FOUND', `No workspace on the connected Host matches “${wanted}”.`)
+        }
+        const result = await service.bind({ remotePath: match.path, localPath, title: stripped(match.title) })
+        return ok(result)
       }
       if (endpoint === 'codex.workspace.open') {
         const value = record(payload)

@@ -1750,6 +1750,176 @@ Minimum version required to store current data is: ` + bestVersion + `.
     };
   }
 
+  // src/workspace-extras.ts
+  var REMOTE_TITLE_MARKER = "[\u8FDC\u7AEF] ", ADD_WORKSPACE_LABELS = ["\u6DFB\u52A0\u5DE5\u4F5C\u533A", "Add workspace"], ADD_WORKSPACE_MENU_LABELS = ["\u6DFB\u52A0\u5DE5\u4F5C\u533A\u2026", "Add workspace\u2026"];
+  function isAddWorkspaceLabel(label) {
+    return !!(ADD_WORKSPACE_MENU_LABELS.includes(label) || /^(添加|新建|新)\s*工作区[.…]?$/.test(label) || /^(Add|New)\s+workspace[.…]?$/i.test(label));
+  }
+  var WORKSPACE_ARIA_PATTERNS = [/^工作区“(.+)”的操作$/, /^Workspace actions for (.+)$/], SYNC_ITEM_LABEL = "\u8BBE\u5B9A\u672C\u5730\u540C\u6B65\u76EE\u5F55", LOCAL_ITEM_LABEL = "\u6DFB\u52A0\u672C\u5730\u5DE5\u4F5C\u533A", REMOTE_ITEM_LABEL = "\u6DFB\u52A0\u8FDC\u7AEF\u5DE5\u4F5C\u533A";
+  function workspaceNameFromAria(label) {
+    for (let pattern of WORKSPACE_ARIA_PATTERNS) {
+      let match = label.match(pattern);
+      if (match?.[1] !== void 0) return match[1];
+    }
+  }
+  function isRemoteWorkspace(name) {
+    return name.startsWith(REMOTE_TITLE_MARKER);
+  }
+  function mountDialog(build) {
+    let overlay = document.createElement("div");
+    overlay.className = "dshWsExtOverlay";
+    let close = () => {
+      overlay.remove();
+    };
+    overlay.append(build(close)), overlay.addEventListener("mousedown", (event) => {
+      event.target === overlay && close();
+    }), document.body.append(overlay);
+  }
+  function fieldRow(label, value) {
+    let row = document.createElement("label");
+    row.className = "dshWsExtField";
+    let caption = document.createElement("span");
+    caption.textContent = label;
+    let input = document.createElement("input");
+    return input.type = "text", input.value = value, input.spellcheck = !1, row.append(caption, input), { row, input };
+  }
+  function installWorkspaceExtras(options) {
+    let { control, diag } = options, disposers = [], injected = /* @__PURE__ */ new Set(), style = document.createElement("style");
+    style.dataset.pluginCss = "dsh-remote-workspace-extras", style.textContent = [
+      ".dshWsExtOverlay{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.32)}",
+      ".dshWsExtDialog{box-sizing:border-box;width:min(520px,calc(100vw - 32px));display:flex;flex-direction:column;gap:14px;padding:18px;border-radius:12px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l1);box-shadow:0 12px 40px rgba(0,0,0,.28)}",
+      ".dshWsExtDialog h2{margin:0;font-size:14px}",
+      ".dshWsExtDialog p{margin:0;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary)}",
+      ".dshWsExtField{display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--dsw-alias-label-secondary)}",
+      ".dshWsExtField input{box-sizing:border-box;width:100%;height:32px;padding:0 9px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-primary);font:inherit}",
+      ".dshWsExtActions{display:flex;justify-content:flex-end;gap:8px}",
+      ".dshWsExtActions button{height:30px;padding:0 14px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2);background:transparent;color:inherit;font:inherit;cursor:pointer}",
+      ".dshWsExtActions button.isPrimary{background:var(--dsw-alias-brand-primary);border-color:transparent;color:#fff}",
+      ".dshWsExtActions button:disabled{opacity:.5;cursor:default}",
+      ".dshWsExtError{margin:0;font-size:12px;color:var(--dsw-alias-state-danger-primary)}",
+      ".dshWsExtOk{margin:0;font-size:12px;color:var(--dsw-alias-state-success-primary)}"
+    ].join(""), document.head.append(style), disposers.push(() => style.remove());
+    let targetDeviceId = async () => {
+      let status = await control("status").catch(() => {
+      });
+      return status?.targetDeviceId ?? status?.connectedTargetDeviceId ?? status?.target?.deviceId;
+    }, openSyncDialog = (workspaceName) => {
+      let name = workspaceName.startsWith(REMOTE_TITLE_MARKER) ? workspaceName.slice(REMOTE_TITLE_MARKER.length) : workspaceName, suggested = `D:\\dsh-sync\\${name.replace(/[\\/:*?"<>|]+/g, "-").trim() || "workspace"}`;
+      mountDialog((close) => {
+        let dialog = document.createElement("div");
+        dialog.className = "dshWsExtDialog";
+        let title = document.createElement("h2");
+        title.textContent = `\u8BBE\u5B9A\u672C\u5730\u540C\u6B65\u76EE\u5F55 \u2014 ${name}`;
+        let hint = document.createElement("p");
+        hint.textContent = "\u8FD9\u4E2A\u8FDC\u7AEF\u5DE5\u4F5C\u533A\u7684\u5185\u5BB9\u4F1A\u81EA\u52A8\u540C\u6B65\u5230\u672C\u673A\u76EE\u5F55\uFF1B\u5728\u672C\u673A\u76EE\u5F55\u91CC\u653E\u7684\u6587\u4EF6\u4E5F\u4F1A\u81EA\u52A8\u56DE\u4F20\u5230\u8FDC\u7AEF\u5DE5\u4F5C\u533A\u3002";
+        let { row, input } = fieldRow("\u672C\u673A\u76EE\u5F55\uFF08\u8FD9\u53F0\u7535\u8111\u4E0A\uFF09", suggested), error = document.createElement("p");
+        error.className = "dshWsExtError";
+        let ok = document.createElement("p");
+        ok.className = "dshWsExtOk";
+        let actions = document.createElement("div");
+        actions.className = "dshWsExtActions";
+        let cancel = document.createElement("button");
+        cancel.type = "button", cancel.textContent = "\u53D6\u6D88", cancel.addEventListener("click", close);
+        let commit = document.createElement("button");
+        return commit.type = "button", commit.className = "isPrimary", commit.textContent = "\u5F00\u59CB\u540C\u6B65", commit.addEventListener("click", () => {
+          let localPath = input.value.trim();
+          if (localPath === "") {
+            error.textContent = "\u8BF7\u586B\u5199\u672C\u673A\u76EE\u5F55";
+            return;
+          }
+          commit.disabled = !0, cancel.disabled = !0, error.textContent = "", control("sync.bind", { workspaceTitle: name, localPath }).then((result) => {
+            if (diag("sync.bind", { workspace: name, ok: result?.ok !== !1 }), result?.ok === !1) {
+              error.textContent = result.text ?? "\u7ED1\u5B9A\u5931\u8D25", commit.disabled = !1, cancel.disabled = !1;
+              return;
+            }
+            ok.textContent = result?.text ?? "\u5DF2\u7ED1\u5B9A\uFF0C\u7A0D\u540E\u5F00\u59CB\u540C\u6B65", commit.textContent = "\u5B8C\u6210", commit.disabled = !1, commit.onclick = close;
+          }).catch((reason) => {
+            diag("sync.bind.error", { message: String(reason?.message ?? reason) }), error.textContent = String(reason?.message ?? reason), commit.disabled = !1, cancel.disabled = !1;
+          });
+        }), actions.append(cancel, commit), dialog.append(title, hint, row, error, ok, actions), setTimeout(() => input.focus(), 0), dialog;
+      });
+    }, openRemoteWorkspaceDialog = () => {
+      mountDialog((close) => {
+        let dialog = document.createElement("div");
+        dialog.className = "dshWsExtDialog";
+        let title = document.createElement("h2");
+        title.textContent = "\u6DFB\u52A0\u8FDC\u7AEF\u5DE5\u4F5C\u533A";
+        let hint = document.createElement("p");
+        hint.textContent = "\u586B\u5199\u8FDC\u7AEF\u4E3B\u673A\u4E0A\u7684\u7EDD\u5BF9\u8DEF\u5F84\uFF08\u4F8B\u5982 /data/projects/xxx\uFF09\uFF0C\u8FDC\u7AEF\u4F1A\u4EE5\u5B83\u4F5C\u4E3A\u5DE5\u4F5C\u533A\u6253\u5F00\u3002";
+        let { row, input } = fieldRow("\u8FDC\u7AEF\u7EDD\u5BF9\u8DEF\u5F84", ""), error = document.createElement("p");
+        error.className = "dshWsExtError";
+        let actions = document.createElement("div");
+        actions.className = "dshWsExtActions";
+        let cancel = document.createElement("button");
+        cancel.type = "button", cancel.textContent = "\u53D6\u6D88", cancel.addEventListener("click", close);
+        let commit = document.createElement("button");
+        return commit.type = "button", commit.className = "isPrimary", commit.textContent = "\u6253\u5F00", commit.addEventListener("click", () => {
+          let path = input.value.trim();
+          if (path === "") {
+            error.textContent = "\u8BF7\u586B\u5199\u8FDC\u7AEF\u8DEF\u5F84";
+            return;
+          }
+          commit.disabled = !0, targetDeviceId().then((deviceId) => {
+            if (deviceId === void 0) throw new Error("\u5C1A\u672A\u8FDE\u63A5\u8FDC\u7AEF\u4E3B\u673A");
+            return control("workspace.open", { targetDeviceId: deviceId, path });
+          }).then(() => {
+            diag("workspace.open.remote", { path }), close();
+          }).catch((reason) => {
+            diag("workspace.open.remote.error", { message: String(reason?.message ?? reason) }), error.textContent = String(reason?.message ?? reason), commit.disabled = !1;
+          });
+        }), actions.append(cancel, commit), dialog.append(title, hint, row, error, actions), setTimeout(() => input.focus(), 0), dialog;
+      });
+    }, enhanceAddButtons = () => {
+      for (let label of ADD_WORKSPACE_LABELS) {
+        let native = document.querySelector(`button[aria-label="${label}"]`);
+        if (native === null || native.dataset.dshWsExtEnhanced === "1") continue;
+        native.dataset.dshWsExtEnhanced = "1", native.setAttribute("aria-label", LOCAL_ITEM_LABEL), native.setAttribute("title", LOCAL_ITEM_LABEL);
+        let remoteButton = native.cloneNode(!0);
+        remoteButton.removeAttribute("data-dsh-ws-ext-enhanced"), remoteButton.dataset.dshWsExt = "remote", remoteButton.setAttribute("aria-label", REMOTE_ITEM_LABEL), remoteButton.setAttribute("title", REMOTE_ITEM_LABEL);
+        let svg = remoteButton.querySelector("svg");
+        svg !== null && (svg.setAttribute("viewBox", "0 0 16 16"), svg.innerHTML = '<path d="M4.6 12.5h6.9a2.9 2.9 0 0 0 .3-5.78A4.2 4.2 0 0 0 3.9 5.6 2.6 2.6 0 0 0 4.6 12.5Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>'), remoteButton.addEventListener("click", (event) => {
+          event.preventDefault(), openRemoteWorkspaceDialog();
+        }), native.after(remoteButton), injected.add(remoteButton), diag("addButtons.injected", { label, mode: "local+remote", svgReplaced: svg !== null });
+      }
+      let rows = Array.from(document.querySelectorAll('[role="menuitem"]'));
+      rows.length > 0 && diag("addMenu.probe", { labels: rows.map((row) => (row.textContent ?? "").trim().slice(0, 40)).slice(0, 14) });
+      for (let row of rows) {
+        if (row.dataset.dshWsExtAddEnhanced === "1") continue;
+        let label = (row.textContent ?? "").trim();
+        if (!isAddWorkspaceLabel(label)) continue;
+        row.dataset.dshWsExtAddEnhanced = "1", row.textContent = LOCAL_ITEM_LABEL;
+        let remoteRow = row.cloneNode(!0);
+        remoteRow.removeAttribute("data-dsh-ws-ext-add-enhanced"), remoteRow.textContent = REMOTE_ITEM_LABEL, remoteRow.addEventListener("click", (event) => {
+          event.preventDefault(), event.stopPropagation(), document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: !0 })), openRemoteWorkspaceDialog();
+        }), row.after(remoteRow), injected.add(remoteRow), diag("addMenuRows.injected", { matched: label });
+      }
+    }, injectSyncItem = (workspaceName) => {
+      if (!isRemoteWorkspace(workspaceName)) return;
+      let items = Array.from(document.querySelectorAll('[role="menuitem"]'));
+      if (items.length === 0 || items.some((item2) => item2.dataset.dshWsExtSync === "1")) return;
+      let template = items[items.length - 1], parent = template.parentElement;
+      if (parent === null) return;
+      let item = template.cloneNode(!0);
+      item.dataset.dshWsExtSync = "1", item.textContent = SYNC_ITEM_LABEL, item.addEventListener("click", (event) => {
+        event.preventDefault(), event.stopPropagation(), document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: !0 })), document.body.click(), openSyncDialog(workspaceName);
+      }), parent.append(item), injected.add(item), diag("syncItem.injected", { workspace: workspaceName });
+    }, onCaptureClick = (event) => {
+      let button = event.target?.closest?.("button[aria-label]");
+      if (button == null) return;
+      let name = workspaceNameFromAria(button.getAttribute("aria-label") ?? "");
+      name !== void 0 && setTimeout(() => injectSyncItem(name), 0);
+    };
+    document.addEventListener("click", onCaptureClick, !0), disposers.push(() => document.removeEventListener("click", onCaptureClick, !0));
+    let observer = new MutationObserver(() => {
+      enhanceAddButtons();
+    });
+    return observer.observe(document.body, { childList: !0, subtree: !0 }), disposers.push(() => observer.disconnect()), enhanceAddButtons(), diag("extras.installed"), () => {
+      for (let dispose of disposers.reverse()) dispose();
+      for (let node of injected) node.remove();
+      injected.clear();
+    };
+  }
+
   // src/client.ts
   var clientModuleId = "ds-harness-remote", pendingWorkspaceSelectionKey = "dsh-remote:pending-workspace-selection", deepSeekWorkspaceIcon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAAACVBMVEUAAADy8vXx8fUsA3vyAAAAAXRSTlMAQObYZgAAAOxJREFUWMPtlsEOwyAMQxP+/6OnTZMGxHGcot3wDYgfhkJbs6urprzveGtu9d1NgEdto8w93GuA7zPS2RFg7ynsCOAokbtAmLr2YaeKgJ6fxpT8jCAC0qSqPyNoO5DXdvyouj4ClFAdYaDxK09uiBDCIYBf6CxLesnR0uF2pG+JmhCqrUb0AOvjjoQaYDTCEAAgMg5grhAeAQIB+/M15IcKlnUIp4CkTCd0AKb4zVsRSJVGYEVzT0agK107IMGMEurvromEpaX4wzk/IKw378kq4LafED6Oowxfk7AP2q8W16EdM3p29Eyvrv6vF0WIBfBziKyCAAAAAElFTkSuQmCC", gptWorkspaceIcon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAAAclBMVEX////v7+++wMf////s7O3k5OTExcrX2Ny6vMTv8PPW19yXmqRqboJmaHd3eoaqrLPs7fGMjpfb3eKlpq1eYXOxs7pWWWd+gY5HSVdRVGVub3k+QU74+Pg4OkcvMT1ISlUoKjUiIy4fICueoKkaGyUSFB21Bp+qAAAAAXRSTlMAQObYZgAABChJREFUWMPtl916qjoQhlsdEwIECEgMYCBxx/u/xT1DrFUL1LO1DtY8LSLJvPnmB4gfH//sr7TPDfvdebf/xXZbkE/4zZ0MVhGHd9zJDsv+7F3//Z69tT5wljAu3tXw+TIlzXKJlhflYmJ+5uF5WpWhb54X+C/zZCmT2wJA4dJZwus0UYjIGqWyMhVbEp4yKNRRqlv0opW5PJLJ4rFJXvP4JKDRMqturBZjkMVJFYjR6iHQDQDI4+k2k51wZbWrqwp4mR/1CVYATyko9TFGxBUqL5IvMbXSWt0T8bkGgFLqgqZBI/Uxbx5UAxLaNcCNLBpttM7wbCc1pmJOpWAsDtey68UaQMyrFgb9uxLPjqg3+nGluyKN0XUdWw0BJ0NvTFFqgzpr9J+Dh4w0Ga1qkqBNswagxdRgFPAbgHRQG5jumGWyMxrTIaRRa4AzFs0YrNMXgI4MJWnsKYFhGNMnIh/mBOPsV8CZBFjN9w8ArowxnZzDr5IcvxTaKpxJCVsoI3SWysz1UM4AqQdzlCgho1IKrK+x1mKFzisANtgEU8E7GwHDgOqxe4w9tnM166wbaA2xBMBLrTWcAGYGdCiYVUJUrMCF+7l6gklrW1RwPi8ByjuActANqhKzVWoYrFGcCFzbDgNaBrTWpncFQMcI2DfWoAiDqRCiHcYM/ZdCEKkZqfR8spj4F0CiJjv2gHL6URNoCQDaYacL6O1oFDO2eQDUFP7AKdCRdC4CRDZaNifbjA41l/uYb/SZMAFNTBGzY7sG4J2jTsJgToOzIzXF3HZqBpSOAGduXbkGEKV1OqVGqRJpRxtvwbSw5IqAiUJItwBCOT9R32FCGo3nCkAN3t0UTBRC6zDONcBeOee9pr4T+ASbnDOdc5OmtREwEEB5w8Wqgt4bOV5c7Lt9iiK8zdP/IsBbutUGX4gNwEVCqd3FUt/xYnRWt7BvPBYQjwjAGXa3ASguHVAZ/WXKlA3eZDX1wRegFsr7E2wAlB9xFbx/7MV70kFT8aqNgLL3F8nFBmA3hrn/IJHjKJOK2oj1WI4Z4FzwN/81AOhgYD6v2xbIvaZIurLC9AfvB1WLTYAoXejF1xeBL5cpBIyEbmxkZymIXwDQh1BAfOrhI1lfwtgz8tozF5T4ttf3+32AyxC6klwAgw/YVTHpoK82xYt3wLP/Bw4AAI4D7/01TLKXBj9NEz2wEuGiKpoy68S/FwCLMQAZ3gXhihaCa25vQo6RyToOz9PE6wYjJgGi1YnqZX8qMIK+TDlnargGzSv4NvFjlwXf/nfLLMrAB4O/Xl3BH0d+RIASFgDA8IYMIXgr2+cBsbDdPSwAAHjSZFmb3txETCKIxc0uWwI8rxsLJcTiVndNwyMgKljbbNN2/zcEAja2+4RgIDYN2Bu/WtAOaEodnu2dnzz/7I/Y/w/LaEcX/MdfAAAAAElFTkSuQmCC";
   function storedWorkspaceSelection() {
@@ -4071,7 +4241,13 @@ Minimum version required to store current data is: ` + bestVersion + `.
           };
           return control("status").then((initial) => observe(initial?.mode)).catch(() => {
           }), statusFeed.subscribe((status) => observe(status?.mode));
-        }, "ds-harness-remote: reload once after a Host-side mode switch"), ctx.effect(() => {
+        }, "ds-harness-remote: reload once after a Host-side mode switch"), ctx.effect(() => installWorkspaceExtras({
+          control: (endpoint, payload) => control(endpoint, payload),
+          diag: (event, data) => {
+            control("ui.diag", { event, ...data ?? {} }).catch(() => {
+            });
+          }
+        }), "ds-harness-remote: workspace extras"), ctx.effect(() => {
           let disposed = !1, unsubscribeWorkspaces, unsubscribeSessions, selection, opening = !1, reconcile = () => {
             if (disposed || opening || selection === void 0) return;
             let pending = selection, workspaceSnapshot = ctx.workspaces.list.getSnapshot();

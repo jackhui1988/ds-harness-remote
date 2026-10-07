@@ -5110,6 +5110,7 @@ var LoopbackPreview = class {
 
 // src/client-runtime.ts
 import { join as join4 } from "node:path";
+import { existsSync as existsSync2, readFileSync, writeFileSync as writeFileSync2 } from "node:fs";
 
 // ../client-core/dist/remote-gateway.js
 var DIRECT_REMOTE_CALL_BYTES = 2 * 1024 * 1024;
@@ -18803,7 +18804,7 @@ function normalizeServerUrl(value) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION = "0.4.27-fork.9";
+var PLUGIN_VERSION = "0.4.27-fork.12";
 
 // src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -20490,12 +20491,13 @@ var HOST_AUTHORIZATION_ERRORS = /* @__PURE__ */ new Set([
   "TOKEN_EXPIRED"
 ]);
 var ClientModeRuntime = class {
-  constructor(config, identities, server, apiProxy, typertGateway, logger, host, rtcFactoryProvider = loadNodeRtcFactory) {
+  constructor(config, identities, server, apiProxy, typertGateway, logger, host, syncService, rtcFactoryProvider = loadNodeRtcFactory) {
     this.config = config;
     this.identities = identities;
     this.server = server;
     this.logger = logger;
     this.host = host;
+    this.syncService = syncService;
     this.rtcFactoryProvider = rtcFactoryProvider;
     this.proxySwitch = apiProxy === void 0 ? void 0 : new ApiProxySwitch(apiProxy);
     this.gatewaySwitch = new TypertGatewaySwitch(typertGateway);
@@ -21396,6 +21398,39 @@ var ClientModeRuntime = class {
           pendingSelection: this.pendingWorkspaceSelection,
           merged: this.mergedTarget?.debugSnapshot() ?? null
         });
+      }
+      if (endpoint === "ui.diag") {
+        try {
+          const value = record4(payload);
+          const path = join4(this.identities.directory, "ui-diag.json");
+          const previous = existsSync2(path) ? JSON.parse(readFileSync(path, "utf8")) : [];
+          const entries = [...Array.isArray(previous) ? previous : [], { at: (/* @__PURE__ */ new Date()).toISOString(), ...value }].slice(-300);
+          writeFileSync2(path, JSON.stringify(entries, null, 2));
+        } catch {
+        }
+        return ok2({ written: true });
+      }
+      if (endpoint === "sync.bind") {
+        const value = record4(payload);
+        const wanted = typeof value.workspaceTitle === "string" ? value.workspaceTitle.trim() : "";
+        const localPath = typeof value.localPath === "string" ? value.localPath.trim() : "";
+        if (wanted.length === 0 || localPath.length === 0) {
+          throw new ClientModeError("INVALID_MESSAGE", "A workspace title and a local path are required.");
+        }
+        const connected = this.connected;
+        if (connected === void 0) throw new ClientModeError("HOST_OFFLINE", "Not connected to a Host; connect first.");
+        const service = this.syncService?.();
+        if (service === void 0) {
+          throw new ClientModeError("UNSUPPORTED", "dsh-sync is not installed in this Host, so nothing can be bound.");
+        }
+        const workspaces = await this.listRemoteWorkspaces(connected.target.deviceId);
+        const stripped = (text) => (text ?? "").replace(/^\[远端\]\s*/, "");
+        const match = workspaces.find((w) => w.title === wanted) ?? workspaces.find((w) => stripped(w.title) === wanted) ?? workspaces.find((w) => (w.title ?? "").includes(wanted) || (w.path ?? "").includes(wanted));
+        if (match === void 0) {
+          throw new ClientModeError("NOT_FOUND", `No workspace on the connected Host matches \u201C${wanted}\u201D.`);
+        }
+        const result = await service.bind({ remotePath: match.path, localPath, title: stripped(match.title) });
+        return ok2(result);
       }
       if (endpoint === "codex.workspace.open") {
         const value = record4(payload);
@@ -25266,7 +25301,7 @@ function isRecord10(value) {
 
 // src/codex/domain.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
-import { accessSync, constants, existsSync as existsSync2, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync as existsSync3, readFileSync as readFileSync2 } from "node:fs";
 import { readdir as readdir2, realpath, stat as stat4 } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
 import { basename as basename3, isAbsolute as isAbsolute3, join as join6, relative, resolve as resolve2 } from "node:path";
@@ -26721,12 +26756,12 @@ function codexBinaryCandidates(configured, hostPlatform = process.platform, user
   ].flatMap((chatGptApp) => {
     const codexCli = join6(chatGptApp, "Contents", "Resources", "codex-cli");
     try {
-      const manifest = JSON.parse(readFileSync(join6(codexCli, "codex-package.json"), "utf8"));
+      const manifest = JSON.parse(readFileSync2(join6(codexCli, "codex-package.json"), "utf8"));
       if (!isRecord13(manifest) || typeof manifest.entrypoint !== "string" || manifest.entrypoint.length === 0) {
         return [];
       }
       const candidate = join6(codexCli, manifest.entrypoint);
-      if (!existsSync2(candidate)) return [];
+      if (!existsSync3(candidate)) return [];
       accessSync(candidate, constants.X_OK);
       return [candidate];
     } catch {
@@ -28723,7 +28758,8 @@ async function activate(ctx, readConfig, entryId, tuiBinding) {
       apiProxy,
       nativeTypertGateway,
       logger,
-      hostControl
+      hostControl,
+      () => ctx.get("dshSync")
     );
   }
   const controlRuntime = connection === void 0 ? void 0 : new PluginControlRuntime(config, defaultIdentityDirectory, settingsBinding, clientRuntime, hostControl);
