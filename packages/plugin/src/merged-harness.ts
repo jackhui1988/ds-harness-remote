@@ -233,6 +233,27 @@ async function firstFrame(it: AsyncIterator<unknown>): Promise<any> {
   return r.value
 }
 
+/** How long a side may stay silent before the merged baseline proceeds without it. */
+const FOLLOW_BASELINE_TIMEOUT_MS = 4_000
+
+/** First frame of a stream, or undefined when it takes longer than `ms`; the iterator stays usable. */
+async function firstFrameWithin(it: AsyncIterator<unknown>, ms: number): Promise<any | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const raced = await Promise.race([
+      it.next(),
+      new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), ms); timer.unref?.() }),
+    ])
+    if (raced === undefined) return undefined
+    if ((raced as IteratorResult<unknown>).done) return undefined
+    return (raced as IteratorResult<unknown>).value
+  } catch {
+    return undefined
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Endpoint routing tables
 // ---------------------------------------------------------------------------
@@ -267,6 +288,8 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
   private stats = {
     installedAt: new Date().toISOString(),
     followsOpened: 0,
+    /** Dedicated visibility for the merged workspace follow (the "ungrouped" path). */
+    follow: { opened: 0, baselineLocal: 0, baselineRemote: 0, errors: [] as Array<{ at: string; where: string; message: string }> },
     baselines: [] as Array<{ at: string; localItems: number; remoteItems: number; sampleRemoteTagged: string[] }>,
     increments: { local: 0, remote: 0 },
     dispatch: { local: 0, remote: 0, byEndpoint: {} as Record<string, number> },
@@ -304,6 +327,13 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     this.stats.errors.push({ at: new Date().toISOString(), where, message: String((error as Error)?.message ?? error) })
     if (this.stats.errors.length > 20) this.stats.errors.shift()
     this.writeDebug()
+  }
+
+  /** Same, for the merged workspace follow (the "ungrouped" path), kept separately for visibility. */
+  private noteFollowError(where: string, error: unknown): void {
+    this.stats.follow.errors.push({ at: new Date().toISOString(), where, message: String((error as Error)?.message ?? error) })
+    if (this.stats.follow.errors.length > 20) this.stats.follow.errors.shift()
+    this.noteError(`follow:${where}`, error)
   }
 
   private strip = (id: string): string => parseId(this.deviceId, id).raw
@@ -364,7 +394,7 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
   }
 
   async open(endpoint: string, payload: unknown, signal: AbortSignal): Promise<AsyncIterable<unknown>> {
-    if (endpoint === 'workspace/follow') return this.mergedWorkspaceFollow(signal)
+    if (endpoint === 'workspace/follow') return this.mergedWorkspaceFollow(payload, signal)
     const owner = this.route(endpoint, payload)
     this.stats.streams[owner === 'local' ? 'local' : 'remote']++
     this.stats.streamsOpened[endpoint] = (this.stats.streamsOpened[endpoint] ?? 0) + 1
@@ -392,15 +422,32 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     return this.tagPayload(await this.remote.invoke(stripped))
   }
 
-  private async mergedWorkspaceFollow(signal: AbortSignal): Promise<AsyncIterable<unknown>> {
+  private async mergedWorkspaceFollow(payload: unknown, signal: AbortSignal): Promise<AsyncIterable<unknown>> {
+    // This merged follow is the ONLY source of workspace rosters for the sidebar:
+    // without it every session renders as "ungrouped". It returns before the
+    // generic stream counters, so instrument it here — a failure used to be
+    // completely invisible (followsOpened stayed 0 while the UI silently got no
+    // rosters at all).
+    this.stats.follow.opened++
+    this.writeDebug(true)
+    // Pass the caller's payload through unchanged: the real gateway validates it
+    // (`{ args: … }`) and rejects an empty object with `gateway/arguments-invalid`,
+    // which aborted the whole merged stream before it produced a single frame.
+    const remotePayload = this.stripPayload(payload)
     const [localStream, remoteStream] = await Promise.all([
-      this.local.open('workspace/follow', {}, signal),
-      this.remote.open('workspace/follow', {}, signal),
+      this.local.open('workspace/follow', payload, signal)
+        .catch((error) => { this.noteFollowError('local-open', error); return undefined }),
+      this.remote.open('workspace/follow', remotePayload, signal)
+        .catch((error) => { this.noteFollowError('remote-open', error); return undefined }),
     ])
-    const localIt = localStream[Symbol.asyncIterator]()
-    const remoteIt = remoteStream[Symbol.asyncIterator]()
-    const lb = await firstFrame(localIt)
-    const rb = await firstFrame(remoteIt)
+    const localIt = localStream === undefined ? undefined : localStream[Symbol.asyncIterator]()
+    const remoteIt = remoteStream === undefined ? undefined : remoteStream[Symbol.asyncIterator]()
+    const lb = localIt === undefined ? undefined : await firstFrameWithin(localIt, FOLLOW_BASELINE_TIMEOUT_MS)
+    const rb = remoteIt === undefined ? undefined : await firstFrameWithin(remoteIt, FOLLOW_BASELINE_TIMEOUT_MS)
+    if (lb === undefined) this.noteFollowError('local-baseline', new Error('no baseline (open failed or timed out)'))
+    else this.stats.follow.baselineLocal++
+    if (rb === undefined) this.noteFollowError('remote-baseline', new Error('no baseline (open failed or timed out)'))
+    else this.stats.follow.baselineRemote++
 
     const queue = new FrameQueue()
     const order = new MergedArrayState(this.deviceId)
@@ -431,7 +478,8 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     if (this.stats.baselines.length > 10) this.stats.baselines.shift()
     this.writeDebug(true)
 
-    let activePumps = 2
+    let activePumps = (localIt === undefined ? 0 : 1) + (remoteIt === undefined ? 0 : 1)
+    if (activePumps === 0) queue.close()
     const pump = async (it: AsyncIterator<unknown>, remoteSide: boolean): Promise<void> => {
       try {
         while (!signal.aborted) {
@@ -467,12 +515,12 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
 
     signal.addEventListener('abort', () => {
       queue.close()
-      void localIt.return?.()
-      void remoteIt.return?.()
+      void localIt?.return?.()
+      void remoteIt?.return?.()
     }, { once: true })
 
-    void pump(localIt, false)
-    void pump(remoteIt, true)
+    if (localIt !== undefined) void pump(localIt, false)
+    if (remoteIt !== undefined) void pump(remoteIt, true)
     return queue.iterate()
   }
 }

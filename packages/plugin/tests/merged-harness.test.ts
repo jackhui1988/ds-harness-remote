@@ -198,6 +198,68 @@ describe('workspace/follow merge helpers', () => {
 })
 
 describe('merged workspace/follow stream', () => {
+  it('passes the caller payload to both sides and emits a merged baseline (regression: {} aborted the stream)', async () => {
+    const seen: Array<{ side: string; payload: any }> = []
+    const local: LocalTypertGateway = {
+      supportsCarrier: true,
+      failure: (e) => ({ code: 'x', message: String(e), details: {} }),
+      invoke: async () => { throw new Error('unused') },
+      dispatch: async () => ({ ok: true, value: {} }) as TypertRpcResult,
+      open: async (_endpoint: string, payload: unknown) => {
+        // The real gateway validates the payload shape and rejects it without `args`.
+        if ((payload as any)?.args === undefined) throw new Error('gateway/arguments-invalid')
+        seen.push({ side: 'local', payload })
+        return (async function* () {
+          yield { type: 'baseline', value: { items: [{ workspaceId: 'wl', title: 'local', sessionIds: ['sl'] }], archivedSessionIds: [], pinnedSessionIds: [] } }
+        })()
+      },
+    } as unknown as LocalTypertGateway
+    const remote: RemoteTypertGatewayTarget = {
+      invoke: async () => { throw new Error('unused') },
+      dispatch: async () => ({ ok: true }),
+      open: async (_endpoint: string, payload: unknown) => {
+        seen.push({ side: 'remote', payload })
+        return (async function* () {
+          yield { type: 'baseline', value: { items: [{ workspaceId: 'wr', title: 'remote', sessionIds: ['sr'] }], archivedSessionIds: [], pinnedSessionIds: [] } }
+        })()
+      },
+    }
+    const merged = new MergedHarnessTarget(remote, local, DEV)
+    const payload = args({})
+    const out: any[] = []
+    for await (const f of await merged.open('workspace/follow', payload, signal)) out.push(f)
+
+    expect(seen.map((s) => s.side).sort()).toEqual(['local', 'remote'])
+    expect(seen.find((s) => s.side === 'local')!.payload).toEqual(payload) // unchanged, not {}
+    expect(out[0].type).toBe('baseline')
+    expect(out[0].value.items.map((v: any) => v.workspaceId)).toEqual(['wl', tagId(DEV, 'wr')])
+    const snap: any = merged.debugSnapshot()
+    expect(snap.follow.baselineLocal).toBe(1)
+    expect(snap.follow.baselineRemote).toBe(1)
+  })
+
+  it('degrades to the surviving side when the local follow cannot open', async () => {
+    const local = {
+      ...fakeLocal([]),
+      open: async () => { throw new Error('local gateway refused') },
+    } as unknown as LocalTypertGateway
+    const remote: RemoteTypertGatewayTarget = {
+      invoke: async () => { throw new Error('unused') },
+      dispatch: async () => ({ ok: true }),
+      open: async () => (async function* () {
+        yield { type: 'baseline', value: { items: [{ workspaceId: 'wr', title: 'remote', sessionIds: ['sr'] }], archivedSessionIds: [], pinnedSessionIds: [] } }
+      })(),
+    }
+    const merged = new MergedHarnessTarget(remote, local, DEV)
+    const out: any[] = []
+    for await (const f of await merged.open('workspace/follow', args({}), signal)) out.push(f)
+    expect(out[0].type).toBe('baseline')
+    expect(out[0].value.items.map((v: any) => v.workspaceId)).toEqual([tagId(DEV, 'wr')])
+    const snap: any = merged.debugSnapshot()
+    expect(snap.follow.baselineRemote).toBe(1)
+    expect(snap.follow.errors.some((e: any) => e.where === 'local-open')).toBe(true)
+  })
+
   it('$events frames get remote ids tagged so session rows match workspace rosters', async () => {
     const frames = [
       { type: 'ready', clientId: 'c1', host: { home: '/home/x' } },

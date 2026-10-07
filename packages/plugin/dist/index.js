@@ -15724,10 +15724,25 @@ var FrameQueue = class {
     }
   }
 };
-async function firstFrame(it) {
-  const r = await it.next();
-  if (r.done) throw new Error("workspace/follow closed before baseline");
-  return r.value;
+var FOLLOW_BASELINE_TIMEOUT_MS = 4e3;
+async function firstFrameWithin(it, ms) {
+  let timer;
+  try {
+    const raced = await Promise.race([
+      it.next(),
+      new Promise((resolve4) => {
+        timer = setTimeout(() => resolve4(void 0), ms);
+        timer.unref?.();
+      })
+    ]);
+    if (raced === void 0) return void 0;
+    if (raced.done) return void 0;
+    return raced.value;
+  } catch {
+    return void 0;
+  } finally {
+    if (timer !== void 0) clearTimeout(timer);
+  }
 }
 var WORKSPACE_SCOPED = /* @__PURE__ */ new Set([
   "workspace/rename",
@@ -15770,6 +15785,8 @@ var MergedHarnessTarget = class {
   stats = {
     installedAt: (/* @__PURE__ */ new Date()).toISOString(),
     followsOpened: 0,
+    /** Dedicated visibility for the merged workspace follow (the "ungrouped" path). */
+    follow: { opened: 0, baselineLocal: 0, baselineRemote: 0, errors: [] },
     baselines: [],
     increments: { local: 0, remote: 0 },
     dispatch: { local: 0, remote: 0, byEndpoint: {} },
@@ -15796,6 +15813,12 @@ var MergedHarnessTarget = class {
     this.stats.errors.push({ at: (/* @__PURE__ */ new Date()).toISOString(), where, message: String(error?.message ?? error) });
     if (this.stats.errors.length > 20) this.stats.errors.shift();
     this.writeDebug();
+  }
+  /** Same, for the merged workspace follow (the "ungrouped" path), kept separately for visibility. */
+  noteFollowError(where, error) {
+    this.stats.follow.errors.push({ at: (/* @__PURE__ */ new Date()).toISOString(), where, message: String(error?.message ?? error) });
+    if (this.stats.follow.errors.length > 20) this.stats.follow.errors.shift();
+    this.noteError(`follow:${where}`, error);
   }
   strip = (id4) => parseId(this.deviceId, id4).raw;
   stripPayload = (payload) => stripRemoteValues(payload, this.deviceId);
@@ -15851,7 +15874,7 @@ var MergedHarnessTarget = class {
     return { ok: true, value };
   }
   async open(endpoint, payload, signal) {
-    if (endpoint === "workspace/follow") return this.mergedWorkspaceFollow(signal);
+    if (endpoint === "workspace/follow") return this.mergedWorkspaceFollow(payload, signal);
     const owner = this.route(endpoint, payload);
     this.stats.streams[owner === "local" ? "local" : "remote"]++;
     this.stats.streamsOpened[endpoint] = (this.stats.streamsOpened[endpoint] ?? 0) + 1;
@@ -15872,15 +15895,28 @@ var MergedHarnessTarget = class {
     const stripped = { ...request, args: this.stripPayload(request.args) };
     return this.tagPayload(await this.remote.invoke(stripped));
   }
-  async mergedWorkspaceFollow(signal) {
+  async mergedWorkspaceFollow(payload, signal) {
+    this.stats.follow.opened++;
+    this.writeDebug(true);
+    const remotePayload = this.stripPayload(payload);
     const [localStream, remoteStream] = await Promise.all([
-      this.local.open("workspace/follow", {}, signal),
-      this.remote.open("workspace/follow", {}, signal)
+      this.local.open("workspace/follow", payload, signal).catch((error) => {
+        this.noteFollowError("local-open", error);
+        return void 0;
+      }),
+      this.remote.open("workspace/follow", remotePayload, signal).catch((error) => {
+        this.noteFollowError("remote-open", error);
+        return void 0;
+      })
     ]);
-    const localIt = localStream[Symbol.asyncIterator]();
-    const remoteIt = remoteStream[Symbol.asyncIterator]();
-    const lb = await firstFrame(localIt);
-    const rb = await firstFrame(remoteIt);
+    const localIt = localStream === void 0 ? void 0 : localStream[Symbol.asyncIterator]();
+    const remoteIt = remoteStream === void 0 ? void 0 : remoteStream[Symbol.asyncIterator]();
+    const lb = localIt === void 0 ? void 0 : await firstFrameWithin(localIt, FOLLOW_BASELINE_TIMEOUT_MS);
+    const rb = remoteIt === void 0 ? void 0 : await firstFrameWithin(remoteIt, FOLLOW_BASELINE_TIMEOUT_MS);
+    if (lb === void 0) this.noteFollowError("local-baseline", new Error("no baseline (open failed or timed out)"));
+    else this.stats.follow.baselineLocal++;
+    if (rb === void 0) this.noteFollowError("remote-baseline", new Error("no baseline (open failed or timed out)"));
+    else this.stats.follow.baselineRemote++;
     const queue = new FrameQueue();
     const order = new MergedArrayState(this.deviceId);
     const archived = new MergedArrayState(this.deviceId);
@@ -15901,7 +15937,8 @@ var MergedHarnessTarget = class {
     });
     if (this.stats.baselines.length > 10) this.stats.baselines.shift();
     this.writeDebug(true);
-    let activePumps = 2;
+    let activePumps = (localIt === void 0 ? 0 : 1) + (remoteIt === void 0 ? 0 : 1);
+    if (activePumps === 0) queue.close();
     const pump = async (it, remoteSide) => {
       try {
         while (!signal.aborted) {
@@ -15934,11 +15971,11 @@ var MergedHarnessTarget = class {
     };
     signal.addEventListener("abort", () => {
       queue.close();
-      void localIt.return?.();
-      void remoteIt.return?.();
+      void localIt?.return?.();
+      void remoteIt?.return?.();
     }, { once: true });
-    void pump(localIt, false);
-    void pump(remoteIt, true);
+    if (localIt !== void 0) void pump(localIt, false);
+    if (remoteIt !== void 0) void pump(remoteIt, true);
     return queue.iterate();
   }
 };
@@ -18766,7 +18803,7 @@ function normalizeServerUrl(value) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION = "0.4.27-fork.8";
+var PLUGIN_VERSION = "0.4.27-fork.9";
 
 // src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
