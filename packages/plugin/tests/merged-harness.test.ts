@@ -15,6 +15,8 @@ import {
   tagId,
   parseId,
   isTagged,
+  tagRemoteValues,
+  stripRemoteValues,
   MergedArrayState,
   REMOTE_TITLE_MARKER,
 } from '../src/merged-harness.js'
@@ -135,6 +137,33 @@ describe('routing', () => {
   })
 })
 
+describe('object-key tagging (session/control projections maps)', () => {
+  const uid = 'session-12345678-1234-1234-1234-123456789abc'
+
+  it('tags map KEYS shaped like session ids and round-trips through strip', () => {
+    const baseline = { type: 'baseline', value: { queues: {}, jobs: {}, projections: { [uid]: { title: 'x' } } } }
+    const tagged: any = tagRemoteValues(baseline, DEV)
+    const taggedKey = tagId(DEV, uid)
+    expect(Object.keys(tagged.value.projections)).toEqual([taggedKey])
+    expect(tagged.value.projections[taggedKey]).toEqual({ title: 'x' })
+    const back: any = stripRemoteValues(tagged, DEV)
+    expect(Object.keys(back.value.projections)).toEqual([uid])
+  })
+
+  it('session/control stream from remote is key-tagged end to end', async () => {
+    const frames = [{ type: 'baseline', value: { queues: {}, jobs: {}, projections: { [uid]: { v: 1 } } } }]
+    const remote: RemoteTypertGatewayTarget = {
+      invoke: async () => { throw new Error('unused') },
+      dispatch: async () => ({ ok: true }),
+      open: async () => (async function* () { yield* frames })(),
+    }
+    const merged = new MergedHarnessTarget(remote, fakeLocal([]), DEV)
+    const out: any[] = []
+    for await (const f of await merged.open('session/control', {}, new AbortController().signal)) out.push(f)
+    expect(Object.keys(out[0].value.projections)[0]).toBe(tagId(DEV, uid))
+  })
+})
+
 describe('workspace/follow merge helpers', () => {
   it('baseline merges items and registry arrays, tagging + titling remote rows', () => {
     const lb = { items: [{ workspaceId: 'wl', title: 'local', sessionIds: ['sl'] }], archivedSessionIds: ['al'], pinnedSessionIds: ['pl'] }
@@ -149,14 +178,14 @@ describe('workspace/follow merge helpers', () => {
     expect(frame.value.pinnedSessionIds).toEqual(['pl', tagId(DEV, 'pr')])
   })
 
-  it('retagIncrement tags upsert/remove and passes others through', () => {
+  it('retagIncrement tags upsert/remove and value-tags unknown frame types', () => {
     const up = retagIncrement(DEV, { type: 'upsert', workspace: { workspaceId: 'wr', title: 't', sessionIds: ['s'] } })
     expect(up.workspace.workspaceId).toBe(tagId(DEV, 'wr'))
     expect(up.workspace.title).toBe(`${REMOTE_TITLE_MARKER}t`)
     const rm = retagIncrement(DEV, { type: 'remove', workspaceId: 'wr' })
     expect(rm.workspaceId).toBe(tagId(DEV, 'wr'))
-    const other = { type: 'weird', x: 1 }
-    expect(retagIncrement(DEV, other)).toBe(other)
+    const other = retagIncrement(DEV, { type: 'weird', x: 1 })
+    expect(other).toEqual({ type: 'weird', x: 1 })
   })
 
   it('MergedArrayState keeps the union across full-replacement frames', () => {

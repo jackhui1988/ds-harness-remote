@@ -88,6 +88,12 @@ export function rewriteIds(value: unknown, mapId: (id: string) => string, depth 
  * `{ id: 'session-…' }` objects and as positional event args, and the sidebar
  * groups by matching those against the tagged workspace rosters — miss one and
  * every session lands in "ungrouped".
+ *
+ * OBJECT KEYS are tagged too: the `session/control` baseline carries
+ * `projections` as a map KEYED BY sessionId (harness manager.ts iterates
+ * `Object.entries(baseline.projections)`), and the client seeds its byId table
+ * from those keys — an untagged key poisons roster matching exactly like an
+ * untagged value.
  */
 export function tagRemoteValues(value: unknown, deviceId: string, depth = 0): unknown {
   if (depth > 14) return value
@@ -100,14 +106,15 @@ export function tagRemoteValues(value: unknown, deviceId: string, depth = 0): un
   if (Array.isArray(value)) return value.map((v) => tagRemoteValues(v, deviceId, depth + 1))
   const out: Record<string, unknown> = {}
   for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
-    if (ID_KEYS.has(key) && typeof v === 'string') out[key] = v.startsWith(TAG) ? v : tagId(deviceId, v)
-    else if (ID_LIST_KEYS.has(key) && Array.isArray(v)) out[key] = v.map((x) => (typeof x === 'string' && !x.startsWith(TAG) ? tagId(deviceId, x) : x))
-    else out[key] = tagRemoteValues(v, deviceId, depth + 1)
+    const outKey = SESSION_ID_RE.test(key) ? tagId(deviceId, key) : key
+    if (ID_KEYS.has(key) && typeof v === 'string') out[outKey] = v.startsWith(TAG) ? v : tagId(deviceId, v)
+    else if (ID_LIST_KEYS.has(key) && Array.isArray(v)) out[outKey] = v.map((x) => (typeof x === 'string' && !x.startsWith(TAG) ? tagId(deviceId, x) : x))
+    else out[outKey] = tagRemoteValues(v, deviceId, depth + 1)
   }
   return out
 }
 
-/** Outbound (UI -> remote) stripping: the tag prefix is unambiguous, so strip by value under any key. */
+/** Outbound (UI -> remote) stripping: the tag prefix is unambiguous, so strip it from values AND object keys. */
 export function stripRemoteValues(value: unknown, deviceId: string, depth = 0): unknown {
   if (depth > 14) return value
   if (typeof value === 'string') return parseId(deviceId, value).raw
@@ -115,7 +122,7 @@ export function stripRemoteValues(value: unknown, deviceId: string, depth = 0): 
   if (Array.isArray(value)) return value.map((v) => stripRemoteValues(v, deviceId, depth + 1))
   const out: Record<string, unknown> = {}
   for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
-    out[key] = stripRemoteValues(v, deviceId, depth + 1)
+    out[parseId(deviceId, key).raw] = stripRemoteValues(v, deviceId, depth + 1)
   }
   return out
 }
@@ -175,7 +182,7 @@ export function mergeBaseline(deviceId: string, local: any, remote: any): any {
   }
 }
 
-/** Re-tag one remote increment frame; returns null when the frame is merged elsewhere. */
+/** Re-tag one remote increment frame; order/archived/pinned are merged by the pump instead. */
 export function retagIncrement(deviceId: string, frame: any): any {
   switch (frame?.type) {
     case 'upsert':
@@ -183,7 +190,9 @@ export function retagIncrement(deviceId: string, frame: any): any {
     case 'remove':
       return { type: 'remove', workspaceId: tagId(deviceId, frame.workspaceId) }
     default:
-      return frame
+      // Unknown frame types still get value/key tagging rather than passing
+      // through raw — an untagged id anywhere breaks roster matching.
+      return tagRemoteValues(frame, deviceId)
   }
 }
 
@@ -262,6 +271,7 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     increments: { local: 0, remote: 0 },
     dispatch: { local: 0, remote: 0, byEndpoint: {} as Record<string, number> },
     streams: { local: 0, remote: 0 },
+    streamsOpened: {} as Record<string, number>,
     errors: [] as Array<{ at: string; where: string; message: string }>,
   }
   private lastDebugWrite = 0
@@ -271,7 +281,11 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     private readonly local: LocalTypertGateway,
     readonly deviceId: string,
     private readonly debugPath?: string,
-  ) {}
+  ) {
+    // Dump at construction: proves the merged target was installed at all,
+    // even if the UI never opens a single stream afterwards.
+    this.writeDebug(true)
+  }
 
   debugSnapshot(): unknown {
     return { ...this.stats, deviceId: this.deviceId, dumpedAt: new Date().toISOString() }
@@ -352,14 +366,16 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
   async open(endpoint: string, payload: unknown, signal: AbortSignal): Promise<AsyncIterable<unknown>> {
     if (endpoint === 'workspace/follow') return this.mergedWorkspaceFollow(signal)
     const owner = this.route(endpoint, payload)
+    this.stats.streams[owner === 'local' ? 'local' : 'remote']++
+    this.stats.streamsOpened[endpoint] = (this.stats.streamsOpened[endpoint] ?? 0) + 1
+    this.writeDebug()
     if (owner === 'local') return this.local.open(endpoint, payload, signal)
     const stream = await this.remote.open(endpoint, this.stripPayload(payload), signal)
-    // $events frames carry raw remote session/workspace ids; the merged UI keys
-    // its rows by the TAGGED ids from workspace/follow, so every id inside the
-    // event stream must be tagged too — otherwise sessions fall out of their
-    // workspace rosters into "ungrouped".
-    if (endpoint === '$events') return this.tagStream(stream)
-    return stream
+    // EVERY remote-sourced stream is tagged, not just $events: session/control
+    // carries a projections map keyed by raw sessionId, session/follow journals
+    // reference ids in their frames — any untagged remote id that reaches the
+    // client's byId tables breaks workspace-roster matching ("ungrouped").
+    return this.tagStream(stream)
   }
 
   private async *tagStream(stream: AsyncIterable<unknown>): AsyncGenerator<unknown> {

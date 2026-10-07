@@ -15632,9 +15632,10 @@ function tagRemoteValues(value, deviceId, depth = 0) {
   if (Array.isArray(value)) return value.map((v) => tagRemoteValues(v, deviceId, depth + 1));
   const out = {};
   for (const [key, v] of Object.entries(value)) {
-    if (ID_KEYS.has(key) && typeof v === "string") out[key] = v.startsWith(TAG) ? v : tagId(deviceId, v);
-    else if (ID_LIST_KEYS.has(key) && Array.isArray(v)) out[key] = v.map((x) => typeof x === "string" && !x.startsWith(TAG) ? tagId(deviceId, x) : x);
-    else out[key] = tagRemoteValues(v, deviceId, depth + 1);
+    const outKey = SESSION_ID_RE.test(key) ? tagId(deviceId, key) : key;
+    if (ID_KEYS.has(key) && typeof v === "string") out[outKey] = v.startsWith(TAG) ? v : tagId(deviceId, v);
+    else if (ID_LIST_KEYS.has(key) && Array.isArray(v)) out[outKey] = v.map((x) => typeof x === "string" && !x.startsWith(TAG) ? tagId(deviceId, x) : x);
+    else out[outKey] = tagRemoteValues(v, deviceId, depth + 1);
   }
   return out;
 }
@@ -15645,7 +15646,7 @@ function stripRemoteValues(value, deviceId, depth = 0) {
   if (Array.isArray(value)) return value.map((v) => stripRemoteValues(v, deviceId, depth + 1));
   const out = {};
   for (const [key, v] of Object.entries(value)) {
-    out[key] = stripRemoteValues(v, deviceId, depth + 1);
+    out[parseId(deviceId, key).raw] = stripRemoteValues(v, deviceId, depth + 1);
   }
   return out;
 }
@@ -15692,7 +15693,7 @@ function retagIncrement(deviceId, frame) {
     case "remove":
       return { type: "remove", workspaceId: tagId(deviceId, frame.workspaceId) };
     default:
-      return frame;
+      return tagRemoteValues(frame, deviceId);
   }
 }
 var FrameQueue = class {
@@ -15763,6 +15764,7 @@ var MergedHarnessTarget = class {
     this.local = local;
     this.deviceId = deviceId;
     this.debugPath = debugPath;
+    this.writeDebug(true);
   }
   /** Fork S3 diagnostics: what the merge layer actually saw, for headless debugging. */
   stats = {
@@ -15772,6 +15774,7 @@ var MergedHarnessTarget = class {
     increments: { local: 0, remote: 0 },
     dispatch: { local: 0, remote: 0, byEndpoint: {} },
     streams: { local: 0, remote: 0 },
+    streamsOpened: {},
     errors: []
   };
   lastDebugWrite = 0;
@@ -15850,10 +15853,12 @@ var MergedHarnessTarget = class {
   async open(endpoint, payload, signal) {
     if (endpoint === "workspace/follow") return this.mergedWorkspaceFollow(signal);
     const owner = this.route(endpoint, payload);
+    this.stats.streams[owner === "local" ? "local" : "remote"]++;
+    this.stats.streamsOpened[endpoint] = (this.stats.streamsOpened[endpoint] ?? 0) + 1;
+    this.writeDebug();
     if (owner === "local") return this.local.open(endpoint, payload, signal);
     const stream = await this.remote.open(endpoint, this.stripPayload(payload), signal);
-    if (endpoint === "$events") return this.tagStream(stream);
-    return stream;
+    return this.tagStream(stream);
   }
   async *tagStream(stream) {
     for await (const frame of stream) {
@@ -18761,7 +18766,7 @@ function normalizeServerUrl(value) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION = "0.4.27-fork.5";
+var PLUGIN_VERSION = "0.4.27-fork.6";
 
 // src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
