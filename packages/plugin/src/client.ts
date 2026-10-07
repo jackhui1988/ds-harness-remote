@@ -2894,6 +2894,28 @@ window.__ModuleLoader__.load({
         },
       })
       ctx.effect(() => () => statusFeed.close(), 'ds-harness-remote: status stream')
+      // Fork S3: the Host may switch itself to remote mode shortly AFTER this
+      // page booted (startup auto-connect). Streams opened while the Host was
+      // still local stay bound to the local gateway, so the page must reload
+      // once to adopt the merged target — the same reload the UI-driven connect
+      // performs. A page that boots already-remote never reloads.
+      ctx.effect(() => {
+        let done = false
+        const reloadOnSwitch = (mode: string | undefined): void => {
+          if (done || mode !== 'remote') return
+          done = true
+          window.location.reload()
+        }
+        void control<RemoteStatus>('status')
+          .then((initial) => {
+            if (initial?.mode !== 'local') { done = true; return }
+            reloadOnSwitch(statusFeed.getSnapshot()?.mode as string | undefined)
+          })
+          .catch(() => { done = true })
+        return statusFeed.subscribe((status) => {
+          reloadOnSwitch(status?.mode as string | undefined)
+        })
+      }, 'ds-harness-remote: reload after a Host-side mode switch')
       ctx.effect(() => {
         let disposed = false
         let unsubscribeWorkspaces: (() => void) | undefined

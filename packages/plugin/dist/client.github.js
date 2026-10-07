@@ -4054,6 +4054,21 @@ Minimum version required to store current data is: ` + bestVersion + `.
           }
         });
         ctx.effect(() => () => statusFeed.close(), "ds-harness-remote: status stream"), ctx.effect(() => {
+          let done = !1, reloadOnSwitch = (mode) => {
+            done || mode !== "remote" || (done = !0, window.location.reload());
+          };
+          return control("status").then((initial) => {
+            if (initial?.mode !== "local") {
+              done = !0;
+              return;
+            }
+            reloadOnSwitch(statusFeed.getSnapshot()?.mode);
+          }).catch(() => {
+            done = !0;
+          }), statusFeed.subscribe((status) => {
+            reloadOnSwitch(status?.mode);
+          });
+        }, "ds-harness-remote: reload after a Host-side mode switch"), ctx.effect(() => {
           let disposed = !1, unsubscribeWorkspaces, unsubscribeSessions, selection, opening = !1, reconcile = () => {
             if (disposed || opening || selection === void 0) return;
             let pending = selection, workspaceSnapshot = ctx.workspaces.list.getSnapshot();

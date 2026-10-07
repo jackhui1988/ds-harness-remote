@@ -1,6 +1,6 @@
 {
   "name": "@dsh-remote/android",
-  "version": "0.4.27-fork.6",
+  "version": "0.4.27-fork.7",
   "type": "module",
   "main": "index.ts",
   "dependencies": {
