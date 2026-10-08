@@ -104,8 +104,11 @@ export function installWorkspaceExtras(options: WorkspaceExtrasOptions): () => v
     '.dshWsExtActions button{height:30px;padding:0 14px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2);background:transparent;color:inherit;font:inherit;cursor:pointer}',
     '.dshWsExtActions button.isPrimary{background:var(--dsw-alias-brand-primary);border-color:transparent;color:#fff}',
     '.dshWsExtActions button:disabled{opacity:.5;cursor:default}',
+    '.dshWsExtBrowse{align-self:flex-start;height:28px;padding:0 12px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2);background:transparent;color:inherit;font:inherit;font-size:12px;cursor:pointer}',
     '.dshWsExtError{margin:0;font-size:12px;color:var(--dsw-alias-state-danger-primary)}',
     '.dshWsExtOk{margin:0;font-size:12px;color:var(--dsw-alias-state-success-primary)}',
+    '.dshWsExtRefresh{position:absolute;top:50%;right:56px;transform:translateY(-50%);z-index:1;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;cursor:pointer}',
+    '.dshWsExtRefresh:hover{color:var(--dsw-alias-label-primary);text-decoration:underline}',
   ].join('')
   document.head.append(style)
   disposers.push(() => style.remove())
@@ -127,6 +130,20 @@ export function installWorkspaceExtras(options: WorkspaceExtrasOptions): () => v
       const hint = document.createElement('p')
       hint.textContent = '这个远端工作区的内容会自动同步到本机目录；在本机目录里放的文件也会自动回传到远端工作区。'
       const { row, input } = fieldRow('本机目录（这台电脑上）', suggested)
+      const browse = document.createElement('button')
+      browse.type = 'button'
+      browse.className = 'dshWsExtBrowse'
+      browse.textContent = '选择文件夹…'
+      browse.addEventListener('click', () => {
+        browse.disabled = true
+        void control<{ path?: string | null }>('directory.pick', {})
+          .then((picked) => {
+            const value = picked?.path
+            if (typeof value === 'string' && value !== '') input.value = value
+          })
+          .catch((reason: unknown) => { error.textContent = String((reason as Error)?.message ?? reason) })
+          .finally(() => { browse.disabled = false })
+      })
       const error = document.createElement('p')
       error.className = 'dshWsExtError'
       const ok = document.createElement('p')
@@ -164,7 +181,7 @@ export function installWorkspaceExtras(options: WorkspaceExtrasOptions): () => v
           })
       })
       actions.append(cancel, commit)
-      dialog.append(title, hint, row, error, ok, actions)
+      dialog.append(title, hint, row, browse, error, ok, actions)
       setTimeout(() => input.focus(), 0)
       return dialog
     })
@@ -308,10 +325,35 @@ export function installWorkspaceExtras(options: WorkspaceExtrasOptions): () => v
   document.addEventListener('click', onCaptureClick, true)
   disposers.push(() => document.removeEventListener('click', onCaptureClick, true))
 
-  const observer = new MutationObserver(() => { enhanceAddButtons() })
+  /**
+   * Local refresh: the merged view can lose its stream after a sleep/network
+   * flicker; one click reloads the page and re-pulls every stream from the Host.
+   */
+  const ensureRefreshButton = (): void => {
+    const entry = document.querySelector<HTMLElement>('.dshRemoteSidebarEntry')
+    if (entry === null || entry.dataset.dshWsExtRefresh === '1') return
+    entry.dataset.dshWsExtRefresh = '1'
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'dshWsExtRefresh'
+    button.textContent = '刷新'
+    button.title = '重新加载界面：远端工作区与会话会重新拉取'
+    button.addEventListener('click', (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+      diag('refresh.clicked')
+      window.location.reload()
+    })
+    entry.append(button)
+    injected.add(button)
+    diag('refreshButton.injected')
+  }
+
+  const observer = new MutationObserver(() => { enhanceAddButtons(); ensureRefreshButton() })
   observer.observe(document.body, { childList: true, subtree: true })
   disposers.push(() => observer.disconnect())
   enhanceAddButtons()
+  ensureRefreshButton()
   diag('extras.installed')
 
   return () => {

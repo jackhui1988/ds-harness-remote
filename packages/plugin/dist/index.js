@@ -15609,6 +15609,14 @@ function patchWelcomeDescribe2(value) {
 import { writeFileSync } from "node:fs";
 var TAG = "remote:";
 var REMOTE_TITLE_MARKER = "[\u8FDC\u7AEF] ";
+var LOCAL_TITLE_MARKER = "[\u672C\u5730] ";
+function withMarker(marker, title) {
+  const text = typeof title === "string" ? title : String(title ?? "");
+  return text.startsWith(marker) ? text : `${marker}${text}`;
+}
+function localView(view) {
+  return { ...view, title: withMarker(LOCAL_TITLE_MARKER, view.title) };
+}
 function tagId(deviceId, id4) {
   return id4.startsWith(TAG) ? id4 : `${TAG}${deviceId}:${id4}`;
 }
@@ -15651,11 +15659,14 @@ function stripRemoteValues(value, deviceId, depth = 0) {
   }
   return out;
 }
-function tagView(deviceId, view) {
+function tagView(deviceId, view, boundPaths) {
+  const bound = view.path !== void 0 && (boundPaths?.has(String(view.path)) ?? false);
   return {
     ...view,
-    workspaceId: tagId(deviceId, view.workspaceId),
-    title: view.title && view.title.startsWith(REMOTE_TITLE_MARKER) ? view.title : `${REMOTE_TITLE_MARKER}${view.title ?? ""}`,
+    workspaceId: tagId(deviceId, String(view.workspaceId)),
+    // A remote workspace with a local folder designated is no longer "remote" to
+    // the operator: it keeps its plain title, and only pure remote ones are marked.
+    title: bound ? view.title ?? "" : withMarker(REMOTE_TITLE_MARKER, view.title),
     sessionIds: (view.sessionIds ?? []).map((s2) => tagId(deviceId, s2))
   };
 }
@@ -15677,11 +15688,14 @@ var MergedArrayState = class {
     return [...this.local, ...this.remote];
   }
 };
-function mergeBaseline(deviceId, local, remote) {
+function mergeBaseline(deviceId, local, remote, boundPaths) {
   return {
     type: "baseline",
     value: {
-      items: [...local?.items ?? [], ...(remote?.items ?? []).map((v) => tagView(deviceId, v))],
+      items: [
+        ...(local?.items ?? []).map((v) => localView(v)),
+        ...(remote?.items ?? []).map((v) => tagView(deviceId, v, boundPaths))
+      ],
       archivedSessionIds: [...local?.archivedSessionIds ?? [], ...tagList(deviceId, remote?.archivedSessionIds)],
       pinnedSessionIds: [...local?.pinnedSessionIds ?? [], ...tagList(deviceId, remote?.pinnedSessionIds)]
     }
@@ -15775,11 +15789,12 @@ function requestArg(payload) {
   return req && typeof req === "object" ? req : {};
 }
 var MergedHarnessTarget = class {
-  constructor(remote, local, deviceId, debugPath) {
+  constructor(remote, local, deviceId, debugPath, boundPathsProvider) {
     this.remote = remote;
     this.local = local;
     this.deviceId = deviceId;
     this.debugPath = debugPath;
+    this.boundPathsProvider = boundPathsProvider;
     this.writeDebug(true);
   }
   /** Fork S3 diagnostics: what the merge layer actually saw, for headless debugging. */
@@ -15796,6 +15811,10 @@ var MergedHarnessTarget = class {
     errors: []
   };
   lastDebugWrite = 0;
+  /** Remote workspace paths with a local folder designated (from dsh-sync bindings). */
+  boundPaths = /* @__PURE__ */ new Set();
+  /** Display class per workspace id: 0 = bound remote, 1 = local, 2 = pure remote. */
+  classOf = /* @__PURE__ */ new Map();
   debugSnapshot() {
     return { ...this.stats, deviceId: this.deviceId, dumpedAt: (/* @__PURE__ */ new Date()).toISOString() };
   }
@@ -15809,6 +15828,10 @@ var MergedHarnessTarget = class {
       writeFileSync(this.debugPath, JSON.stringify(this.debugSnapshot(), null, 2));
     } catch {
     }
+  }
+  /** Stable sort by display class: bound remote (0) -> local (1) -> pure remote (2). */
+  sortByClass(ids) {
+    return [...ids].map((id4, index) => ({ id: id4, index, rank: this.classOf.get(id4) ?? 3 })).sort((a, b) => a.rank - b.rank || a.index - b.index).map((entry) => entry.id);
   }
   noteError(where, error) {
     this.stats.errors.push({ at: (/* @__PURE__ */ new Date()).toISOString(), where, message: String(error?.message ?? error) });
@@ -15899,6 +15922,11 @@ var MergedHarnessTarget = class {
   async mergedWorkspaceFollow(payload, signal) {
     this.stats.follow.opened++;
     this.writeDebug(true);
+    if (this.boundPathsProvider !== void 0) {
+      const paths = await this.boundPathsProvider().catch(() => []);
+      this.boundPaths = new Set(paths);
+      this.writeDebug(true);
+    }
     const remotePayload = this.stripPayload(payload);
     const [localStream, remoteStream] = await Promise.all([
       this.local.open("workspace/follow", payload, signal).catch((error) => {
@@ -15928,7 +15956,12 @@ var MergedHarnessTarget = class {
     archived.remote = tagList(this.deviceId, rb?.value?.archivedSessionIds);
     pinned.local = [...lb?.value?.pinnedSessionIds ?? []];
     pinned.remote = tagList(this.deviceId, rb?.value?.pinnedSessionIds);
-    queue.push(mergeBaseline(this.deviceId, lb?.value, rb?.value));
+    queue.push(mergeBaseline(this.deviceId, lb?.value, rb?.value, this.boundPaths));
+    for (const view of lb?.value?.items ?? []) this.classOf.set(String(view.workspaceId), 1);
+    for (const view of rb?.value?.items ?? []) {
+      const bound = view.path !== void 0 && this.boundPaths.has(String(view.path));
+      this.classOf.set(tagId(this.deviceId, String(view.workspaceId)), bound ? 0 : 2);
+    }
     this.stats.followsOpened++;
     this.stats.baselines.push({
       at: (/* @__PURE__ */ new Date()).toISOString(),
@@ -15948,7 +15981,7 @@ var MergedHarnessTarget = class {
           const frame = r.value;
           if (frame?.type === "order") {
             const ids = remoteSide ? order.setRemote(frame.workspaceIds ?? []) : order.setLocal(frame.workspaceIds ?? []);
-            queue.push({ type: "order", workspaceIds: ids });
+            queue.push({ type: "order", workspaceIds: this.sortByClass(ids) });
           } else if (frame?.type === "archived") {
             const ids = remoteSide ? archived.setRemote(frame.archivedSessionIds ?? []) : archived.setLocal(frame.archivedSessionIds ?? []);
             queue.push({ type: "archived", archivedSessionIds: ids });
@@ -18804,7 +18837,7 @@ function normalizeServerUrl(value) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION = "0.4.27-fork.13";
+var PLUGIN_VERSION = "0.4.27-fork.15";
 
 // src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -20514,13 +20547,14 @@ var HOST_AUTHORIZATION_ERRORS = /* @__PURE__ */ new Set([
   "TOKEN_EXPIRED"
 ]);
 var ClientModeRuntime = class {
-  constructor(config, identities, server, apiProxy, typertGateway, logger, host, syncService, rtcFactoryProvider = loadNodeRtcFactory) {
+  constructor(config, identities, server, apiProxy, typertGateway, logger, host, syncService, pickerService, rtcFactoryProvider = loadNodeRtcFactory) {
     this.config = config;
     this.identities = identities;
     this.server = server;
     this.logger = logger;
     this.host = host;
     this.syncService = syncService;
+    this.pickerService = pickerService;
     this.rtcFactoryProvider = rtcFactoryProvider;
     this.proxySwitch = apiProxy === void 0 ? void 0 : new ApiProxySwitch(apiProxy);
     this.gatewaySwitch = new TypertGatewaySwitch(typertGateway);
@@ -21259,7 +21293,13 @@ var ClientModeRuntime = class {
         this.remoteTypertGateway(remote),
         this.gatewaySwitch.local(),
         remote.target.deviceId,
-        join4(this.identities.directory, "merged-debug.json")
+        join4(this.identities.directory, "merged-debug.json"),
+        async () => {
+          const service = this.syncService?.();
+          if (service?.list === void 0) return [];
+          const rows = await service.list();
+          return rows.filter((row) => (row.nodes?.length ?? 0) > 0).map((row) => row.remotePath);
+        }
       );
       this.mergedTarget = merged;
       this.gatewaySwitch.selectRemote(merged, void 0, target2);
@@ -21557,6 +21597,14 @@ var ClientModeRuntime = class {
         } catch {
         }
         return ok2({ written: true });
+      }
+      if (endpoint === "directory.pick") {
+        const capability = this.pickerService?.()?.capability();
+        if (capability?.kind !== "native" || capability.pick === void 0) {
+          throw new ClientModeError("UNSUPPORTED", "This Host has no native folder chooser; type the path instead.");
+        }
+        const picked = await capability.pick(new AbortController().signal);
+        return ok2({ path: picked });
       }
       if (endpoint === "sync.bind") {
         const value = record4(payload);
@@ -28907,7 +28955,8 @@ async function activate(ctx, readConfig, entryId, tuiBinding) {
       nativeTypertGateway,
       logger,
       hostControl,
-      () => ctx.get("dshSync")
+      () => ctx.get("dshSync"),
+      () => ctx.get("directoryPicker")
     );
   }
   const controlRuntime = connection === void 0 ? void 0 : new PluginControlRuntime(config, defaultIdentityDirectory, settingsBinding, clientRuntime, hostControl);

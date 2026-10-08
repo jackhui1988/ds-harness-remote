@@ -1796,8 +1796,11 @@ Minimum version required to store current data is: ` + bestVersion + `.
       ".dshWsExtActions button{height:30px;padding:0 14px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2);background:transparent;color:inherit;font:inherit;cursor:pointer}",
       ".dshWsExtActions button.isPrimary{background:var(--dsw-alias-brand-primary);border-color:transparent;color:#fff}",
       ".dshWsExtActions button:disabled{opacity:.5;cursor:default}",
+      ".dshWsExtBrowse{align-self:flex-start;height:28px;padding:0 12px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2);background:transparent;color:inherit;font:inherit;font-size:12px;cursor:pointer}",
       ".dshWsExtError{margin:0;font-size:12px;color:var(--dsw-alias-state-danger-primary)}",
-      ".dshWsExtOk{margin:0;font-size:12px;color:var(--dsw-alias-state-success-primary)}"
+      ".dshWsExtOk{margin:0;font-size:12px;color:var(--dsw-alias-state-success-primary)}",
+      ".dshWsExtRefresh{position:absolute;top:50%;right:56px;transform:translateY(-50%);z-index:1;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;cursor:pointer}",
+      ".dshWsExtRefresh:hover{color:var(--dsw-alias-label-primary);text-decoration:underline}"
     ].join(""), document.head.append(style), disposers.push(() => style.remove());
     let targetDeviceId = async () => {
       let status = await control("status").catch(() => {
@@ -1812,7 +1815,18 @@ Minimum version required to store current data is: ` + bestVersion + `.
         title.textContent = `\u8BBE\u5B9A\u672C\u5730\u540C\u6B65\u76EE\u5F55 \u2014 ${name}`;
         let hint = document.createElement("p");
         hint.textContent = "\u8FD9\u4E2A\u8FDC\u7AEF\u5DE5\u4F5C\u533A\u7684\u5185\u5BB9\u4F1A\u81EA\u52A8\u540C\u6B65\u5230\u672C\u673A\u76EE\u5F55\uFF1B\u5728\u672C\u673A\u76EE\u5F55\u91CC\u653E\u7684\u6587\u4EF6\u4E5F\u4F1A\u81EA\u52A8\u56DE\u4F20\u5230\u8FDC\u7AEF\u5DE5\u4F5C\u533A\u3002";
-        let { row, input } = fieldRow("\u672C\u673A\u76EE\u5F55\uFF08\u8FD9\u53F0\u7535\u8111\u4E0A\uFF09", suggested), error = document.createElement("p");
+        let { row, input } = fieldRow("\u672C\u673A\u76EE\u5F55\uFF08\u8FD9\u53F0\u7535\u8111\u4E0A\uFF09", suggested), browse = document.createElement("button");
+        browse.type = "button", browse.className = "dshWsExtBrowse", browse.textContent = "\u9009\u62E9\u6587\u4EF6\u5939\u2026", browse.addEventListener("click", () => {
+          browse.disabled = !0, control("directory.pick", {}).then((picked) => {
+            let value = picked?.path;
+            typeof value == "string" && value !== "" && (input.value = value);
+          }).catch((reason) => {
+            error.textContent = String(reason?.message ?? reason);
+          }).finally(() => {
+            browse.disabled = !1;
+          });
+        });
+        let error = document.createElement("p");
         error.className = "dshWsExtError";
         let ok = document.createElement("p");
         ok.className = "dshWsExtOk";
@@ -1836,7 +1850,7 @@ Minimum version required to store current data is: ` + bestVersion + `.
           }).catch((reason) => {
             diag("sync.bind.error", { message: String(reason?.message ?? reason) }), error.textContent = String(reason?.message ?? reason), commit.disabled = !1, cancel.disabled = !1;
           });
-        }), actions.append(cancel, commit), dialog.append(title, hint, row, error, ok, actions), setTimeout(() => input.focus(), 0), dialog;
+        }), actions.append(cancel, commit), dialog.append(title, hint, row, browse, error, ok, actions), setTimeout(() => input.focus(), 0), dialog;
       });
     }, openRemoteWorkspaceDialog = () => {
       mountDialog((close) => {
@@ -1910,10 +1924,18 @@ Minimum version required to store current data is: ` + bestVersion + `.
       name !== void 0 && setTimeout(() => injectSyncItem(name), 0);
     };
     document.addEventListener("click", onCaptureClick, !0), disposers.push(() => document.removeEventListener("click", onCaptureClick, !0));
-    let observer = new MutationObserver(() => {
-      enhanceAddButtons();
+    let ensureRefreshButton = () => {
+      let entry = document.querySelector(".dshRemoteSidebarEntry");
+      if (entry === null || entry.dataset.dshWsExtRefresh === "1") return;
+      entry.dataset.dshWsExtRefresh = "1";
+      let button = document.createElement("button");
+      button.type = "button", button.className = "dshWsExtRefresh", button.textContent = "\u5237\u65B0", button.title = "\u91CD\u65B0\u52A0\u8F7D\u754C\u9762\uFF1A\u8FDC\u7AEF\u5DE5\u4F5C\u533A\u4E0E\u4F1A\u8BDD\u4F1A\u91CD\u65B0\u62C9\u53D6", button.addEventListener("click", (event) => {
+        event.preventDefault(), event.stopPropagation(), diag("refresh.clicked"), window.location.reload();
+      }), entry.append(button), injected.add(button), diag("refreshButton.injected");
+    }, observer = new MutationObserver(() => {
+      enhanceAddButtons(), ensureRefreshButton();
     });
-    return observer.observe(document.body, { childList: !0, subtree: !0 }), disposers.push(() => observer.disconnect()), enhanceAddButtons(), diag("extras.installed"), () => {
+    return observer.observe(document.body, { childList: !0, subtree: !0 }), disposers.push(() => observer.disconnect()), enhanceAddButtons(), ensureRefreshButton(), diag("extras.installed"), () => {
       for (let dispose of disposers.reverse()) dispose();
       for (let node of injected) node.remove();
       injected.clear();

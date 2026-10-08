@@ -212,6 +212,13 @@ export interface HostAuthorizationControl {
 /** The slice of the local dsh-sync service this plugin calls (fork S4). */
 export interface SyncBindServiceLike {
   bind(args: { remotePath: string; localPath: string; title?: string; slug?: string }): Promise<{ ok?: boolean; slug?: string; text?: string }>
+  /** Every binding in the shared registry (used to classify + order workspaces). */
+  list?(): Promise<Array<{ slug: string; remotePath: string; nodes?: string[] }>>
+}
+
+/** The slice of the Host directory-picker seam this plugin calls (fork S6). */
+export interface DirectoryPickServiceLike {
+  capability(): { kind: string; pick?(signal: AbortSignal): Promise<string | null> }
 }
 
 export class ClientModeRuntime {
@@ -249,6 +256,8 @@ export class ClientModeRuntime {
     private readonly host?: HostAuthorizationControl,
     /** Fork S4: the local dsh-sync service, resolved lazily so plugin order never matters. */
     private readonly syncService?: () => SyncBindServiceLike | undefined,
+    /** Fork S6: the Host's native folder chooser, so a local folder is picked, not typed. */
+    private readonly pickerService?: () => DirectoryPickServiceLike | undefined,
     private readonly rtcFactoryProvider: (options?: WeriftFactoryOptions) => Promise<RtcPeerConnectionFactory | undefined> = loadNodeRtcFactory,
   ) {
     this.proxySwitch = apiProxy === undefined ? undefined : new ApiProxySwitch(apiProxy)
@@ -1058,6 +1067,12 @@ export class ClientModeRuntime {
         this.gatewaySwitch.local(),
         remote.target.deviceId,
         join(this.identities.directory, 'merged-debug.json'),
+        async () => {
+          const service = this.syncService?.()
+          if (service?.list === undefined) return []
+          const rows = await service.list()
+          return rows.filter((row) => (row.nodes?.length ?? 0) > 0).map((row) => row.remotePath)
+        },
       )
       this.mergedTarget = merged
       this.gatewaySwitch.selectRemote(merged, undefined, target)
@@ -1382,6 +1397,15 @@ export class ClientModeRuntime {
           writeFileSync(path, JSON.stringify(entries, null, 2))
         } catch { /* diagnostics must never break the UI */ }
         return ok({ written: true })
+      }
+      if (endpoint === 'directory.pick') {
+        // Fork S6: open the LOCAL Host's OS folder chooser for the sync dialog.
+        const capability = this.pickerService?.()?.capability()
+        if (capability?.kind !== 'native' || capability.pick === undefined) {
+          throw new ClientModeError('UNSUPPORTED', 'This Host has no native folder chooser; type the path instead.')
+        }
+        const picked = await capability.pick(new AbortController().signal)
+        return ok({ path: picked })
       }
       if (endpoint === 'sync.bind') {
         // Fork S4: a workspace menu entry asks THIS machine to bind one of the

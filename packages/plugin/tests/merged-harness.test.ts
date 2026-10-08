@@ -170,7 +170,8 @@ describe('workspace/follow merge helpers', () => {
     const rb = { items: [{ workspaceId: 'wr', title: 'remote-ws', sessionIds: ['sr'] }], archivedSessionIds: ['ar'], pinnedSessionIds: ['pr'] }
     const frame = mergeBaseline(DEV, lb, rb)
     expect(frame.type).toBe('baseline')
-    expect(frame.value.items[0]).toEqual(lb.items[0])
+    // local rows are labelled [本地]; remote rows keep [远端] unless bound
+    expect(frame.value.items[0]).toEqual({ ...lb.items[0], title: `[本地] ${lb.items[0].title}` })
     expect(frame.value.items[1].workspaceId).toBe(tagId(DEV, 'wr'))
     expect(frame.value.items[1].title).toBe(`${REMOTE_TITLE_MARKER}remote-ws`)
     expect(frame.value.items[1].sessionIds).toEqual([tagId(DEV, 'sr')])

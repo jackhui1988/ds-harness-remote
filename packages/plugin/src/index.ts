@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ApiProxy } from '@deepseek-ai/dsh-host-apiproxy/api'
 // Type-only: pulls the `ctx.settings` Context merge and the rc.1 forms type.
 import type { SettingsForms } from '@deepseek-ai/dsh-settings'
-import { ClientModeRuntime, type HostConnectionHandle, type SyncBindServiceLike } from './client-runtime.js'
+import { ClientModeRuntime, type DirectoryPickServiceLike, type HostConnectionHandle, type SyncBindServiceLike } from './client-runtime.js'
 import {
   Config,
   DEFAULT_REMOTE_SERVER_URL,
@@ -232,6 +232,7 @@ async function activate(
       logger,
       hostControl,
       () => ctx.get('dshSync') as SyncBindServiceLike | undefined,
+      () => ctx.get('directoryPicker') as DirectoryPickServiceLike | undefined,
     )
   }
 

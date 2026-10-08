@@ -31,6 +31,17 @@ import type {
 
 const TAG = 'remote:'
 export const REMOTE_TITLE_MARKER = '[远端] '
+/** Local workspaces are labelled; a remote workspace BOUND to a local folder is not. */
+export const LOCAL_TITLE_MARKER = '[本地] '
+
+function withMarker(marker: string, title: unknown): string {
+  const text = typeof title === 'string' ? title : String(title ?? '')
+  return text.startsWith(marker) ? text : `${marker}${text}`
+}
+
+function localView(view: WorkspaceViewLike): WorkspaceViewLike {
+  return { ...view, title: withMarker(LOCAL_TITLE_MARKER, view.title) }
+}
 
 // ---------------------------------------------------------------------------
 // Id tagging (pure, unit-tested)
@@ -138,11 +149,14 @@ interface WorkspaceViewLike {
   [k: string]: unknown
 }
 
-function tagView(deviceId: string, view: WorkspaceViewLike): WorkspaceViewLike {
+function tagView(deviceId: string, view: WorkspaceViewLike, boundPaths?: ReadonlySet<string>): WorkspaceViewLike {
+  const bound = view.path !== undefined && (boundPaths?.has(String(view.path)) ?? false)
   return {
     ...view,
-    workspaceId: tagId(deviceId, view.workspaceId),
-    title: view.title && view.title.startsWith(REMOTE_TITLE_MARKER) ? view.title : `${REMOTE_TITLE_MARKER}${view.title ?? ''}`,
+    workspaceId: tagId(deviceId, String(view.workspaceId)),
+    // A remote workspace with a local folder designated is no longer "remote" to
+    // the operator: it keeps its plain title, and only pure remote ones are marked.
+    title: bound ? (view.title ?? '') : withMarker(REMOTE_TITLE_MARKER, view.title),
     sessionIds: (view.sessionIds ?? []).map((s) => tagId(deviceId, s)),
   }
 }
@@ -171,11 +185,14 @@ export class MergedArrayState {
   }
 }
 
-export function mergeBaseline(deviceId: string, local: any, remote: any): any {
+export function mergeBaseline(deviceId: string, local: any, remote: any, boundPaths?: ReadonlySet<string>): any {
   return {
     type: 'baseline',
     value: {
-      items: [...(local?.items ?? []), ...(remote?.items ?? []).map((v: WorkspaceViewLike) => tagView(deviceId, v))],
+      items: [
+        ...(local?.items ?? []).map((v: WorkspaceViewLike) => localView(v)),
+        ...(remote?.items ?? []).map((v: WorkspaceViewLike) => tagView(deviceId, v, boundPaths)),
+      ],
       archivedSessionIds: [...(local?.archivedSessionIds ?? []), ...tagList(deviceId, remote?.archivedSessionIds)],
       pinnedSessionIds: [...(local?.pinnedSessionIds ?? []), ...tagList(deviceId, remote?.pinnedSessionIds)],
     },
@@ -298,12 +315,18 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     errors: [] as Array<{ at: string; where: string; message: string }>,
   }
   private lastDebugWrite = 0
+  /** Remote workspace paths with a local folder designated (from dsh-sync bindings). */
+  private boundPaths = new Set<string>()
+  /** Display class per workspace id: 0 = bound remote, 1 = local, 2 = pure remote. */
+  private readonly classOf = new Map<string, number>()
 
   constructor(
     private readonly remote: RemoteTypertGatewayTarget,
     private readonly local: LocalTypertGateway,
     readonly deviceId: string,
     private readonly debugPath?: string,
+    /** Resolves the remote workspace paths that currently have a local folder bound. */
+    private readonly boundPathsProvider?: () => Promise<readonly string[]>,
   ) {
     // Dump at construction: proves the merged target was installed at all,
     // even if the UI never opens a single stream afterwards.
@@ -323,8 +346,15 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     try { writeFileSync(this.debugPath, JSON.stringify(this.debugSnapshot(), null, 2)) } catch { /* diagnostics never break sync */ }
   }
 
-  private noteError(where: string, error: unknown): void {
-    this.stats.errors.push({ at: new Date().toISOString(), where, message: String((error as Error)?.message ?? error) })
+  /** Stable sort by display class: bound remote (0) -> local (1) -> pure remote (2). */
+  private sortByClass(ids: readonly string[]): string[] {
+    return [...ids]
+      .map((id, index) => ({ id, index, rank: this.classOf.get(id) ?? 3 }))
+      .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
+      .map((entry) => entry.id)
+  }
+
+  private noteError(where: string, error: unknown): void {    this.stats.errors.push({ at: new Date().toISOString(), where, message: String((error as Error)?.message ?? error) })
     if (this.stats.errors.length > 20) this.stats.errors.shift()
     this.writeDebug()
   }
@@ -430,6 +460,13 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     // rosters at all).
     this.stats.follow.opened++
     this.writeDebug(true)
+    // Refresh the bound-path set first: it decides which remote workspaces show a
+    // plain title instead of the [远端] marker, and the display order below.
+    if (this.boundPathsProvider !== undefined) {
+      const paths = await this.boundPathsProvider().catch(() => [])
+      this.boundPaths = new Set(paths)
+      this.writeDebug(true)
+    }
     // Pass the caller's payload through unchanged: the real gateway validates it
     // (`{ args: … }`) and rejects an empty object with `gateway/arguments-invalid`,
     // which aborted the whole merged stream before it produced a single frame.
@@ -463,7 +500,14 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     pinned.local = [...(lb?.value?.pinnedSessionIds ?? [])]
     pinned.remote = tagList(this.deviceId, rb?.value?.pinnedSessionIds)
 
-    queue.push(mergeBaseline(this.deviceId, lb?.value, rb?.value))
+    queue.push(mergeBaseline(this.deviceId, lb?.value, rb?.value, this.boundPaths))
+    // Classify every workspace for the display order: bound remote first, then
+    // local, then pure remote (the operator's stated preference).
+    for (const view of (lb?.value?.items ?? []) as WorkspaceViewLike[]) this.classOf.set(String(view.workspaceId), 1)
+    for (const view of (rb?.value?.items ?? []) as WorkspaceViewLike[]) {
+      const bound = view.path !== undefined && this.boundPaths.has(String(view.path))
+      this.classOf.set(tagId(this.deviceId, String(view.workspaceId)), bound ? 0 : 2)
+    }
 
     // Diagnostics: record exactly what the merge produced, then force a dump so
     // the very first baseline is on disk even if nothing else ever happens.
@@ -488,7 +532,7 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
           const frame: any = r.value
           if (frame?.type === 'order') {
             const ids = remoteSide ? order.setRemote(frame.workspaceIds ?? []) : order.setLocal(frame.workspaceIds ?? [])
-            queue.push({ type: 'order', workspaceIds: ids })
+            queue.push({ type: 'order', workspaceIds: this.sortByClass(ids) })
           } else if (frame?.type === 'archived') {
             const ids = remoteSide ? archived.setRemote(frame.archivedSessionIds ?? []) : archived.setLocal(frame.archivedSessionIds ?? [])
             queue.push({ type: 'archived', archivedSessionIds: ids })
