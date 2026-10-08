@@ -1,5 +1,6 @@
 import { LoopbackPreview } from './loopback-preview.js'
 import { join } from 'node:path'
+import { homedir } from 'node:os'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import type { ApiProxy, RpcResult } from '@deepseek-ai/dsh-host-apiproxy/api'
 import type { CodexAppFrameData, CodexAppStreamClosedData } from '@dsh-remote/protocol'
@@ -860,6 +861,28 @@ export class ClientModeRuntime {
     }
   }
 
+  /** Bindings on this machine: the service when reachable, else dsh-sync's file mirror. */
+  private async readBoundPaths(): Promise<Array<{ title?: string; remotePath: string; nodes?: Record<string, string> }>> {
+    const service = this.syncService?.()
+    if (service?.list !== undefined) {
+      try {
+        const rows = await service.list()
+        if (rows.length > 0) {
+          return rows
+            .filter((row) => (row.nodes?.length ?? 0) > 0)
+            .map((row) => ({ title: row.slug, remotePath: row.remotePath, nodes: Object.fromEntries((row.nodes ?? []).map((n) => [n, ''])) }))
+        }
+      } catch { /* fall through to the file mirror */ }
+    }
+    try {
+      const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+      const rows = JSON.parse(readFileSync(join(home, 'dsh-sync', 'bindings.json'), 'utf8')) as Array<{ title?: string; remotePath?: string; nodes?: Record<string, string> }>
+      return rows
+        .filter((row) => Object.keys(row.nodes ?? {}).length > 0)
+        .map((row) => ({ title: row.title, remotePath: String(row.remotePath ?? ''), nodes: row.nodes }))
+    } catch { return [] }
+  }
+
   async close(): Promise<void> {
     await this.closePreview()
     if (this.closed) return
@@ -1067,12 +1090,7 @@ export class ClientModeRuntime {
         this.gatewaySwitch.local(),
         remote.target.deviceId,
         join(this.identities.directory, 'merged-debug.json'),
-        async () => {
-          const service = this.syncService?.()
-          if (service?.list === undefined) return []
-          const rows = await service.list()
-          return rows.filter((row) => (row.nodes?.length ?? 0) > 0).map((row) => row.remotePath)
-        },
+        async () => (await this.readBoundPaths()).map((row) => row.remotePath),
       )
       this.mergedTarget = merged
       this.gatewaySwitch.selectRemote(merged, undefined, target)
@@ -1397,6 +1415,19 @@ export class ClientModeRuntime {
           writeFileSync(path, JSON.stringify(entries, null, 2))
         } catch { /* diagnostics must never break the UI */ }
         return ok({ written: true })
+      }
+      if (endpoint === 'sync.binding') {
+        // Fork S7: what is this workspace already bound to on THIS machine?
+        const value = record(payload)
+        const wanted = typeof value.workspaceTitle === 'string' ? value.workspaceTitle.trim() : ''
+        if (wanted.length === 0) throw new ClientModeError('INVALID_MESSAGE', 'A workspace title is required.')
+        const rows = await this.readBoundPaths()
+        const stripped = (text: string | undefined): string => (text ?? '').replace(/(?:\[云端\]|\[远端\])\s*/, '')
+        const match = rows.find((row) => stripped(String(row.title ?? '')) === wanted)
+          ?? rows.find((row) => String(row.title ?? '') === wanted)
+          ?? rows.find((row) => String(row.remotePath ?? '').endsWith(wanted))
+        const localPath = match?.nodes === undefined ? undefined : Object.values(match.nodes)[0]
+        return ok({ bound: match !== undefined, remotePath: match?.remotePath, localPath })
       }
       if (endpoint === 'directory.pick') {
         // Fork S6: open the LOCAL Host's OS folder chooser for the sync dialog.

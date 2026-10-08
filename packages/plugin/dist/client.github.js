@@ -1851,7 +1851,10 @@ Minimum version required to store current data is: ` + bestVersion + `.
           }).catch((reason) => {
             diag("sync.bind.error", { message: String(reason?.message ?? reason) }), error.textContent = String(reason?.message ?? reason), commit.disabled = !1, cancel.disabled = !1;
           });
-        }), actions.append(cancel, commit), dialog.append(title, hint, row, browse, error, ok, actions), setTimeout(() => input.focus(), 0), dialog;
+        }), actions.append(cancel, commit), control("sync.binding", { workspaceTitle: name }).then((info) => {
+          info?.bound === !0 && typeof info.localPath == "string" && info.localPath !== "" && (input.value = info.localPath, hint.textContent = `\u5DF2\u7ED1\u5B9A\u5230 ${info.localPath}\uFF08\u6539\u52A8\u540E\u70B9\u300C\u5F00\u59CB\u540C\u6B65\u300D\u5373\u66F4\u65B0\uFF09`);
+        }).catch(() => {
+        }), dialog.append(title, hint, row, browse, error, ok, actions), setTimeout(() => input.focus(), 0), dialog;
       });
     }, openRemoteWorkspaceDialog = () => {
       mountDialog((close) => {

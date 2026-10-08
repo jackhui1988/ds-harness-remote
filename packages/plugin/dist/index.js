@@ -5110,6 +5110,7 @@ var LoopbackPreview = class {
 
 // src/client-runtime.ts
 import { join as join4 } from "node:path";
+import { homedir } from "node:os";
 import { existsSync as existsSync2, readFileSync, writeFileSync as writeFileSync2 } from "node:fs";
 
 // ../client-core/dist/remote-gateway.js
@@ -18837,7 +18838,7 @@ function normalizeServerUrl(value) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION = "0.4.27-fork.16";
+var PLUGIN_VERSION = "0.4.27-fork.17";
 
 // src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -21122,6 +21123,26 @@ var ClientModeRuntime = class {
       this.scheduleReconnect();
     }
   }
+  /** Bindings on this machine: the service when reachable, else dsh-sync's file mirror. */
+  async readBoundPaths() {
+    const service = this.syncService?.();
+    if (service?.list !== void 0) {
+      try {
+        const rows = await service.list();
+        if (rows.length > 0) {
+          return rows.filter((row) => (row.nodes?.length ?? 0) > 0).map((row) => ({ title: row.slug, remotePath: row.remotePath, nodes: Object.fromEntries((row.nodes ?? []).map((n) => [n, ""])) }));
+        }
+      } catch {
+      }
+    }
+    try {
+      const home = process.env.DSH_HOME ?? join4(homedir(), ".dsh");
+      const rows = JSON.parse(readFileSync(join4(home, "dsh-sync", "bindings.json"), "utf8"));
+      return rows.filter((row) => Object.keys(row.nodes ?? {}).length > 0).map((row) => ({ title: row.title, remotePath: String(row.remotePath ?? ""), nodes: row.nodes }));
+    } catch {
+      return [];
+    }
+  }
   async close() {
     await this.closePreview();
     if (this.closed) return;
@@ -21294,12 +21315,7 @@ var ClientModeRuntime = class {
         this.gatewaySwitch.local(),
         remote.target.deviceId,
         join4(this.identities.directory, "merged-debug.json"),
-        async () => {
-          const service = this.syncService?.();
-          if (service?.list === void 0) return [];
-          const rows = await service.list();
-          return rows.filter((row) => (row.nodes?.length ?? 0) > 0).map((row) => row.remotePath);
-        }
+        async () => (await this.readBoundPaths()).map((row) => row.remotePath)
       );
       this.mergedTarget = merged;
       this.gatewaySwitch.selectRemote(merged, void 0, target2);
@@ -21597,6 +21613,16 @@ var ClientModeRuntime = class {
         } catch {
         }
         return ok2({ written: true });
+      }
+      if (endpoint === "sync.binding") {
+        const value = record4(payload);
+        const wanted = typeof value.workspaceTitle === "string" ? value.workspaceTitle.trim() : "";
+        if (wanted.length === 0) throw new ClientModeError("INVALID_MESSAGE", "A workspace title is required.");
+        const rows = await this.readBoundPaths();
+        const stripped = (text) => (text ?? "").replace(/(?:\[云端\]|\[远端\])\s*/, "");
+        const match = rows.find((row) => stripped(String(row.title ?? "")) === wanted) ?? rows.find((row) => String(row.title ?? "") === wanted) ?? rows.find((row) => String(row.remotePath ?? "").endsWith(wanted));
+        const localPath = match?.nodes === void 0 ? void 0 : Object.values(match.nodes)[0];
+        return ok2({ bound: match !== void 0, remotePath: match?.remotePath, localPath });
       }
       if (endpoint === "directory.pick") {
         const capability = this.pickerService?.()?.capability();
@@ -21973,7 +21999,7 @@ import { execFileSync } from "node:child_process";
 // src/identity-store.ts
 import { createHash } from "node:crypto";
 import { chmod as chmod2, mkdir as mkdir2, readFile as readFile3, rename as rename2, rm as rm2, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir as homedir2 } from "node:os";
 import { dirname as dirname4, join as join5 } from "node:path";
 var identitySchema = external_exports.object({
   schemaVersion: external_exports.literal(1),
@@ -22003,7 +22029,7 @@ var IdentityStore = class {
   peers = /* @__PURE__ */ new Map();
   constructor(options = {}) {
     const env = options.env ?? process.env;
-    const dshHome = env.DSH_HOME || join5(options.homeDirectory ?? homedir(), ".dsh");
+    const dshHome = env.DSH_HOME || join5(options.homeDirectory ?? homedir2(), ".dsh");
     this.directory = options.directory ?? join5(dshHome, "remote");
   }
   async loadOrCreate(deviceName) {
@@ -24172,12 +24198,12 @@ function closeCode(code) {
 
 // src/remote-directory-browser.ts
 import { readdir, stat as stat3 } from "node:fs/promises";
-import { homedir as homedir2, platform as platform2 } from "node:os";
+import { homedir as homedir3, platform as platform2 } from "node:os";
 import { basename as basename2, dirname as dirname5, isAbsolute as isAbsolute2, parse, resolve } from "node:path";
 var MAX_ENTRIES = 500;
 async function listRemoteDirectory(path, signal) {
   signal?.throwIfAborted();
-  const home = resolve(homedir2());
+  const home = resolve(homedir3());
   const target2 = path === void 0 || path.trim() === "" ? home : resolve(path);
   if (!isAbsolute2(target2)) throw new Error("The remote directory path must be absolute.");
   const rows = await readdir(target2, { withFileTypes: true });
@@ -25499,7 +25525,7 @@ function isRecord10(value) {
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { accessSync, constants, existsSync as existsSync3, readFileSync as readFileSync2 } from "node:fs";
 import { readdir as readdir2, realpath, stat as stat4 } from "node:fs/promises";
-import { homedir as homedir3 } from "node:os";
+import { homedir as homedir4 } from "node:os";
 import { basename as basename3, isAbsolute as isAbsolute3, join as join6, relative, resolve as resolve2 } from "node:path";
 
 // src/codex/app-server.ts
@@ -26944,7 +26970,7 @@ var CodexRemoteDomain = class {
     return paths;
   }
 };
-function codexBinaryCandidates(configured, hostPlatform = process.platform, userHome = homedir3()) {
+function codexBinaryCandidates(configured, hostPlatform = process.platform, userHome = homedir4()) {
   if (configured !== "codex" || hostPlatform !== "darwin") return [configured];
   const bundledCandidates = [
     "/Applications/ChatGPT.app",

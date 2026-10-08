@@ -182,6 +182,15 @@ export function installWorkspaceExtras(options: WorkspaceExtrasOptions): () => v
           })
       })
       actions.append(cancel, commit)
+      // Fork S7: show what this machine is ALREADY bound to, instead of a guessed default.
+      void control<{ bound?: boolean; localPath?: string }>('sync.binding', { workspaceTitle: name })
+        .then((info) => {
+          if (info?.bound === true && typeof info.localPath === 'string' && info.localPath !== '') {
+            input.value = info.localPath
+            hint.textContent = `已绑定到 ${info.localPath}（改动后点「开始同步」即更新）`
+          }
+        })
+        .catch(() => undefined)
       dialog.append(title, hint, row, browse, error, ok, actions)
       setTimeout(() => input.focus(), 0)
       return dialog
