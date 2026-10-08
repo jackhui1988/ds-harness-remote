@@ -30,7 +30,7 @@ import type {
 } from './typert-gateway-contract.js'
 
 const TAG = 'remote:'
-export const REMOTE_TITLE_MARKER = '[远端] '
+export const REMOTE_TITLE_MARKER = '[云端] '
 /** Local workspaces are labelled; a remote workspace BOUND to a local folder is not. */
 export const LOCAL_TITLE_MARKER = '[本地] '
 

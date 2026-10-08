@@ -15608,7 +15608,7 @@ function patchWelcomeDescribe2(value) {
 // src/merged-harness.ts
 import { writeFileSync } from "node:fs";
 var TAG = "remote:";
-var REMOTE_TITLE_MARKER = "[\u8FDC\u7AEF] ";
+var REMOTE_TITLE_MARKER = "[\u4E91\u7AEF] ";
 var LOCAL_TITLE_MARKER = "[\u672C\u5730] ";
 function withMarker(marker, title) {
   const text = typeof title === "string" ? title : String(title ?? "");
@@ -18837,7 +18837,7 @@ function normalizeServerUrl(value) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION = "0.4.27-fork.15";
+var PLUGIN_VERSION = "0.4.27-fork.16";
 
 // src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -21620,7 +21620,7 @@ var ClientModeRuntime = class {
           throw new ClientModeError("UNSUPPORTED", "dsh-sync is not installed in this Host, so nothing can be bound.");
         }
         const workspaces = await this.listRemoteWorkspaces(connected.target.deviceId);
-        const stripped = (text) => (text ?? "").replace(/^\[远端\]\s*/, "");
+        const stripped = (text) => (text ?? "").replace(/(?:\[云端\]|\[远端\])\s*/, "");
         const match = workspaces.find((w) => w.title === wanted) ?? workspaces.find((w) => stripped(w.title) === wanted) ?? workspaces.find((w) => (w.title ?? "").includes(wanted) || (w.path ?? "").includes(wanted));
         if (match === void 0) {
           throw new ClientModeError("NOT_FOUND", `No workspace on the connected Host matches \u201C${wanted}\u201D.`);

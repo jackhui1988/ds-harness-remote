@@ -1996,8 +1996,10 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // Fork: the operator-facing name of the remote Host is fixed ("云端Harness");
+      // the raw device name lives in the Remote panel and is far too long for the rail.
       const remoteLabel = status?.mode === 'remote'
-        ? t('activeRemote', { name: status.target?.name ?? t('host') })
+        ? '云端Harness'
         : t('remoteEntry')
       const visibleWorkspaces = showAllWorkspaces ? workspaces : workspaces.slice(0, 3)
       const visibleCodexWorkspaces = showAllCodexWorkspaces ? codexWorkspaces : codexWorkspaces.slice(0, 3)

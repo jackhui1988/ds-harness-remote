@@ -13,7 +13,7 @@
  */
 
 /** Same marker the merged follow puts on remote workspace titles. */
-const REMOTE_TITLE_MARKER = '[远端] '
+const REMOTE_TITLE_MARKER = '[云端] '
 
 const ADD_WORKSPACE_LABELS = ['添加工作区', 'Add workspace']
 /**
@@ -107,6 +107,7 @@ export function installWorkspaceExtras(options: WorkspaceExtrasOptions): () => v
     '.dshWsExtBrowse{align-self:flex-start;height:28px;padding:0 12px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2);background:transparent;color:inherit;font:inherit;font-size:12px;cursor:pointer}',
     '.dshWsExtError{margin:0;font-size:12px;color:var(--dsw-alias-state-danger-primary)}',
     '.dshWsExtOk{margin:0;font-size:12px;color:var(--dsw-alias-state-success-primary)}',
+    '.dshRemoteSidebarEntry.isWide .dshRemoteModeButton.dshRemoteModeButton{padding-right:96px}',
     '.dshWsExtRefresh{position:absolute;top:50%;right:56px;transform:translateY(-50%);z-index:1;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;cursor:pointer}',
     '.dshWsExtRefresh:hover{color:var(--dsw-alias-label-primary);text-decoration:underline}',
   ].join('')

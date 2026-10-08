@@ -1423,7 +1423,7 @@ export class ClientModeRuntime {
           throw new ClientModeError('UNSUPPORTED', 'dsh-sync is not installed in this Host, so nothing can be bound.')
         }
         const workspaces = await this.listRemoteWorkspaces(connected.target.deviceId)
-        const stripped = (text: string | undefined): string => (text ?? '').replace(/^\[远端\]\s*/, '')
+        const stripped = (text: string | undefined): string => (text ?? '').replace(/(?:\[云端\]|\[远端\])\s*/, '')
         const match = workspaces.find((w) => w.title === wanted)
           ?? workspaces.find((w) => stripped(w.title) === wanted)
           ?? workspaces.find((w) => (w.title ?? '').includes(wanted) || (w.path ?? '').includes(wanted))

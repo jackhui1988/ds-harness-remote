@@ -1751,7 +1751,7 @@ Minimum version required to store current data is: ` + bestVersion + `.
   }
 
   // src/workspace-extras.ts
-  var REMOTE_TITLE_MARKER = "[\u8FDC\u7AEF] ", ADD_WORKSPACE_LABELS = ["\u6DFB\u52A0\u5DE5\u4F5C\u533A", "Add workspace"], ADD_WORKSPACE_MENU_LABELS = ["\u6DFB\u52A0\u5DE5\u4F5C\u533A\u2026", "Add workspace\u2026"];
+  var REMOTE_TITLE_MARKER = "[\u4E91\u7AEF] ", ADD_WORKSPACE_LABELS = ["\u6DFB\u52A0\u5DE5\u4F5C\u533A", "Add workspace"], ADD_WORKSPACE_MENU_LABELS = ["\u6DFB\u52A0\u5DE5\u4F5C\u533A\u2026", "Add workspace\u2026"];
   function isAddWorkspaceLabel(label) {
     return !!(ADD_WORKSPACE_MENU_LABELS.includes(label) || /^(添加|新建|新)\s*工作区[.…]?$/.test(label) || /^(Add|New)\s+workspace[.…]?$/i.test(label));
   }
@@ -1799,6 +1799,7 @@ Minimum version required to store current data is: ` + bestVersion + `.
       ".dshWsExtBrowse{align-self:flex-start;height:28px;padding:0 12px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2);background:transparent;color:inherit;font:inherit;font-size:12px;cursor:pointer}",
       ".dshWsExtError{margin:0;font-size:12px;color:var(--dsw-alias-state-danger-primary)}",
       ".dshWsExtOk{margin:0;font-size:12px;color:var(--dsw-alias-state-success-primary)}",
+      ".dshRemoteSidebarEntry.isWide .dshRemoteModeButton.dshRemoteModeButton{padding-right:96px}",
       ".dshWsExtRefresh{position:absolute;top:50%;right:56px;transform:translateY(-50%);z-index:1;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;cursor:pointer}",
       ".dshWsExtRefresh:hover{color:var(--dsw-alias-label-primary);text-decoration:underline}"
     ].join(""), document.head.append(style), disposers.push(() => style.remove());
@@ -3323,7 +3324,7 @@ Minimum version required to store current data is: ` + bestVersion + `.
               setError(messageOf(reason)), setBusy(!1);
             }
           }
-        }, remoteLabel = status?.mode === "remote" ? t("activeRemote", { name: status.target?.name ?? t("host") }) : t("remoteEntry"), visibleWorkspaces = showAllWorkspaces ? workspaces : workspaces.slice(0, 3), visibleCodexWorkspaces = showAllCodexWorkspaces ? codexWorkspaces : codexWorkspaces.slice(0, 3), codexAvailable = status?.remoteFeatures?.codex === !0, selectedHostDetails = selectedHost === void 0 ? void 0 : [
+        }, remoteLabel = status?.mode === "remote" ? "\u4E91\u7AEFHarness" : t("remoteEntry"), visibleWorkspaces = showAllWorkspaces ? workspaces : workspaces.slice(0, 3), visibleCodexWorkspaces = showAllCodexWorkspaces ? codexWorkspaces : codexWorkspaces.slice(0, 3), codexAvailable = status?.remoteFeatures?.codex === !0, selectedHostDetails = selectedHost === void 0 ? void 0 : [
           formatPlatform(selectedHost.platform),
           selectedHost.harnessVersion === void 0 ? void 0 : t("harnessVersion", { version: selectedHost.harnessVersion }),
           selectedHost.clientVersion === void 0 ? void 0 : t("pluginVersion", { version: selectedHost.clientVersion })
