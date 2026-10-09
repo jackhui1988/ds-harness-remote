@@ -562,7 +562,20 @@ export class ClientModeRuntime {
     return this.status()
   }
 
+  /**
+   * All mode changes (startup autoConnect, the reconnect watchdog, manual panel
+   * clicks) share one device identity: concurrent connects REPLACE each other at
+   * the relay (WebSocket 4003 CONNECTION_REPLACED) and can leave the modal and
+   * the link dead. Serialize them through one promise chain.
+   */
+  private modeLock: Promise<unknown> = Promise.resolve()
   async setMode(mode: HarnessMode, targetDeviceId?: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const run = this.modeLock.then(() => this.setModeInner(mode, targetDeviceId, signal))
+    this.modeLock = run.catch(() => undefined)
+    return run
+  }
+
+  private async setModeInner(mode: HarnessMode, targetDeviceId?: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
     if (mode === 'local') {
       // A deliberate switch to local must not be undone by the liveness watchdog.
       this.stopHeartbeat()
@@ -856,7 +869,14 @@ export class ClientModeRuntime {
       this.diag('reconnect.done', { targetDeviceId: shortId(target) })
       this.logger.info('remote Harness reconnected after a connection loss', { targetDeviceId: shortId(target) })
     } catch (error) {
-      this.diag('reconnect.failed', { code: safeErrorCode(error) })
+      const raw = (error as { raw?: unknown })?.raw
+      this.diag('reconnect.failed', {
+        code: safeErrorCode(error),
+        message: String((error as Error)?.message ?? error).slice(0, 300),
+        // The transport's raw handshake failure is where the truth lives
+        // (Noise rejection, relay frame error), and it is credential-free.
+        raw: typeof raw === 'string' ? raw.slice(0, 300) : (raw === undefined ? undefined : String(raw).slice(0, 300)),
+      })
       this.scheduleReconnect()
     }
   }
@@ -1091,6 +1111,7 @@ export class ClientModeRuntime {
         remote.target.deviceId,
         join(this.identities.directory, 'merged-debug.json'),
         async () => (await this.readBoundPaths()).map((row) => row.remotePath),
+        join(this.identities.directory, 'workspace-order.json'),
       )
       this.mergedTarget = merged
       this.gatewaySwitch.selectRemote(merged, undefined, target)
@@ -1558,6 +1579,7 @@ export class ClientModeRuntime {
         if (value.mode !== 'local' && value.mode !== 'remote') throw new ClientModeError('INVALID_MESSAGE', 'Mode must be local or remote.')
         return ok(await this.setMode(value.mode, typeof value.targetDeviceId === 'string' ? value.targetDeviceId : undefined, signal))
       }
+      this.diag('control.unknown', { endpoint, plane: 'client' })
       throw new ClientModeError('METHOD_NOT_FOUND', 'The remote-mode control method does not exist.')
     } catch (error) {
       return fail(error)

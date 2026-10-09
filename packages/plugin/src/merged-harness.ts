@@ -21,7 +21,7 @@
  *   - Legacy apiProxy transport is not merged (remoteGateway/Typert only).
  */
 
-import { writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import type {
   LocalTypertGateway,
   RemoteTypertGatewayTarget,
@@ -296,6 +296,46 @@ function requestArg(payload: unknown): Record<string, any> {
   return (req && typeof req === 'object' ? req : {}) as Record<string, any>
 }
 
+
+/** Minimal structural view of the harness ModelCatalog for merging. */
+interface CatalogShape {
+  default?: unknown
+  routableProviders?: string[]
+  groups?: Array<{ id?: string; name?: string; models?: Array<Record<string, unknown>> }>
+  failures?: unknown[]
+  [k: string]: unknown
+}
+
+/**
+ * Merge two ModelCatalogs (local first): provider groups union by id (models
+ * deduped by model id inside a group), defaults keep the local one, routable
+ * providers and failures concatenate. Pure + unit-tested.
+ */
+export function mergeModelCatalogs(local: CatalogShape, remote: CatalogShape): CatalogShape {
+  const groups: CatalogShape['groups'] = []
+  const byId = new Map<string, NonNullable<CatalogShape['groups']>[number]>()
+  for (const group of [...(local?.groups ?? []), ...(remote?.groups ?? [])]) {
+    const key = String(group.id ?? group.name ?? groups.length)
+    const existing = byId.get(key)
+    if (existing === undefined) {
+      const clone = { ...group, models: [...(group.models ?? [])] }
+      byId.set(key, clone)
+      groups.push(clone)
+    } else {
+      const seen = new Set((existing.models ?? []).map((m) => m.id))
+      for (const model of group.models ?? []) {
+        if (!seen.has(model.id)) { existing.models = [...(existing.models ?? []), model]; seen.add(model.id) }
+      }
+    }
+  }
+  return {
+    ...local,
+    groups,
+    routableProviders: [...new Set([...(local?.routableProviders ?? []), ...(remote?.routableProviders ?? [])])],
+    failures: [...(local?.failures ?? []), ...(remote?.failures ?? [])],
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The merged target
 // ---------------------------------------------------------------------------
@@ -319,6 +359,11 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
   private boundPaths = new Set<string>()
   /** Display class per workspace id: 0 = bound remote, 1 = local, 2 = pure remote. */
   private readonly classOf = new Map<string, number>()
+  /** Fork S8: this machine's own merged-view order. Overrides never forward. */
+  private overrideOrder: string[] | undefined
+  private readonly liveQueues = new Set<{ push: (frame: unknown) => void }>()
+  private lastSeenOrder: readonly string[] = []
+  private readonly lastSeenIds = new Set<string>()
 
   constructor(
     private readonly remote: RemoteTypertGatewayTarget,
@@ -327,10 +372,58 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     private readonly debugPath?: string,
     /** Resolves the remote workspace paths that currently have a local folder bound. */
     private readonly boundPathsProvider?: () => Promise<readonly string[]>,
+    /** Fork S8: per-machine display order file (this machine's own row order). */
+    private readonly orderPath?: string,
   ) {
     // Dump at construction: proves the merged target was installed at all,
     // even if the UI never opens a single stream afterwards.
     this.writeDebug(true)
+    if (this.orderPath !== undefined) {
+      try {
+        const raw = JSON.parse(readFileSync(this.orderPath, 'utf8')) as unknown
+        if (Array.isArray(raw) && raw.every((x) => typeof x === 'string')) this.overrideOrder = raw as string[]
+      } catch { /* first run: no order file yet */ }
+    }
+  }
+
+  private saveOrder(): void {
+    if (this.orderPath === undefined || this.overrideOrder === undefined) return
+    try { writeFileSync(this.orderPath, JSON.stringify(this.overrideOrder)) } catch { /* best effort */ }
+  }
+
+  /** Live rows currently in the merged view, in last-seen order (class-sorted when no override). */
+  private trackIds(ids: readonly string[]): void {
+    this.lastSeenOrder = ids
+    for (const id of ids) this.lastSeenIds.add(id)
+  }
+
+  private displayOrder(): string[] {
+    if (this.overrideOrder === undefined) return this.sortByClass(this.lastSeenOrder)
+    const live = this.lastSeenIds
+    const kept = this.overrideOrder.filter((id) => live.has(id))
+    const missing = this.sortByClass([...this.lastSeenOrder].filter((id) => !kept.includes(id)))
+    return [...kept, ...missing]
+  }
+
+  /**
+   * Fork S8: workspace ordering is per-machine. Capture insertBefore here
+   * instead of forwarding it, so dragging on this machine changes only this
+   * machine's merged view — never the shared store other machines read.
+   */
+  private applyOrderMove(request: Record<string, unknown>): { workspaceIds: string[] } {
+    const id = String(request.workspaceId ?? '')
+    const before = typeof request.beforeWorkspaceId === 'string' ? request.beforeWorkspaceId : ''
+    if (id.length === 0) return { workspaceIds: this.displayOrder() }
+    const base = this.overrideOrder ?? this.displayOrder()
+    const list = base.filter((x) => x !== id)
+    const at = before.length > 0 ? list.indexOf(before) : -1
+    if (at < 0) list.push(id)
+    else list.splice(at, 0, id)
+    this.overrideOrder = list
+    this.saveOrder()
+    const frame = { type: 'order', workspaceIds: list }
+    for (const queue of this.liveQueues) { try { queue.push(frame) } catch { /* closing */ } }
+    return { workspaceIds: list }
   }
 
   debugSnapshot(): unknown {
@@ -398,6 +491,15 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
   async dispatch(endpoint: string, payload: unknown, signal: AbortSignal): Promise<TypertRpcResult> {
     const owner = this.route(endpoint, payload)
     if (owner === 'both') return this.dispatchMergedList(endpoint, payload, signal)
+    if (endpoint === 'workspace/insertBefore') {
+      return { ok: true, value: this.applyOrderMove(requestArg(payload)) }
+    }
+    if (endpoint === 'session/modelCatalog' && owner === 'local') {
+      // No session tagged: this is the composer's picker. Show BOTH hosts'
+      // models (remote ones are valid for sessions created in tagged workspaces;
+      // local ones stay default). A tagged call still routes to its own host.
+      return this.dispatchMergedCatalog(payload, signal)
+    }
     this.stats.dispatch[owner]++
     this.stats.dispatch.byEndpoint[`${owner}:${endpoint}`] = (this.stats.dispatch.byEndpoint[`${owner}:${endpoint}`] ?? 0) + 1
     this.writeDebug()
@@ -446,10 +548,26 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
 
   async invoke(request: TypertGatewayRequest): Promise<unknown> {
     const endpoint = `${request.namespace}/${request.method}`
+    if (endpoint === 'workspace/insertBefore') return this.applyOrderMove(request.args as Record<string, unknown>)
     const owner = this.route(endpoint, { args: request.args })
     if (owner === 'local') return this.local.invoke(request)
     const stripped = { ...request, args: this.stripPayload(request.args) as Readonly<Record<string, unknown>> }
     return this.tagPayload(await this.remote.invoke(stripped))
+  }
+
+
+  /** Local catalog + remote catalog, merged by provider group with model dedup. */
+  private async dispatchMergedCatalog(payload: unknown, signal: AbortSignal): Promise<TypertRpcResult> {
+    const [l, r] = await Promise.allSettled([
+      this.local.dispatch('session/modelCatalog', payload, signal),
+      this.remote.dispatch('session/modelCatalog', this.stripPayload(payload), signal),
+    ])
+    const lv = l.status === 'fulfilled' && l.value.ok ? (l.value as { value?: CatalogShape }).value : undefined
+    const rv = r.status === 'fulfilled' && r.value.ok ? (r.value as { value?: CatalogShape }).value : undefined
+    if (lv === undefined && rv === undefined) return { ok: false, error: this.local.failure(new Error('model catalog unavailable on either host')) }
+    if (rv === undefined) return { ok: true, value: lv }
+    if (lv === undefined) return { ok: true, value: this.tagPayload(rv) }
+    return { ok: true, value: mergeModelCatalogs(lv, this.tagPayload(rv) as CatalogShape) }
   }
 
   private async mergedWorkspaceFollow(payload: unknown, signal: AbortSignal): Promise<AsyncIterable<unknown>> {
@@ -504,6 +622,12 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     // Classify every workspace for the display order: bound remote first, then
     // local, then pure remote (the operator's stated preference).
     for (const view of (lb?.value?.items ?? []) as WorkspaceViewLike[]) this.classOf.set(String(view.workspaceId), 1)
+    // Fork S8: seed the live id set / classes from the merged baseline, register this
+    // stream for local order moves, and emit our own order frame last so the client
+    // shows this machine's order regardless of what either host store says.
+    const seedIds = ((lb?.value?.items ?? []).map((v: WorkspaceViewLike) => String(v.workspaceId)))
+      .concat((rb?.value?.items ?? []).map((v: WorkspaceViewLike) => tagId(this.deviceId, String(v.workspaceId))))
+    this.trackIds(seedIds)
     for (const view of (rb?.value?.items ?? []) as WorkspaceViewLike[]) {
       const bound = view.path !== undefined && this.boundPaths.has(String(view.path))
       this.classOf.set(tagId(this.deviceId, String(view.workspaceId)), bound ? 0 : 2)
@@ -532,7 +656,8 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
           const frame: any = r.value
           if (frame?.type === 'order') {
             const ids = remoteSide ? order.setRemote(frame.workspaceIds ?? []) : order.setLocal(frame.workspaceIds ?? [])
-            queue.push({ type: 'order', workspaceIds: this.sortByClass(ids) })
+            this.trackIds(ids)
+            queue.push({ type: 'order', workspaceIds: this.displayOrder() })
           } else if (frame?.type === 'archived') {
             const ids = remoteSide ? archived.setRemote(frame.archivedSessionIds ?? []) : archived.setLocal(frame.archivedSessionIds ?? [])
             queue.push({ type: 'archived', archivedSessionIds: ids })
@@ -563,8 +688,15 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
       void remoteIt?.return?.()
     }, { once: true })
 
+    this.liveQueues.add(queue)
+    queue.push({ type: 'order', workspaceIds: this.displayOrder() })
     if (localIt !== undefined) void pump(localIt, false)
     if (remoteIt !== undefined) void pump(remoteIt, true)
-    return queue.iterate()
+    try {
+      return queue.iterate()
+    } finally {
+      // queues are single-consumer; drop registration when the follow ends
+      this.liveQueues.delete(queue)
+    }
   }
 }

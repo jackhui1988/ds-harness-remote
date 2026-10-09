@@ -1628,7 +1628,7 @@ Minimum version required to store current data is: ` + bestVersion + `.
   }
   var REMOTE_FILE_SAVE_AS_MAX_BYTES = 100 * 1024 * 1024, REMOTE_FILE_FAST_SAVE_AS_MAX_BYTES = 1024 * 1024 * 1024;
   function shouldAllowRemoteFileSaveAs(status) {
-    return shouldUseRemoteFileViewer(status) && status.transport !== "Disconnected" && status.transport !== void 0;
+    return shouldUseRemoteFileViewer(status);
   }
   function remoteFileSaveAsMaxBytes(status) {
     return status.transport === "LAN" || status.transport === "P2P" ? REMOTE_FILE_FAST_SAVE_AS_MAX_BYTES : REMOTE_FILE_SAVE_AS_MAX_BYTES;

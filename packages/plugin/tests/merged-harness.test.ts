@@ -8,6 +8,7 @@
 
 import { describe, expect, it } from 'vitest'
 import {
+  mergeModelCatalogs,
   MergedHarnessTarget,
   mergeBaseline,
   retagIncrement,
@@ -325,5 +326,17 @@ describe('merged workspace/follow stream', () => {
     expect(ups.some((f) => f.workspace.workspaceId === tagId(DEV, 'wr') && f.workspace.title === `${REMOTE_TITLE_MARKER}R2`)).toBe(true)
     const order = out.find((f) => f.type === 'order')
     expect(order.workspaceIds).toEqual(['wl', tagId(DEV, 'wr')])
+  })
+})
+
+describe('model catalog merge', () => {
+  it('unions provider groups, dedupes models by id, keeps local default', () => {
+    const local = { default: { provider: 'deepseek', model: 'd1' }, routableProviders: ['deepseek'], groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'd1', name: 'D1' }] }], failures: [] }
+    const remote = { default: { provider: 'aliyun', model: 'a1' }, routableProviders: ['aliyun', 'deepseek'], groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'd1', name: 'D1' }, { id: 'd2', name: 'D2' }] }, { id: 'aliyun', name: 'Aliyun', models: [{ id: 'a1', name: 'A1' }] }], failures: [] }
+    const merged: any = mergeModelCatalogs(local as any, remote as any)
+    expect(merged.default).toEqual({ provider: 'deepseek', model: 'd1' })
+    expect(merged.groups.map((g: any) => g.id)).toEqual(['deepseek', 'aliyun'])
+    expect(merged.groups[0].models.map((m: any) => m.id)).toEqual(['d1', 'd2'])
+    expect(merged.routableProviders).toEqual(['deepseek', 'aliyun'])
   })
 })

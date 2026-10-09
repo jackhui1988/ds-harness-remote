@@ -50,10 +50,11 @@ export const REMOTE_FILE_SAVE_AS_MAX_BYTES = 100 * 1024 * 1024
 export const REMOTE_FILE_FAST_SAVE_AS_MAX_BYTES = 1024 * 1024 * 1024
 
 export function shouldAllowRemoteFileSaveAs(status: RemoteFileViewerStatus): boolean {
-  // Fork: allow save-as over the Relay too. The upstream rule hid the save
-  // button whenever the link fell back to Relay, which is the normal case for a
-  // self-hosted relay across the internet; the operator's own server is trusted.
-  return shouldUseRemoteFileViewer(status) && status.transport !== 'Disconnected' && status.transport !== undefined
+  // Fork: unconditional once the remote viewer is active. The upstream gate hid
+  // Save As for every non-LAN/P2P/TURN link (and a missing transport field also
+  // hid it), which is exactly the relay-backed laptop case; reading + local save
+  // is safe, and the plugin still never writes to the remote filesystem.
+  return shouldUseRemoteFileViewer(status)
 }
 
 export function remoteFileSaveAsMaxBytes(status: RemoteFileViewerStatus): number {

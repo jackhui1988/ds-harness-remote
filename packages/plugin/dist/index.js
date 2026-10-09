@@ -5111,7 +5111,7 @@ var LoopbackPreview = class {
 // src/client-runtime.ts
 import { join as join4 } from "node:path";
 import { homedir } from "node:os";
-import { existsSync as existsSync2, readFileSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync as existsSync2, readFileSync as readFileSync2, writeFileSync as writeFileSync2 } from "node:fs";
 
 // ../client-core/dist/remote-gateway.js
 var DIRECT_REMOTE_CALL_BYTES = 2 * 1024 * 1024;
@@ -15607,7 +15607,7 @@ function patchWelcomeDescribe2(value) {
 }
 
 // src/merged-harness.ts
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 var TAG = "remote:";
 var REMOTE_TITLE_MARKER = "[\u4E91\u7AEF] ";
 var LOCAL_TITLE_MARKER = "[\u672C\u5730] ";
@@ -15789,14 +15789,49 @@ function requestArg(payload) {
   const req = args?.request ?? args;
   return req && typeof req === "object" ? req : {};
 }
+function mergeModelCatalogs(local, remote) {
+  const groups = [];
+  const byId = /* @__PURE__ */ new Map();
+  for (const group of [...local?.groups ?? [], ...remote?.groups ?? []]) {
+    const key = String(group.id ?? group.name ?? groups.length);
+    const existing = byId.get(key);
+    if (existing === void 0) {
+      const clone = { ...group, models: [...group.models ?? []] };
+      byId.set(key, clone);
+      groups.push(clone);
+    } else {
+      const seen = new Set((existing.models ?? []).map((m) => m.id));
+      for (const model of group.models ?? []) {
+        if (!seen.has(model.id)) {
+          existing.models = [...existing.models ?? [], model];
+          seen.add(model.id);
+        }
+      }
+    }
+  }
+  return {
+    ...local,
+    groups,
+    routableProviders: [.../* @__PURE__ */ new Set([...local?.routableProviders ?? [], ...remote?.routableProviders ?? []])],
+    failures: [...local?.failures ?? [], ...remote?.failures ?? []]
+  };
+}
 var MergedHarnessTarget = class {
-  constructor(remote, local, deviceId, debugPath, boundPathsProvider) {
+  constructor(remote, local, deviceId, debugPath, boundPathsProvider, orderPath) {
     this.remote = remote;
     this.local = local;
     this.deviceId = deviceId;
     this.debugPath = debugPath;
     this.boundPathsProvider = boundPathsProvider;
+    this.orderPath = orderPath;
     this.writeDebug(true);
+    if (this.orderPath !== void 0) {
+      try {
+        const raw = JSON.parse(readFileSync(this.orderPath, "utf8"));
+        if (Array.isArray(raw) && raw.every((x) => typeof x === "string")) this.overrideOrder = raw;
+      } catch {
+      }
+    }
   }
   /** Fork S3 diagnostics: what the merge layer actually saw, for headless debugging. */
   stats = {
@@ -15816,6 +15851,55 @@ var MergedHarnessTarget = class {
   boundPaths = /* @__PURE__ */ new Set();
   /** Display class per workspace id: 0 = bound remote, 1 = local, 2 = pure remote. */
   classOf = /* @__PURE__ */ new Map();
+  /** Fork S8: this machine's own merged-view order. Overrides never forward. */
+  overrideOrder;
+  liveQueues = /* @__PURE__ */ new Set();
+  lastSeenOrder = [];
+  lastSeenIds = /* @__PURE__ */ new Set();
+  saveOrder() {
+    if (this.orderPath === void 0 || this.overrideOrder === void 0) return;
+    try {
+      writeFileSync(this.orderPath, JSON.stringify(this.overrideOrder));
+    } catch {
+    }
+  }
+  /** Live rows currently in the merged view, in last-seen order (class-sorted when no override). */
+  trackIds(ids) {
+    this.lastSeenOrder = ids;
+    for (const id4 of ids) this.lastSeenIds.add(id4);
+  }
+  displayOrder() {
+    if (this.overrideOrder === void 0) return this.sortByClass(this.lastSeenOrder);
+    const live = this.lastSeenIds;
+    const kept = this.overrideOrder.filter((id4) => live.has(id4));
+    const missing = this.sortByClass([...this.lastSeenOrder].filter((id4) => !kept.includes(id4)));
+    return [...kept, ...missing];
+  }
+  /**
+   * Fork S8: workspace ordering is per-machine. Capture insertBefore here
+   * instead of forwarding it, so dragging on this machine changes only this
+   * machine's merged view — never the shared store other machines read.
+   */
+  applyOrderMove(request) {
+    const id4 = String(request.workspaceId ?? "");
+    const before = typeof request.beforeWorkspaceId === "string" ? request.beforeWorkspaceId : "";
+    if (id4.length === 0) return { workspaceIds: this.displayOrder() };
+    const base = this.overrideOrder ?? this.displayOrder();
+    const list = base.filter((x) => x !== id4);
+    const at = before.length > 0 ? list.indexOf(before) : -1;
+    if (at < 0) list.push(id4);
+    else list.splice(at, 0, id4);
+    this.overrideOrder = list;
+    this.saveOrder();
+    const frame = { type: "order", workspaceIds: list };
+    for (const queue of this.liveQueues) {
+      try {
+        queue.push(frame);
+      } catch {
+      }
+    }
+    return { workspaceIds: list };
+  }
   debugSnapshot() {
     return { ...this.stats, deviceId: this.deviceId, dumpedAt: (/* @__PURE__ */ new Date()).toISOString() };
   }
@@ -15875,6 +15959,12 @@ var MergedHarnessTarget = class {
   async dispatch(endpoint, payload, signal) {
     const owner = this.route(endpoint, payload);
     if (owner === "both") return this.dispatchMergedList(endpoint, payload, signal);
+    if (endpoint === "workspace/insertBefore") {
+      return { ok: true, value: this.applyOrderMove(requestArg(payload)) };
+    }
+    if (endpoint === "session/modelCatalog" && owner === "local") {
+      return this.dispatchMergedCatalog(payload, signal);
+    }
     this.stats.dispatch[owner]++;
     this.stats.dispatch.byEndpoint[`${owner}:${endpoint}`] = (this.stats.dispatch.byEndpoint[`${owner}:${endpoint}`] ?? 0) + 1;
     this.writeDebug();
@@ -15915,10 +16005,24 @@ var MergedHarnessTarget = class {
   }
   async invoke(request) {
     const endpoint = `${request.namespace}/${request.method}`;
+    if (endpoint === "workspace/insertBefore") return this.applyOrderMove(request.args);
     const owner = this.route(endpoint, { args: request.args });
     if (owner === "local") return this.local.invoke(request);
     const stripped = { ...request, args: this.stripPayload(request.args) };
     return this.tagPayload(await this.remote.invoke(stripped));
+  }
+  /** Local catalog + remote catalog, merged by provider group with model dedup. */
+  async dispatchMergedCatalog(payload, signal) {
+    const [l, r] = await Promise.allSettled([
+      this.local.dispatch("session/modelCatalog", payload, signal),
+      this.remote.dispatch("session/modelCatalog", this.stripPayload(payload), signal)
+    ]);
+    const lv = l.status === "fulfilled" && l.value.ok ? l.value.value : void 0;
+    const rv = r.status === "fulfilled" && r.value.ok ? r.value.value : void 0;
+    if (lv === void 0 && rv === void 0) return { ok: false, error: this.local.failure(new Error("model catalog unavailable on either host")) };
+    if (rv === void 0) return { ok: true, value: lv };
+    if (lv === void 0) return { ok: true, value: this.tagPayload(rv) };
+    return { ok: true, value: mergeModelCatalogs(lv, this.tagPayload(rv)) };
   }
   async mergedWorkspaceFollow(payload, signal) {
     this.stats.follow.opened++;
@@ -15959,6 +16063,8 @@ var MergedHarnessTarget = class {
     pinned.remote = tagList(this.deviceId, rb?.value?.pinnedSessionIds);
     queue.push(mergeBaseline(this.deviceId, lb?.value, rb?.value, this.boundPaths));
     for (const view of lb?.value?.items ?? []) this.classOf.set(String(view.workspaceId), 1);
+    const seedIds = (lb?.value?.items ?? []).map((v) => String(v.workspaceId)).concat((rb?.value?.items ?? []).map((v) => tagId(this.deviceId, String(v.workspaceId))));
+    this.trackIds(seedIds);
     for (const view of rb?.value?.items ?? []) {
       const bound = view.path !== void 0 && this.boundPaths.has(String(view.path));
       this.classOf.set(tagId(this.deviceId, String(view.workspaceId)), bound ? 0 : 2);
@@ -15982,7 +16088,8 @@ var MergedHarnessTarget = class {
           const frame = r.value;
           if (frame?.type === "order") {
             const ids = remoteSide ? order.setRemote(frame.workspaceIds ?? []) : order.setLocal(frame.workspaceIds ?? []);
-            queue.push({ type: "order", workspaceIds: this.sortByClass(ids) });
+            this.trackIds(ids);
+            queue.push({ type: "order", workspaceIds: this.displayOrder() });
           } else if (frame?.type === "archived") {
             const ids = remoteSide ? archived.setRemote(frame.archivedSessionIds ?? []) : archived.setLocal(frame.archivedSessionIds ?? []);
             queue.push({ type: "archived", archivedSessionIds: ids });
@@ -16009,9 +16116,15 @@ var MergedHarnessTarget = class {
       void localIt?.return?.();
       void remoteIt?.return?.();
     }, { once: true });
+    this.liveQueues.add(queue);
+    queue.push({ type: "order", workspaceIds: this.displayOrder() });
     if (localIt !== void 0) void pump(localIt, false);
     if (remoteIt !== void 0) void pump(remoteIt, true);
-    return queue.iterate();
+    try {
+      return queue.iterate();
+    } finally {
+      this.liveQueues.delete(queue);
+    }
   }
 };
 
@@ -18838,7 +18951,7 @@ function normalizeServerUrl(value) {
 }
 
 // src/version.ts
-var PLUGIN_VERSION = "0.4.27-fork.18";
+var PLUGIN_VERSION = "0.4.27-fork.24";
 
 // src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -20587,7 +20700,7 @@ var ClientModeRuntime = class {
   /** Append one connection-lifecycle event for headless verification. */
   diag(event, data2 = {}) {
     try {
-      const previous = existsSync2(this.connectionDiagPath) ? JSON.parse(readFileSync(this.connectionDiagPath, "utf8")) : [];
+      const previous = existsSync2(this.connectionDiagPath) ? JSON.parse(readFileSync2(this.connectionDiagPath, "utf8")) : [];
       const entries = [...Array.isArray(previous) ? previous : [], { at: (/* @__PURE__ */ new Date()).toISOString(), event, ...data2 }].slice(-300);
       writeFileSync2(this.connectionDiagPath, JSON.stringify(entries, null, 2));
     } catch {
@@ -20847,7 +20960,19 @@ var ClientModeRuntime = class {
     await this.host.authorizeHostAsOwned(credentials.accessToken, credentials.account);
     return this.status();
   }
+  /**
+   * All mode changes (startup autoConnect, the reconnect watchdog, manual panel
+   * clicks) share one device identity: concurrent connects REPLACE each other at
+   * the relay (WebSocket 4003 CONNECTION_REPLACED) and can leave the modal and
+   * the link dead. Serialize them through one promise chain.
+   */
+  modeLock = Promise.resolve();
   async setMode(mode, targetDeviceId, signal) {
+    const run = this.modeLock.then(() => this.setModeInner(mode, targetDeviceId, signal));
+    this.modeLock = run.catch(() => void 0);
+    return run;
+  }
+  async setModeInner(mode, targetDeviceId, signal) {
     if (mode === "local") {
       this.stopHeartbeat();
       this.clearReconnect();
@@ -21119,7 +21244,14 @@ var ClientModeRuntime = class {
       this.diag("reconnect.done", { targetDeviceId: shortId(target2) });
       this.logger.info("remote Harness reconnected after a connection loss", { targetDeviceId: shortId(target2) });
     } catch (error) {
-      this.diag("reconnect.failed", { code: safeErrorCode(error) });
+      const raw = error?.raw;
+      this.diag("reconnect.failed", {
+        code: safeErrorCode(error),
+        message: String(error?.message ?? error).slice(0, 300),
+        // The transport's raw handshake failure is where the truth lives
+        // (Noise rejection, relay frame error), and it is credential-free.
+        raw: typeof raw === "string" ? raw.slice(0, 300) : raw === void 0 ? void 0 : String(raw).slice(0, 300)
+      });
       this.scheduleReconnect();
     }
   }
@@ -21137,7 +21269,7 @@ var ClientModeRuntime = class {
     }
     try {
       const home = process.env.DSH_HOME ?? join4(homedir(), ".dsh");
-      const rows = JSON.parse(readFileSync(join4(home, "dsh-sync", "bindings.json"), "utf8"));
+      const rows = JSON.parse(readFileSync2(join4(home, "dsh-sync", "bindings.json"), "utf8"));
       return rows.filter((row) => Object.keys(row.nodes ?? {}).length > 0).map((row) => ({ title: row.title, remotePath: String(row.remotePath ?? ""), nodes: row.nodes }));
     } catch {
       return [];
@@ -21315,7 +21447,8 @@ var ClientModeRuntime = class {
         this.gatewaySwitch.local(),
         remote.target.deviceId,
         join4(this.identities.directory, "merged-debug.json"),
-        async () => (await this.readBoundPaths()).map((row) => row.remotePath)
+        async () => (await this.readBoundPaths()).map((row) => row.remotePath),
+        join4(this.identities.directory, "workspace-order.json")
       );
       this.mergedTarget = merged;
       this.gatewaySwitch.selectRemote(merged, void 0, target2);
@@ -21607,7 +21740,7 @@ var ClientModeRuntime = class {
         try {
           const value = record4(payload);
           const path = join4(this.identities.directory, "ui-diag.json");
-          const previous = existsSync2(path) ? JSON.parse(readFileSync(path, "utf8")) : [];
+          const previous = existsSync2(path) ? JSON.parse(readFileSync2(path, "utf8")) : [];
           const entries = [...Array.isArray(previous) ? previous : [], { at: (/* @__PURE__ */ new Date()).toISOString(), ...value }].slice(-300);
           writeFileSync2(path, JSON.stringify(entries, null, 2));
         } catch {
@@ -21746,6 +21879,7 @@ var ClientModeRuntime = class {
         if (value.mode !== "local" && value.mode !== "remote") throw new ClientModeError("INVALID_MESSAGE", "Mode must be local or remote.");
         return ok2(await this.setMode(value.mode, typeof value.targetDeviceId === "string" ? value.targetDeviceId : void 0, signal));
       }
+      this.diag("control.unknown", { endpoint, plane: "client" });
       throw new ClientModeError("METHOD_NOT_FOUND", "The remote-mode control method does not exist.");
     } catch (error) {
       return fail2(error);
@@ -25523,7 +25657,7 @@ function isRecord10(value) {
 
 // src/codex/domain.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
-import { accessSync, constants, existsSync as existsSync3, readFileSync as readFileSync2 } from "node:fs";
+import { accessSync, constants, existsSync as existsSync3, readFileSync as readFileSync3 } from "node:fs";
 import { readdir as readdir2, realpath, stat as stat4 } from "node:fs/promises";
 import { homedir as homedir4 } from "node:os";
 import { basename as basename3, isAbsolute as isAbsolute3, join as join6, relative, resolve as resolve2 } from "node:path";
@@ -26978,7 +27112,7 @@ function codexBinaryCandidates(configured, hostPlatform = process.platform, user
   ].flatMap((chatGptApp) => {
     const codexCli = join6(chatGptApp, "Contents", "Resources", "codex-cli");
     try {
-      const manifest = JSON.parse(readFileSync2(join6(codexCli, "codex-package.json"), "utf8"));
+      const manifest = JSON.parse(readFileSync3(join6(codexCli, "codex-package.json"), "utf8"));
       if (!isRecord13(manifest) || typeof manifest.entrypoint !== "string" || manifest.entrypoint.length === 0) {
         return [];
       }
