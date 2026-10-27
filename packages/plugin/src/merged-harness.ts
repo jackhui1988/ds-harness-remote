@@ -21,7 +21,8 @@
  *   - Legacy apiProxy transport is not merged (remoteGateway/Typert only).
  */
 
-import { readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type {
   LocalTypertGateway,
   RemoteTypertGatewayTarget,
@@ -353,10 +354,15 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     streams: { local: 0, remote: 0 },
     streamsOpened: {} as Record<string, number>,
     errors: [] as Array<{ at: string; where: string; message: string }>,
+    stagedRefs: 0,
   }
   private lastDebugWrite = 0
   /** Remote workspace paths with a local folder designated (from dsh-sync bindings). */
   private boundPaths = new Set<string>()
+  /** Fork S9: remotePath -> designated local folder; the local twin workspace for that folder is hidden while merged. */
+  private boundLocalByRemote = new Map<string, string>()
+  private boundLocalPaths = new Set<string>()
+  private readonly twinIds = new Set<string>()
   /** Display class per workspace id: 0 = bound remote, 1 = local, 2 = pure remote. */
   private readonly classOf = new Map<string, number>()
   /** Fork S8: this machine's own merged-view order. Overrides never forward. */
@@ -371,9 +377,11 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     readonly deviceId: string,
     private readonly debugPath?: string,
     /** Resolves the remote workspace paths that currently have a local folder bound. */
-    private readonly boundPathsProvider?: () => Promise<readonly string[]>,
+    private readonly boundPathsProvider?: () => Promise<ReadonlyArray<{ remotePath: string; localPath: string }>>,
     /** Fork S8: per-machine display order file (this machine's own row order). */
     private readonly orderPath?: string,
+    /** Fork S11: bindings + force-cycle hooks for auto-staging local file refs. */
+    private readonly staging?: { rows: () => Promise<StageRow[]>; forceCycle?: () => Promise<unknown> },
   ) {
     // Dump at construction: proves the merged target was installed at all,
     // even if the UI never opens a single stream afterwards.
@@ -386,6 +394,43 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     }
   }
 
+  /** Fork S11: rewrite local file refs in a remote-bound prompt, staging copies as needed. */
+  private async stageRefs(payload: unknown): Promise<unknown> {
+    const staging = this.staging
+    if (staging === undefined) return payload
+    let stagedTotal = 0
+    try {
+      const rows = await staging.rows()
+      if (rows.length === 0) return payload
+      // rewriteLocalRefs / rewriteStrings live in this module (bottom).
+      const probe = {
+        isFile: (p: string) => { try { return statSync(p).isFile() } catch { return false } },
+        size: (p: string) => { try { return statSync(p).size } catch { return 0 } },
+        stageCopy: (src: string, name: string) => {
+          const row = rows.find((r) => !/bible|dsh-dev/i.test(String(r.title ?? '') + r.remotePath)) ?? rows[0]
+          if (row === undefined) return undefined
+          const dir = join(row.localPath, 'uploads')
+          mkdirSync(dir, { recursive: true })
+          let target = name
+          if (existsSync(join(dir, target))) target = `${Date.now()}-${name}`
+          copyFileSync(src, join(dir, target))
+          return target
+        },
+      }
+      const out = rewriteStrings(payload as object, (text) => {
+        const r = rewriteLocalRefs(text, rows, probe)
+        stagedTotal += r.staged
+        return r.text
+      })
+      if (stagedTotal > 0) {
+        this.stats.stagedRefs = ((this.stats.stagedRefs as number | undefined) ?? 0) + stagedTotal
+        this.writeDebug(true)
+        void staging.forceCycle?.().catch(() => undefined)
+      }
+      return out
+    } catch { return payload }
+  }
+
   private saveOrder(): void {
     if (this.orderPath === undefined || this.overrideOrder === undefined) return
     try { writeFileSync(this.orderPath, JSON.stringify(this.overrideOrder)) } catch { /* best effort */ }
@@ -393,8 +438,9 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
 
   /** Live rows currently in the merged view, in last-seen order (class-sorted when no override). */
   private trackIds(ids: readonly string[]): void {
-    this.lastSeenOrder = ids
-    for (const id of ids) this.lastSeenIds.add(id)
+    const visible = ids.filter((id) => !this.twinIds.has(String(id)))
+    this.lastSeenOrder = visible
+    for (const id of visible) this.lastSeenIds.add(id)
   }
 
   private displayOrder(): string[] {
@@ -491,6 +537,7 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
   async dispatch(endpoint: string, payload: unknown, signal: AbortSignal): Promise<TypertRpcResult> {
     const owner = this.route(endpoint, payload)
     if (owner === 'both') return this.dispatchMergedList(endpoint, payload, signal)
+    if (endpoint === 'session/prompt' && owner === 'remote') payload = await this.stageRefs(payload)
     if (endpoint === 'workspace/insertBefore') {
       return { ok: true, value: this.applyOrderMove(requestArg(payload)) }
     }
@@ -549,6 +596,7 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
   async invoke(request: TypertGatewayRequest): Promise<unknown> {
     const endpoint = `${request.namespace}/${request.method}`
     if (endpoint === 'workspace/insertBefore') return this.applyOrderMove(request.args as Record<string, unknown>)
+    if (endpoint === 'session/prompt' && this.route(endpoint, request.args) === 'remote') request = { ...request, args: (await this.stageRefs(request.args)) as typeof request.args }
     const owner = this.route(endpoint, { args: request.args })
     if (owner === 'local') return this.local.invoke(request)
     const stripped = { ...request, args: this.stripPayload(request.args) as Readonly<Record<string, unknown>> }
@@ -581,8 +629,16 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     // Refresh the bound-path set first: it decides which remote workspaces show a
     // plain title instead of the [远端] marker, and the display order below.
     if (this.boundPathsProvider !== undefined) {
-      const paths = await this.boundPathsProvider().catch(() => [])
-      this.boundPaths = new Set(paths)
+      const pairs = await this.boundPathsProvider().catch(() => [])
+      this.boundPaths = new Set(pairs.map((p) => p.remotePath))
+      this.boundLocalByRemote = new Map(pairs.map((p) => [p.remotePath, p.localPath]))
+      this.boundLocalPaths = new Set(pairs.map((p) => p.localPath))
+      // Fork S9: designate = promote. Ensure each bound local folder exists as a
+      // REAL local workspace so it survives disconnects (pure local view shows it).
+      for (const p of pairs) {
+        if (p.localPath.length === 0) continue
+        void this.local.dispatch('workspace/create', { args: { request: { path: p.localPath } } }, signal).catch(() => undefined)
+      }
       this.writeDebug(true)
     }
     // Pass the caller's payload through unchanged: the real gateway validates it
@@ -618,7 +674,26 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     pinned.local = [...(lb?.value?.pinnedSessionIds ?? [])]
     pinned.remote = tagList(this.deviceId, rb?.value?.pinnedSessionIds)
 
-    queue.push(mergeBaseline(this.deviceId, lb?.value, rb?.value, this.boundPaths))
+    const baseline = mergeBaseline(this.deviceId, lb?.value, rb?.value, this.boundPaths)
+    // Fork S9: hide the local twin of a bound workspace (the cloud row represents
+    // it while connected) and fold the twin's local sessions into the cloud roster
+    // so they never fall into "ungrouped".
+    {
+      const items: WorkspaceViewLike[] = baseline?.value?.items ?? []
+      const twins = new Map<string, WorkspaceViewLike>()
+      const kept = items.filter((v) => {
+        const path = String(v.path ?? '')
+        if (this.boundLocalPaths.has(path)) { twins.set(path, v); this.twinIds.add(String(v.workspaceId)); return false }
+        return true
+      })
+      for (const v of kept) {
+        const localPath = this.boundLocalByRemote.get(String(v.path ?? ''))
+        const twin = localPath === undefined ? undefined : twins.get(localPath)
+        if (twin !== undefined) v.sessionIds = [...(v.sessionIds ?? []), ...(twin.sessionIds ?? [])]
+      }
+      baseline.value = { ...baseline.value, items: kept }
+    }
+    queue.push(baseline)
     // Classify every workspace for the display order: bound remote first, then
     // local, then pure remote (the operator's stated preference).
     for (const view of (lb?.value?.items ?? []) as WorkspaceViewLike[]) this.classOf.set(String(view.workspaceId), 1)
@@ -669,6 +744,9 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
             queue.push(retagIncrement(this.deviceId, frame))
           } else {
             this.stats.increments.local++
+            const path = String(frame?.workspace?.path ?? '')
+            const wid = String(frame?.workspaceId ?? '')
+            if ((frame?.type === 'upsert' && this.boundLocalPaths.has(path)) || (frame?.type === 'remove' && this.twinIds.has(wid))) continue
             queue.push(frame)
           }
           this.writeDebug()
@@ -699,4 +777,76 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
       this.liveQueues.delete(queue)
     }
   }
+}
+/** Fork S11: absolute Windows path (drive letter) inside free text. CJK and
+ * common delimiters end the match so prose after a path is not swallowed. */
+export const LOCAL_PATH_RE = /[A-Za-z]:[\\/][^\s\u4e00-\u9fff"\u201c\u201d'`,;\n\r]*/g
+
+export interface StageRow { remotePath: string; localPath: string; workspacePath?: string; title?: string }
+export interface StageProbe { isFile(p: string): boolean; size(p: string): number; stageCopy(src: string, name: string): string | undefined }
+
+/**
+ * Rewrite local file references in `text` so a remote session can read them.
+ * Paths may contain spaces: each regex hit is trimmed space-boundary by space
+ * boundary (longest first) until probe.isFile accepts it. Files inside a bound
+ * sync folder map straight to the mirrored remote path; anything else readable
+ * is copied into the default binding's uploads/ and mapped to that path.
+ */
+export function rewriteLocalRefs(text: string, rows: readonly StageRow[], probe: StageProbe, skipBytes = 16 * 1024 * 1024): { text: string; staged: number } {
+  const usable = rows.filter((r) => r.remotePath.length > 0 && r.localPath.length > 0)
+  if (usable.length === 0) return { text, staged: 0 }
+  const fallback = usable.find((r) => !/bible|dsh-dev/i.test(String(r.title ?? '') + r.remotePath)) ?? usable[0]
+  const cache = new Map<string, string>()
+  let staged = 0
+  // One hit may be "D:\a b\c.pdf" (path with spaces) followed by prose that
+  // ALSO starts after a space; longest-isFile-first disambiguates.
+  const hitRe = /[A-Za-z]:[\\/][^\u4e00-\u9fff"'`\n\r]*/g
+  const next = text.replace(hitRe, (match) => {
+    const tokens = match.split(' ')
+    let path: string | undefined
+    let consumed = 0
+    for (let n = tokens.length; n >= 1; n--) {
+      const cand = tokens.slice(0, n).join(' ').replace(/[.,;:!?)\]]+$/, '')
+      if (cand.length > 0 && probe.isFile(cand)) {
+        path = cand
+        consumed = cand.length
+        break
+      }
+    }
+    if (path === undefined) return match
+    const rest = match.slice(consumed)
+    const known = cache.get(path)
+    if (known !== undefined) return known + rest
+    const norm = path.replace(/\\/g, '/')
+    let remote: string | undefined
+    for (const row of usable) {
+      const root = row.localPath.replace(/\\/g, '/').replace(/\/+$/, '')
+      if (norm.toLowerCase().startsWith(root.toLowerCase() + '/')) {
+        const rel = norm.slice(root.length).replace(/^\/+/, '')
+        remote = `${(row.workspacePath ?? row.remotePath).replace(/\/+$/, '')}/${rel}`
+        break
+      }
+    }
+    if (remote === undefined) {
+      if (probe.size(path) > skipBytes) return match
+      const name = norm.split('/').pop() ?? 'file'
+      const copied = probe.stageCopy(path, name)
+      if (copied === undefined) return match
+      remote = `${fallback.remotePath.replace(/\/+$/, '')}/uploads/${copied}`
+    }
+    staged++
+    cache.set(path, remote)
+    return remote + rest
+  })
+  return { text: next, staged }
+}
+
+/** Deep-walk a JSON payload rewriting every string with `fn`. */
+export function rewriteStrings<T>(node: T, fn: (text: string) => string): T {
+  if (typeof node === 'string') return fn(node) as T
+  if (Array.isArray(node)) return node.map((x) => rewriteStrings(x, fn)) as unknown as T
+  if (node !== null && typeof node === 'object') {
+    return Object.fromEntries(Object.entries(node as Record<string, unknown>).map(([k, v]) => [k, rewriteStrings(v, fn)])) as T
+  }
+  return node
 }

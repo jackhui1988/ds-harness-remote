@@ -64,3 +64,22 @@ pnpm --filter ds-harness-remote exec vitest run tests/merged-harness.test.ts
 
 `scripts/verify-version-sync.mjs` requires the version to match in every `package.json`,
 `packages/plugin/src/version.ts` and `dsh-plugin.json`.
+
+## Client-only builds (fork.29)
+
+`packages/plugin/src/build-flags.ts` 的 `CLIENT_ONLY_BUILD` 在 fork.29 起为 `true`：
+
+- `activate()` 不构造、不启动 `HostPluginRuntime`（无 host 身份、无 host 控制连接、无 host 授权）；
+- 解析后的 `role` 强制为 `client`，`hostControl.enabled` 强制 false（profile 里残留 `role: host` 也不会生效）；
+- `settings.role.set` 拒绝 `host`，报 `METHOD_NOT_ALLOWED`；
+- 状态里 `hostAuthorizationAvailable=false`、没有 `host` 字段，客户端 UI 的 Host 区块因此全部隐藏。
+
+理由：Windows 笔记本只做 Remote client。此前 `role: client` 仍然启动 host runtime，relay 上残留的
+Host 凭据失效后，设备发现会被 `assertHostAuthorizationForDeviceDiscovery` 直接拒绝
+（"The local Host authorization is no longer valid"）。
+
+Host 侧构建必须把该常量改回 `false`。当前 Linux 宿主跑的是上游 stock 0.4.27，不受影响。
+
+同时修复（fork.28 起）：`typert-gateway-switch.ts` 的 `dispatchRpc` 转发改为可变参数，
+把 DSH 0.2.1 新增的第 4 个参数（本地 Peer）透传给 `localDispatch`，否则 `assertPeerLive`
+读 `undefined.signal`，本地 `/api/*` 全部 `gateway/internal`。

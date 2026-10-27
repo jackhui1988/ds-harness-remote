@@ -2917,8 +2917,18 @@ window.__ModuleLoader__.load({
           // after this page actually observed local mode, and at most once a
           // minute as a hard stop against any flicker loop.
           if (Date.now() - lastReload < 60_000) return
-          try { window.sessionStorage.setItem(RELOAD_KEY, String(Date.now())) } catch { /* private mode */ }
-          window.location.reload()
+          // Auto-switch itself is unchanged. Only the moment of the refresh moves:
+          // reloading while the web document is still booting makes the Desktop
+          // shell report "web boot: N entries did not activate" and close the
+          // window. Wait for the document to finish loading (plus a settle beat)
+          // and then adopt the merged target.
+          const reload = (): void => {
+            try { window.sessionStorage.setItem(RELOAD_KEY, String(Date.now())) } catch { /* private mode */ }
+            window.location.reload()
+          }
+          const settle = (): void => { window.setTimeout(reload, 3000) }
+          if (document.readyState === 'complete') settle()
+          else window.addEventListener('load', settle, { once: true })
         }
         void control<RemoteStatus>('status')
           .then((initial) => observe(initial?.mode as string | undefined))

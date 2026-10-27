@@ -1,7 +1,7 @@
 import { LoopbackPreview } from './loopback-preview.js'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import type { ApiProxy, RpcResult } from '@deepseek-ai/dsh-host-apiproxy/api'
 import type { CodexAppFrameData, CodexAppStreamClosedData } from '@dsh-remote/protocol'
 import { CodexRemoteClient, RemoteClientCore } from '@dsh-remote/client-core'
@@ -212,9 +212,11 @@ export interface HostAuthorizationControl {
 
 /** The slice of the local dsh-sync service this plugin calls (fork S4). */
 export interface SyncBindServiceLike {
-  bind(args: { remotePath: string; localPath: string; title?: string; slug?: string }): Promise<{ ok?: boolean; slug?: string; text?: string }>
+  bind(args: { remotePath: string; localPath: string; title?: string; slug?: string; workspacePath?: string }): Promise<{ ok?: boolean; slug?: string; text?: string }>
   /** Every binding in the shared registry (used to classify + order workspaces). */
   list?(): Promise<Array<{ slug: string; remotePath: string; nodes?: string[] }>>
+  /** Force an immediate sync cycle so staged uploads leave within seconds. */
+  now?(): Promise<unknown>
 }
 
 /** The slice of the Host directory-picker seam this plugin calls (fork S6). */
@@ -260,10 +262,17 @@ export class ClientModeRuntime {
     /** Fork S6: the Host's native folder chooser, so a local folder is picked, not typed. */
     private readonly pickerService?: () => DirectoryPickServiceLike | undefined,
     private readonly rtcFactoryProvider: (options?: WeriftFactoryOptions) => Promise<RtcPeerConnectionFactory | undefined> = loadNodeRtcFactory,
+    /** Client-only builds have no Host runtime; this resolves the local Harness version instead. */
+    private readonly localHarnessVersionProvider?: () => string | undefined,
   ) {
     this.proxySwitch = apiProxy === undefined ? undefined : new ApiProxySwitch(apiProxy)
     this.gatewaySwitch = new TypertGatewaySwitch(typertGateway)
     this.connectionDiagPath = join(identities.directory, 'connection-diag.json')
+  }
+
+  /** Local Harness version used for session-format negotiation. */
+  private currentLocalHarnessVersion(): string | undefined {
+    return this.host?.localHarnessVersion?.() ?? this.localHarnessVersionProvider?.()
   }
 
   /** Append one connection-lifecycle event for headless verification. */
@@ -703,7 +712,7 @@ export class ClientModeRuntime {
     const virtual = CodexVirtualHarness.remote(remote.client, {
       deviceId: remote.target.deviceId,
       name: remote.target.name,
-    }, harnessSessionGeneration(this.host?.localHarnessVersion?.()), new RemoteTypertGateway(remote.client))
+    }, harnessSessionGeneration(this.currentLocalHarnessVersion()), new RemoteTypertGateway(remote.client))
     let workspace: CodexVirtualWorkspaceView
     try {
       workspace = await virtual.selectWorkspace(workspaceId, signal)
@@ -882,25 +891,31 @@ export class ClientModeRuntime {
   }
 
   /** Bindings on this machine: the service when reachable, else dsh-sync's file mirror. */
-  private async readBoundPaths(): Promise<Array<{ title?: string; remotePath: string; nodes?: Record<string, string> }>> {
+  private async readBoundPaths(): Promise<Array<{ title?: string; remotePath: string; localPath: string }>> {
+    // The file mirror wins: it carries each node's localPath (the service list()
+    // on older dsh-sync builds does not, and may be absent across fibers).
+    try {
+      const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+      const rows = JSON.parse(readFileSync(join(home, 'dsh-sync', 'bindings.json'), 'utf8')) as Array<{ title?: string; remotePath?: string; nodes?: Record<string, { localPath?: string } | string> }>
+      const mapped = rows
+        .filter((row) => Object.keys(row.nodes ?? {}).length > 0 && String(row.remotePath ?? '').length > 0)
+        .map((row) => {
+          const first = Object.values(row.nodes ?? {})[0]
+          const localPath = typeof first === 'string' ? first : first?.localPath ?? ''
+          return { title: row.title, remotePath: String(row.remotePath), localPath }
+        })
+      if (mapped.length > 0) return mapped
+    } catch { /* fall through to the service */ }
     const service = this.syncService?.()
     if (service?.list !== undefined) {
       try {
         const rows = await service.list()
-        if (rows.length > 0) {
-          return rows
-            .filter((row) => (row.nodes?.length ?? 0) > 0)
-            .map((row) => ({ title: row.slug, remotePath: row.remotePath, nodes: Object.fromEntries((row.nodes ?? []).map((n) => [n, ''])) }))
-        }
-      } catch { /* fall through to the file mirror */ }
+        return rows
+          .filter((row) => (row.nodes?.length ?? 0) > 0)
+          .map((row) => ({ title: row.slug, remotePath: row.remotePath, localPath: '' }))
+      } catch { return [] }
     }
-    try {
-      const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
-      const rows = JSON.parse(readFileSync(join(home, 'dsh-sync', 'bindings.json'), 'utf8')) as Array<{ title?: string; remotePath?: string; nodes?: Record<string, string> }>
-      return rows
-        .filter((row) => Object.keys(row.nodes ?? {}).length > 0)
-        .map((row) => ({ title: row.title, remotePath: String(row.remotePath ?? ''), nodes: row.nodes }))
-    } catch { return [] }
+    return []
   }
 
   async close(): Promise<void> {
@@ -1110,8 +1125,16 @@ export class ClientModeRuntime {
         this.gatewaySwitch.local(),
         remote.target.deviceId,
         join(this.identities.directory, 'merged-debug.json'),
-        async () => (await this.readBoundPaths()).map((row) => row.remotePath),
+        async () => (await this.readBoundPaths())
+          .map((row) => ({ remotePath: row.remotePath, localPath: row.localPath }))
+          .filter((row) => row.remotePath.length > 0),
         join(this.identities.directory, 'workspace-order.json'),
+        {
+          rows: async () => (await this.readBoundPaths())
+            .filter((row) => row.remotePath.length > 0 && row.localPath.length > 0)
+            .map((row) => ({ remotePath: row.remotePath, localPath: row.localPath, title: row.title })),
+          forceCycle: async () => { await this.syncService?.()?.now?.() },
+        },
       )
       this.mergedTarget = merged
       this.gatewaySwitch.selectRemote(merged, undefined, target)
@@ -1125,7 +1148,7 @@ export class ClientModeRuntime {
   }
 
   private remoteTypertGateway(remote: ConnectedRemote): RemoteTypertGateway {
-    const localSessionGeneration = harnessSessionGeneration(this.host?.localHarnessVersion?.())
+    const localSessionGeneration = harnessSessionGeneration(this.currentLocalHarnessVersion())
     return new RemoteTypertGateway(
       remote.client,
       localSessionGeneration === 'v3' && remote.features.sessionFormat !== 3 ? 'legacy-to-v3' : undefined,
@@ -1155,7 +1178,7 @@ export class ClientModeRuntime {
 
   private selectHarnessRemoteTransport(remote: ConnectedRemote): HarnessRemoteTransport {
     const localRemoteGateway = this.gatewaySwitch.supportsCarrier()
-    const localSessionGeneration = harnessSessionGeneration(this.host?.localHarnessVersion?.())
+    const localSessionGeneration = harnessSessionGeneration(this.currentLocalHarnessVersion())
     if (localRemoteGateway && remote.features.remoteGateway) {
       if (localSessionGeneration === 'v3' || remote.features.sessionFormat !== 3) return 'remoteGateway'
       throw new ClientModeError(
@@ -1310,6 +1333,24 @@ export class ClientModeRuntime {
     }
   }
 
+  /**
+   * Manually reconnect the Remote client to its current or last target.
+   *
+   * The UI's Reconnect control is the host reconnect path in a Host build. A
+   * client-only build has no Host runtime, so the same control has to drive the
+   * client connection instead of throwing METHOD_NOT_ALLOWED.
+   */
+  async reconnectClient(): Promise<Record<string, unknown>> {
+    const target = this.connected?.target.deviceId ?? this.lastTargetDeviceId
+    if (target === undefined) {
+      throw new ClientModeError('INVALID_MESSAGE', 'No Remote Host has been selected yet.')
+    }
+    // Exactly the startup path: switch the Harness target to this Host. The
+    // auto-connect at startup goes through the same call, so a manual reconnect
+    // behaves identically instead of taking a separate code path.
+    return this.setMode('remote', target)
+  }
+
   private async ensureConnected(targetDeviceId: string, signal?: AbortSignal): Promise<ConnectedRemote> {
     if (this.connected?.target.deviceId === targetDeviceId) return this.connected
     const next = await this.connect(targetDeviceId, signal)
@@ -1359,6 +1400,7 @@ export class ClientModeRuntime {
   async handleControl(endpoint: string, payload: unknown, signal: AbortSignal): Promise<RpcResult<unknown>> {
     try {
       if (endpoint === 'status') return ok(await this.detailedStatus())
+      if (endpoint === 'reconnect') return ok(await this.reconnectClient())
       if (endpoint === 'devices') return ok(await this.devices())
       if (endpoint === 'client.account.login') {
         const value = record(payload)
@@ -1447,8 +1489,7 @@ export class ClientModeRuntime {
         const match = rows.find((row) => stripped(String(row.title ?? '')) === wanted)
           ?? rows.find((row) => String(row.title ?? '') === wanted)
           ?? rows.find((row) => String(row.remotePath ?? '').endsWith(wanted))
-        const localPath = match?.nodes === undefined ? undefined : Object.values(match.nodes)[0]
-        return ok({ bound: match !== undefined, remotePath: match?.remotePath, localPath })
+        return ok({ bound: match !== undefined, remotePath: match?.remotePath, localPath: match?.localPath })
       }
       if (endpoint === 'directory.pick') {
         // Fork S6: open the LOCAL Host's OS folder chooser for the sync dialog.
@@ -1458,6 +1499,28 @@ export class ClientModeRuntime {
         }
         const picked = await capability.pick(new AbortController().signal)
         return ok({ path: picked })
+      }
+      if (endpoint === 'file.stage') {
+        // Fork S10: chat attachments in merged mode hit the LOCAL web server
+        // (apiProxy is not switched on the remoteGateway carrier), so the remote
+        // session never sees the bytes. Stage the upload into the bound sync
+        // folder's uploads/ dir, force a cycle, and hand back the REMOTE path.
+        const value = record(payload)
+        const name = typeof value.name === 'string' ? value.name.replace(/[\\/:*?"<>|]/g, '_') : ''
+        const b64 = typeof value.base64 === 'string' ? value.base64 : ''
+        if (name.length === 0 || b64.length === 0) throw new ClientModeError('INVALID_MESSAGE', 'name and base64 are required.')
+        const bytes = Buffer.from(b64, 'base64')
+        if (bytes.length === 0 || bytes.length > 16 * 1024 * 1024) throw new ClientModeError('INVALID_MESSAGE', 'File must be between 1 byte and 16 MB.')
+        const rows = await this.readBoundPaths()
+        const wanted = typeof value.title === 'string' ? value.title.replace(/^\s*\[[^\]]*\]\s*/, '').replace(/^\s*云端Harness\s*/i, '').trim() : ''
+        const row = (wanted.length > 0 ? rows.find((r) => String(r.title ?? '').replace(/^\s*\[[^\]]*\]\s*/, '').trim() === wanted) : undefined)
+          ?? rows.find((r) => String(r.localPath ?? '').length > 0 && String(r.remotePath ?? '').length > 0 && !/bible/i.test(String(r.title ?? '')))
+        if (row === undefined || String(row.localPath).length === 0) throw new ClientModeError('NOT_FOUND', 'No synced workspace is bound for staging.')
+        const dir = join(String(row.localPath), 'uploads')
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(join(dir, name), bytes)
+        void this.syncService?.()?.now?.().catch?.(() => undefined)
+        return ok({ staged: true, remotePath: `${String(row.remotePath).replace(/\/+$/, '')}/uploads/${name}`, localPath: join(dir, name), size: bytes.length })
       }
       if (endpoint === 'sync.bind') {
         // Fork S4: a workspace menu entry asks THIS machine to bind one of the
@@ -1482,7 +1545,7 @@ export class ClientModeRuntime {
         if (match === undefined) {
           throw new ClientModeError('NOT_FOUND', `No workspace on the connected Host matches “${wanted}”.`)
         }
-        const result = await service.bind({ remotePath: match.path, localPath, title: stripped(match.title) })
+        const result = await service.bind({ remotePath: match.path, workspacePath: match.path, localPath, title: stripped(match.title) })
         return ok(result)
       }
       if (endpoint === 'codex.workspace.open') {

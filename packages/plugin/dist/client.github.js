@@ -4251,19 +4251,22 @@ Minimum version required to store current data is: ` + bestVersion + `.
         });
         ctx.effect(() => () => statusFeed.close(), "ds-harness-remote: status stream"), ctx.effect(() => {
           let RELOAD_KEY = "ds-harness-remote:auto-switch-reload-at", lastReload = Number(window.sessionStorage.getItem(RELOAD_KEY) ?? 0), sawLocal = !1, done = !1, observe = (mode) => {
-            if (!done) {
-              if (mode === "local") {
-                sawLocal = !0;
-                return;
-              }
-              if (!(mode !== "remote" || !sawLocal) && (done = !0, !(Date.now() - lastReload < 6e4))) {
-                try {
-                  window.sessionStorage.setItem(RELOAD_KEY, String(Date.now()));
-                } catch {
-                }
-                window.location.reload();
-              }
+            if (done) return;
+            if (mode === "local") {
+              sawLocal = !0;
+              return;
             }
+            if (mode !== "remote" || !sawLocal || (done = !0, Date.now() - lastReload < 6e4)) return;
+            let reload = () => {
+              try {
+                window.sessionStorage.setItem(RELOAD_KEY, String(Date.now()));
+              } catch {
+              }
+              window.location.reload();
+            }, settle = () => {
+              window.setTimeout(reload, 3e3);
+            };
+            document.readyState === "complete" ? settle() : window.addEventListener("load", settle, { once: !0 });
           };
           return control("status").then((initial) => observe(initial?.mode)).catch(() => {
           }), statusFeed.subscribe((status) => observe(status?.mode));

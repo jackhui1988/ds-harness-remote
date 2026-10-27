@@ -9,6 +9,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   mergeModelCatalogs,
+  rewriteLocalRefs,
+  rewriteStrings,
   MergedHarnessTarget,
   mergeBaseline,
   retagIncrement,
@@ -338,5 +340,37 @@ describe('model catalog merge', () => {
     expect(merged.groups.map((g: any) => g.id)).toEqual(['deepseek', 'aliyun'])
     expect(merged.groups[0].models.map((m: any) => m.id)).toEqual(['d1', 'd2'])
     expect(merged.routableProviders).toEqual(['deepseek', 'aliyun'])
+  })
+})
+
+describe('fork S11 auto-staging', () => {
+  const rows = [
+    { remotePath: '/data/projects/Adolescent Culture and Development/sync', localPath: 'D:\\Biola\\Courses\\TTPT 607\\dsh', title: 'adolescent' },
+    { remotePath: '/data/projects/dsh/.dsh-dev/bible-tracker', localPath: 'D:\\dsh-sync\\bible-tracker', title: 'bible-tracker' },
+  ]
+  const probe = {
+    isFile: (p: string) => p.toLowerCase().startsWith('d:'),
+    size: () => 1024,
+    stageCopy: (_src: string, name: string) => `staged-${name}`,
+  }
+  it('maps files inside the sync folder straight to mirrored remote paths', () => {
+    const r = rewriteLocalRefs('请读 D:\\Biola\\Courses\\TTPT 607\\dsh\\wk6.pdf 并总结', rows, probe)
+    expect(r.staged).toBe(1)
+    expect(r.text).toContain('/data/projects/Adolescent Culture and Development/sync/wk6.pdf')
+    expect(r.text).not.toContain('D:\\')
+  })
+  it('copies outside files into uploads/ of the non-bible binding', () => {
+    const r = rewriteLocalRefs('附件 D:\\Downloads\\report.docx 看一下。', rows, probe)
+    expect(r.text).toContain('/uploads/staged-report.docx')
+    expect(r.text).not.toContain('bible')
+  })
+  it('leaves unknown and CJK-adjacent text untouched', () => {
+    const r = rewriteLocalRefs('路径不存在 C:\\nope.txt 以及中文 D:\\a.txt后面有中文', rows, { ...probe, isFile: () => false })
+    expect(r.staged).toBe(0)
+    expect(r.text).toContain('C:\\nope.txt')
+  })
+  it('deep-rewrites strings inside nested payload', () => {
+    const out = rewriteStrings({ args: { request: { parts: [{ type: 'text', text: 'x D:\\Biola\\Courses\\TTPT 607\\dsh\\a.md' }] } } }, (t) => rewriteLocalRefs(t, rows, probe).text) as { args: { request: { parts: { text: string }[] } } }
+    expect(out.args.request.parts[0].text).toContain('/sync/a.md')
   })
 })

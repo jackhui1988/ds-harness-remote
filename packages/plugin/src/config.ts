@@ -19,6 +19,8 @@ export interface Config {
   autoConnect?: boolean
   /** Fork S3: pin the auto-connect target by device id; omit to auto-pick the single online foreign Host. */
   autoConnectTarget?: string
+  /** Fork S3: wait this long after Host start before auto-connecting, so the page finishes booting first. */
+  autoConnectDelayMs?: number
   /** Fork S3: after connecting, pre-select this remote workspace (exact title, then path, then id, then substring). */
   defaultWorkspace?: string
   reconnect?: boolean | {
@@ -57,6 +59,7 @@ export interface ResolvedConfig {
   loopback: { ports: number[] }
   autoConnect: boolean
   autoConnectTarget?: string
+  autoConnectDelayMs: number
   defaultWorkspace?: string
   codex: ResolvedCodexConfig
   acp?: { enabled: boolean; backends: Array<{ id:string; enabled:boolean; command:string; args:string[]; cwd?:string }> }
@@ -88,6 +91,7 @@ const entryConfigSchema = s.object({
   logLevel: s.union(['debug', 'info', 'warn', 'error'] as const),
   autoConnect: s.boolean(),
   autoConnectTarget: s.string(),
+  autoConnectDelayMs: s.number(),
   defaultWorkspace: s.string(),
   reconnect: s.union([
     s.boolean(),
@@ -140,6 +144,7 @@ const configSchema = z.object({
   logLevel: z.enum(['debug', 'info', 'warn', 'error']).optional(),
   autoConnect: z.boolean().optional(),
   autoConnectTarget: z.string().trim().max(128).optional(),
+  autoConnectDelayMs: z.number().int().min(0).max(120_000).optional(),
   defaultWorkspace: z.string().trim().max(512).optional(),
   reconnect: reconnectSchema.optional(),
   codex: z.object({
@@ -172,6 +177,7 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
     // Fork S3: env fallbacks survive the settings service rewriting the patch
     // entry from its own snapshot (which drops manually inserted keys).
     autoConnect: parsed.autoConnect ?? env.DSH_REMOTE_AUTOCONNECT === 'true',
+    autoConnectDelayMs: parsed.autoConnectDelayMs ?? 10_000,
     ...(() => {
       const target = parsed.autoConnectTarget ?? env.DSH_REMOTE_AUTOCONNECT_TARGET
       return target === undefined || target.trim() === '' ? {} : { autoConnectTarget: target.trim() }

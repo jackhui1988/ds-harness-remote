@@ -1,5 +1,6 @@
 import type {
   LegacyWireStreamOpen,
+  LocalCarrierPeer,
   LocalTypertGateway,
   Rc1WireStreamOpen,
   RemoteTypertGatewayTarget,
@@ -10,6 +11,13 @@ import type {
 
 type RemoteInvoke = (request: TypertGatewayRequest) => Promise<unknown>
 type CarrierDispatch = (endpoint: string, payload: unknown, signal: AbortSignal) => Promise<TypertRpcResult>
+/** Release dispatcher that may take the calling Peer as a fourth argument (dsh ≥0.2.1). */
+type CarrierDispatchWithPeer = (
+  endpoint: string,
+  payload: unknown,
+  signal: AbortSignal,
+  peer?: unknown,
+) => Promise<TypertRpcResult>
 type CarrierOpen = (endpoint: string, payload: unknown, signal: AbortSignal) => Promise<AsyncIterable<unknown>>
 
 /**
@@ -44,6 +52,7 @@ const ALL_REMOTE_COMMANDS: RemoteCommandSupport = { execute: true, list: true }
 
 /** Keeps the official Gateway object stable while its selected Host changes. */
 export class TypertGatewaySwitch {
+  private readonly gateway: TypertGatewayLike
   private readonly runtime: RuntimeGateway
   private readonly originalInvoke: TypertGatewayLike['invoke']
   private readonly localInvoke: TypertGatewayLike['invoke']
@@ -60,6 +69,7 @@ export class TypertGatewaySwitch {
   private installed = false
 
   constructor(gateway: TypertGatewayLike) {
+    this.gateway = gateway
     this.runtime = gateway as RuntimeGateway
     this.originalInvoke = gateway.invoke
     this.localInvoke = this.originalInvoke.bind(gateway)
@@ -68,20 +78,29 @@ export class TypertGatewaySwitch {
     this.originalDispatch = this.runtime.dispatchRpc
     this.localDispatch = this.runtime.dispatchRpc?.bind(gateway)
     this.originalOpen = this.runtime.openWireStream
-    this.localOpen = createLocalOpen(gateway, this.runtime)
+    this.localOpen = createLocalOpen(gateway, this.runtime, undefined)
   }
 
   /** Original local dispatcher, used by the Host bridge without switch recursion. */
-  local(): LocalTypertGateway {
-    const dispatch: CarrierDispatch = this.localDispatch ?? (async (endpoint, payload, signal) => {
-      try {
-        const request = requestFromCarrier(endpoint, payload, signal)
-        return { ok: true, value: await this.localInvoke(request) }
-      } catch (error) {
-        return { ok: false, error: this.failure(error) }
+  local(peer?: LocalCarrierPeer): LocalTypertGateway {
+    // dsh ≥0.2.1 requires the calling Peer: `assertPeerLive` reads `peer.signal`
+    // before dispatch, so an omitted argument turned every forwarded Host call
+    // into `gateway/internal`. Older releases ignore the extra argument.
+    const dispatch: CarrierDispatch = this.localDispatch === undefined
+      ? async (endpoint, payload, signal) => {
+        try {
+          const request = requestFromCarrier(endpoint, payload, signal)
+          return { ok: true, value: await this.localInvoke(request) }
+        } catch (error) {
+          return { ok: false, error: this.failure(error) }
+        }
       }
-    })
-    const open: CarrierOpen = this.localOpen ?? (async (endpoint, payload, signal) => {
+      : (endpoint, payload, signal) =>
+        (this.localDispatch as CarrierDispatchWithPeer)(endpoint, payload, signal, peer)
+    const openWithPeer = peer === undefined
+      ? this.localOpen
+      : createLocalOpen(this.gateway, this.runtime, peer)
+    const open: CarrierOpen = openWithPeer ?? (async (endpoint, payload, signal) => {
       if (this.localStream === undefined) throw new Error('The local Harness Gateway does not support Remote streams.')
       return this.localStream(requestFromCarrier(endpoint, payload, signal))
     })
@@ -114,9 +133,16 @@ export class TypertGatewaySwitch {
         : this.remoteTarget.open(endpointOf(request), { args: request.args }, request.signal ?? new AbortController().signal)
     }
     if (this.originalDispatch !== undefined) {
-      this.runtime.dispatchRpc = (endpoint, payload, signal) => this.remoteTarget === undefined || isLocalOnlyEndpoint(endpoint)
-        ? this.localDispatch!(endpoint, payload, signal)
-        : this.remoteTarget.dispatch(endpoint, payload, signal)
+      // DSH 0.2.1 hands dispatchRpc a fourth argument (the local Peer). Dropping it
+      // made the local gateway's assertPeerLive read `undefined.signal` and every
+      // local /api RPC (settings/describe included) failed with gateway/internal.
+      // Forward every argument on the local branch; the Remote branch owns its Peer.
+      this.runtime.dispatchRpc = (...args: unknown[]) => {
+        const [endpoint, payload, signal] = args as [string, unknown, AbortSignal]
+        return this.remoteTarget === undefined || isLocalOnlyEndpoint(endpoint)
+          ? this.localDispatch!(...args as [string, unknown, AbortSignal])
+          : this.remoteTarget.dispatch(endpoint, payload, signal)
+      }
     }
     if (this.originalOpen !== undefined) {
       const open = this.originalOpen
@@ -217,14 +243,19 @@ function linkControl(signal: AbortSignal): AbortController {
  * `(endpoint, payload, signal)` seam without leaking the argument displacement.
  * @param gateway - official Gateway whose public `wireStream` is the fallback.
  * @param runtime - Gateway object owning the private `openWireStream` dispatcher.
+ * @param peer - Host Peer the release forwards into the carrier (required by dsh ≥0.2.1).
  * @returns a local opener that carries the signal to the release's signal slot.
  */
-function createLocalOpen(gateway: TypertGatewayLike, runtime: RuntimeGateway): CarrierOpen | undefined {
+function createLocalOpen(
+  gateway: TypertGatewayLike,
+  runtime: RuntimeGateway,
+  peer?: LocalCarrierPeer,
+): CarrierOpen | undefined {
   const open = runtime.openWireStream
   if (open !== undefined) {
     return usesRc1Arity(open)
       ? (endpoint, payload, signal) => (open as Rc1OpenWireStream)
-        .call(runtime, endpoint, payload, endedUplink(), undefined, signal, linkControl(signal))
+        .call(runtime, endpoint, payload, endedUplink(), peer, signal, linkControl(signal))
       : (endpoint, payload, signal) => (open as CarrierOpen).call(runtime, endpoint, payload, signal)
   }
   const wire = gateway.wireStream
@@ -232,7 +263,7 @@ function createLocalOpen(gateway: TypertGatewayLike, runtime: RuntimeGateway): C
   const wireOpen = wire.open
   if (usesRc1Arity(wireOpen)) {
     const rc1 = wireOpen as Rc1WireStreamOpen
-    return (endpoint, payload, signal) => rc1.call(wire, endpoint, payload, endedUplink(), undefined, signal)
+    return (endpoint, payload, signal) => rc1.call(wire, endpoint, payload, endedUplink(), peer, signal)
   }
   const legacy = wireOpen as LegacyWireStreamOpen
   return (endpoint, payload, signal) => legacy.call(wire, endpoint, payload, signal)

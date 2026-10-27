@@ -9,6 +9,7 @@ import {
   type HostAuthorizationControl,
 } from './client-runtime.js'
 import { IdentityStore, serverStorageDirectory } from './identity-store.js'
+import { CLIENT_ONLY_BUILD } from './build-flags.js'
 import { ClientServerApi, HostServerApi } from './server-api.js'
 import { ServerCredentialStore } from './server-credentials.js'
 import { registerControlRoute, type HostWebServerLike } from './control-route.js'
@@ -99,7 +100,11 @@ export class PluginControlRuntime {
         return ok(status)
       }
       if (endpoint === 'host.reconnect') {
-        if (this.host === undefined) throw new ClientModeError('METHOD_NOT_ALLOWED', 'This plugin is not running as a Host.')
+        if (this.host === undefined) {
+          // Client-only build: Reconnect must drive the client connection.
+          if (this.client !== undefined) return this.client.handleControl('reconnect', payload, signal)
+          throw new ClientModeError('METHOD_NOT_ALLOWED', 'This plugin is not running as a Host.')
+        }
         this.host.reconnectHost()
         return ok(this.hostOnlyStatus())
       }
@@ -193,6 +198,9 @@ export class PluginControlRuntime {
     const role = record(payload).role
     if (role !== 'host' && role !== 'client') {
       throw new ClientModeError('INVALID_MESSAGE', 'Role must be Host or Client.')
+    }
+    if (CLIENT_ONLY_BUILD && role === 'host') {
+      throw new ClientModeError('METHOD_NOT_ALLOWED', 'This build is client-only and never registers as a Remote Host.')
     }
     const current = editableConfig(resolveConfig(this.settings.get()))
     const currentRole = current.role === 'client' ? 'client' : 'host'
@@ -360,7 +368,7 @@ export class PluginControlRuntime {
       mode: 'local',
       available: false,
       deviceName: hostname(),
-      hostAuthorizationAvailable: this.host !== undefined,
+      hostAuthorizationAvailable: !CLIENT_ONLY_BUILD && this.host !== undefined,
       ...(this.host === undefined ? {} : { host: this.host.hostStatus() }),
     }
   }
