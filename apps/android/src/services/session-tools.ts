@@ -1,4 +1,5 @@
-import { RemoteTypertGateway, type RemoteGatewayStream } from '@dsh-remote/client-core'
+import { AgentAcpClient, RemoteTypertGateway, type RemoteGatewayStream } from '@dsh-remote/client-core'
+import type { AcpWorkspaceToolCallEndpoint, AcpWorkspaceToolStreamEndpoint, AgentAcpFrameData } from '@dsh-remote/protocol'
 import type { PermissionSelect } from '../types'
 
 export interface WorkspaceDirectory {
@@ -21,7 +22,7 @@ export interface WorkspaceFileStat {
 }
 export interface WorkspaceFileBytes extends WorkspaceFileStat {
   offset: number
-  data: string
+  data: Uint8Array | string
   eof: boolean
 }
 export interface WorkspaceOfficeRender extends WorkspaceFileBytes {
@@ -67,7 +68,27 @@ export const OFFICE_PREVIEW_TIMEOUT_MS = 120_000
 export const OFFICE_PREVIEW_MAX_RESPONSE_BYTES = 12 * 1024 * 1024
 
 /** Official Typert endpoints only; Host owns scope, device ownership and input authorization. */
-export class HarnessSessionTools {
+export interface SessionTools {
+  permissionOptions(signal?: AbortSignal): Promise<PermissionSelect['options']>
+  listSkills(sessionId: string, signal?: AbortSignal): Promise<SkillEntry[]>
+  executeCommand(sessionId: string, line: string): Promise<CommandExecutionResult>
+  listFiles(sessionId: string, path: string, signal?: AbortSignal): Promise<WorkspaceDirectory>
+  readFile(sessionId: string, path: string, offset?: number, signal?: AbortSignal): Promise<WorkspaceText>
+  statFile(sessionId: string, path: string, signal?: AbortSignal): Promise<WorkspaceFileStat>
+  readBytes(sessionId: string, path: string, offset: number, length: number, signal?: AbortSignal): Promise<WorkspaceFileBytes>
+  officeGeneration(signal?: AbortSignal): Promise<string>
+  renderOfficePdf(sessionId: string, path: string, signal?: AbortSignal): Promise<WorkspaceOfficeRender>
+  terminalEnvironment(sessionId: string): Promise<{ maxInputBytes: number; maxCols: number; maxRows: number }>
+  listTerminals(sessionId: string): Promise<TerminalInfo[]>
+  createTerminal(sessionId: string, id: string, cols: number, rows: number): Promise<TerminalInfo>
+  retainTerminal(sessionId: string, id: string, signal: AbortSignal): Promise<RemoteGatewayStream>
+  followTerminal(sessionId: string, id: string, attachmentId: string, signal: AbortSignal): Promise<RemoteGatewayStream>
+  writeTerminal(sessionId: string, id: string, attachmentId: string, data: string): Promise<void>
+  resizeTerminal(sessionId: string, id: string, attachmentId: string, cols: number, rows: number): Promise<void>
+  closeTerminal(sessionId: string, id: string): Promise<void>
+}
+
+export class HarnessSessionTools implements SessionTools {
   constructor(private readonly gateway: RemoteTypertGateway) {}
 
   async permissionOptions(signal?: AbortSignal): Promise<PermissionSelect['options']> {
@@ -176,5 +197,58 @@ export class HarnessSessionTools {
 
   closeTerminal(sessionId: string, id: string): Promise<void> {
     return this.gateway.call('terminal/close', { args: { agentId: sessionId, id } })
+  }
+}
+
+/** ACP workspace/terminal carrier. The Host keeps the same path and ownership checks. */
+export class AcpSessionTools implements SessionTools {
+  constructor(private readonly client: AgentAcpClient, private readonly backend: 'cursor' | 'antigravity' | 'pi' | 'opencode') {}
+  private call<T>(sessionId: string, endpoint: AcpWorkspaceToolCallEndpoint, args: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+    const nativeId = sessionId.replace(/^\w+:/u, '')
+    const scope = `${this.backend === 'antigravity' ? 'acp' : this.backend}:${nativeId}`
+    const scopedArgs = endpoint.startsWith('workspaceFiles/')
+      ? { workspaceFileScopeId: scope, ...args }
+      : endpoint === 'terminal/list' || endpoint === 'terminal/close'
+        ? { sessionId: scope, ...args }
+        : { agentId: scope, ...args }
+    return this.client.workspaceToolCall(nativeId, this.backend, endpoint, scopedArgs, signal) as Promise<T>
+  }
+  permissionOptions(): Promise<PermissionSelect['options']> { return Promise.reject(Object.assign(new Error('Permission catalog is unavailable for ACP workspaces.'), { code: 'FEATURE_NOT_SUPPORTED' })) }
+  listSkills(): Promise<SkillEntry[]> { return Promise.resolve([]) }
+  executeCommand(): Promise<CommandExecutionResult> { return Promise.reject(Object.assign(new Error('Commands are unavailable for ACP workspaces.'), { code: 'FEATURE_NOT_SUPPORTED' })) }
+  listFiles(sessionId: string, path: string, signal?: AbortSignal): Promise<WorkspaceDirectory> {
+    return this.call(sessionId, 'workspaceFiles/list', { path: path || '.' }, signal)
+  }
+  readFile(sessionId: string, path: string, offset = 1, signal?: AbortSignal): Promise<WorkspaceText> {
+    return this.call(sessionId, 'workspaceFiles/read', { path, range: { offset, limit: 200 } }, signal)
+  }
+  statFile(sessionId: string, path: string, signal?: AbortSignal): Promise<WorkspaceFileStat> { return this.call(sessionId, 'workspaceFiles/stat', { path }, signal) }
+  readBytes(sessionId: string, path: string, offset: number, length: number, signal?: AbortSignal): Promise<WorkspaceFileBytes> {
+    return this.call(sessionId, 'workspaceFiles/readBytes', { path, range: { offset, length } }, signal)
+  }
+  officeGeneration(): Promise<string> { return Promise.reject(Object.assign(new Error('Office preview is unavailable for ACP workspaces.'), { code: 'FEATURE_NOT_SUPPORTED' })) }
+  renderOfficePdf(): Promise<WorkspaceOfficeRender> { return Promise.reject(Object.assign(new Error('Office preview is unavailable for ACP workspaces.'), { code: 'FEATURE_NOT_SUPPORTED' })) }
+  terminalEnvironment(sessionId: string): Promise<{ maxInputBytes: number; maxCols: number; maxRows: number }> { return this.call(sessionId, 'terminal/environment', {}) }
+  listTerminals(sessionId: string): Promise<TerminalInfo[]> { return this.call(sessionId, 'terminal/list', {}) }
+  createTerminal(sessionId: string, id: string, cols: number, rows: number): Promise<TerminalInfo> { return this.call(sessionId, 'terminal/create', { request: { id, cols, rows } }) }
+  retainTerminal(sessionId: string, id: string, signal: AbortSignal): Promise<RemoteGatewayStream> { return this.stream(sessionId, 'terminal/retain', { id }, signal) }
+  followTerminal(sessionId: string, id: string, attachmentId: string, signal: AbortSignal): Promise<RemoteGatewayStream> { return this.stream(sessionId, 'terminal/follow', { id, attachmentId }, signal) }
+  writeTerminal(sessionId: string, id: string, attachmentId: string, data: string): Promise<void> { return this.call(sessionId, 'terminal/write', { id, attachmentId, data }).then(() => undefined) }
+  resizeTerminal(sessionId: string, id: string, attachmentId: string, cols: number, rows: number): Promise<void> { return this.call(sessionId, 'terminal/resize', { id, attachmentId, cols, rows }).then(() => undefined) }
+  closeTerminal(sessionId: string, id: string): Promise<void> { return this.call(sessionId, 'terminal/close', { id }).then(() => undefined) }
+  private async stream(sessionId: string, endpoint: AcpWorkspaceToolStreamEndpoint, args: Record<string, unknown>, signal: AbortSignal): Promise<RemoteGatewayStream> {
+    const values: unknown[] = []; const waiters: Array<(result: IteratorResult<unknown>) => void> = []; let done = false
+    const push = (value: unknown) => { const waiter = waiters.shift(); if (waiter) waiter({ done: false, value }); else values.push(value) }
+    const close = () => { done = true; for (const waiter of waiters.splice(0)) waiter({ done: true, value: undefined }) }
+    const nativeId = sessionId.replace(/^\w+:/u, '')
+    const scope = `${this.backend === 'antigravity' ? 'acp' : this.backend}:${nativeId}`
+    const scopedArgs = endpoint === 'terminal/retain' || endpoint === 'terminal/follow'
+      ? { sessionId: scope, ...args }
+      : { workspaceFileScopeId: scope, ...args }
+    const stream = await this.client.openStream(nativeId, (frame: AgentAcpFrameData) => {
+      const params = frame.frame.params
+      push(typeof params === 'object' && params !== null && 'value' in params ? (params as { value: unknown }).value : params)
+    }, close, signal, { backend: this.backend, endpoint, args: scopedArgs })
+    return { [Symbol.asyncIterator]: async function* () { while (!done || values.length) { if (values.length) yield values.shift(); else if (done) return; else yield await new Promise<unknown>(resolve => waiters.push(result => resolve(result.value))) } }, close: async (notify = true) => { close(); if (notify) await stream.close() } }
   }
 }

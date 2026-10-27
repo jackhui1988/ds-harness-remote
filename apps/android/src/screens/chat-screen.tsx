@@ -1,59 +1,195 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
+import { ChatImageProvider } from '../ui/chat-image'
+import { isSubagentSession } from '../lib/session-kind'
+import * as DocumentPicker from 'expo-document-picker'
+import { File } from 'expo-file-system'
+import * as ImagePicker from 'expo-image-picker'
+import { AnimatedEllipsis } from '../ui/animated-ellipsis'
 import {
-  ActivityIndicator,
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  Camera,
+  ChevronDown,
+  ChevronRight,
+  CircleStop,
+  FileText,
+  Folder,
+  Images,
+  Layers,
+  ListTree,
+  Menu,
+  MessageSquare,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  Sparkles,
+  Terminal,
+  Users,
+  X,
+} from 'lucide-react-native'
+import {
+  type StagedFile,
+  documentImageReadBudget,
+  readDocumentImageBase64,
+  formatUploadedFilesPrompt,
+  formatFileBytes,
+  isTextFile,
+  isValidUtf8Text,
+  MAX_SINGLE_FILE_BYTES,
+  MAX_TOTAL_FILES_BYTES,
+} from './chat-files'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { LayoutChangeEvent, NativeScrollEvent, NativeSyntheticEvent } from 'react-native'
+import {
   AccessibilityInfo,
+  ActivityIndicator,
   Alert,
-  Animated,
   BackHandler,
   FlatList,
   Image,
   Keyboard,
   Modal,
-  type NativeScrollEvent,
-  type NativeSyntheticEvent,
+  PanResponder,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
-  useWindowDimensions,
   View,
 } from 'react-native'
-import { useSafeAreaInsets } from 'react-native-safe-area-context'
-import * as ImagePicker from 'expo-image-picker'
-import { ArrowUp, Bot, Camera, Check, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, CircleStop, Code2, Folder, Layers, ListTree, MessageSquare, Paperclip, Pencil, Plus, Shield, Terminal, Trash2, Images, RefreshCw, ShieldAlert, Sparkles, User, X } from 'lucide-react-native'
-import Svg, { Path } from 'react-native-svg'
-import { OfficialMenuIcons } from '../ui/official-menu-icons'
-import { requireSessionTools, useAppStore } from '../state/store'
-import { hasVisibleMessageText } from '../state/event-reducer'
-import { chatSections, mergeReplyReasoning, type ChatSection } from '../state/message-helpers'
-import type { AgentPresetOption, ApprovalActivity, ChatImage, ChatItem, ChatMessage, ModelCatalogModel, ModelProviderGroup, PermissionSelect, PromptImage, QuestionActivity, RemoteSession, ToolActivity, ToolDisplayDetail, WorkspaceView } from '../types'
-import { Button, IconButton, TopBar } from '../ui/components'
-import { NativeMarkdown } from '../ui/markdown'
-import { MentionPopover, detectMention, filterByQuery, fileMentionText, sessionMentionText, maskPersonalPath, splitDraftSegments, type MentionGroup, type MentionItem, type MentionType } from '../ui/mention-popover'
-import { radius, spacing, type } from '../ui/theme'
-import { FISH_LOGO_PATH, FISH_LOGO_VIEWBOX } from '../ui/fish-logo'
-import { useTheme, type ThemeColors } from '../ui/theme-context'
-import { useThemedStyles } from '../ui/use-themed-styles'
+import * as Haptics from 'expo-haptics'
+import { shouldConfirmSwipeRightOpen, shouldStartSwipeRightToOpen } from '../lib/gesture-swipe-rules'
+import Svg,{ Path } from 'react-native-svg'
 import { strings as zhCN } from '../locales/i18n'
-import { KeyboardInset } from '../ui/keyboard-inset'
 import { sessionPermissions } from '../services/session-permissions'
-import { BUILT_IN_PROMPTS, loadCustomPrompts, saveCustomPrompts, type CustomPrompt } from '../services/storage'
 import type { SkillEntry } from '../services/session-tools'
-import { SessionToolsPanel } from './session-tools-panel'
-import { MessageActions } from './message-actions'
+import type { CustomPrompt } from '../services/storage'
+import { BUILT_IN_PROMPTS, loadCustomPrompts, saveCustomPrompts } from '../services/storage'
+import { hasVisibleMessageText } from '../state/event-reducer'
+import type { ChatSection } from '../state/message-helpers'
+import {
+  chatSections,
+  computeStreamingSignature,
+  inboxQueuedItems,
+  inboxRpcIds,
+  LATEST_EDGE_PX,
+  mergeReplyReasoning,
+} from '../state/message-helpers'
+import { chatImageConnectionGeneration, requireSessionTools, sessionChatImageLoader, useAppStore } from '../state/store'
+import { placeUiArtifacts, projectUiArtifacts, type UiArtifact } from '../state/ui-artifacts'
+import type {
+  ChatItem,
+  ModelCatalogModel,
+  ModelProviderGroup,
+  PermissionSelect,
+  PromptImage,
+  TeamMemberSnapshot,
+  TeamTaskSnapshot,
+  WorkspaceView,
+} from '../types'
+import { BlurHeaderFrame, IconButton, TopBar } from '../ui/components'
+import { FISH_LOGO_PATH, FISH_LOGO_VIEWBOX } from '../ui/fish-logo'
+import { KeyboardInset } from '../ui/keyboard-inset'
+import { markdownFilePath, MarkdownLinkProvider } from '../ui/markdown'
+import type { MentionGroup, MentionItem, MentionType } from '../ui/mention-popover'
+import {
+  detectMention,
+  fileMentionText,
+  filterByQuery,
+  maskPersonalPath,
+  MentionPopover,
+  sessionMentionText,
+  splitDraftSegments,
+} from '../ui/mention-popover'
+import { OfficialMenuIcons } from '../ui/official-menu-icons'
+import { useResponsiveLayout } from '../ui/responsive'
+import { spacing } from '../ui/theme'
+import { useTheme } from '../ui/theme-context'
+import { useThemedStyles } from '../ui/use-themed-styles'
+import { promptImageFromAsset, promptImageFromBase64, sessionImageLimits, validatePromptImages } from './chat-images'
 import { ChatTrajectory } from './chat-trajectory'
-import { processSegments, processDetail, toolActivity, completedProcessTitle, toolDisplayName, type ProcessActivity } from './chat-process'
+import { ChatErrorBoundary } from './chat-error-boundary'
+import { ChildAgentPanel, TeamAgentPanel } from './chat/agents'
+import {
+  ChatImages,
+  ChatItemView,
+  ChatProcessGroup,
+  isActiveChatItem,
+  QueueDock,
+  ReplyStatusDots,
+  WelcomeMessage,
+} from './chat/messages'
+import { ModalSurface, usePickerListMaxHeight } from './chat/modal'
+import {
+  agentPresetName,
+  builtinPresetName,
+  ModelPicker,
+  ModePicker,
+  permissionDisplayName,
+  PermissionPicker,
+  PromptEditor,
+  PromptsManager,
+  PromptsPicker,
+  ToolAccessPicker,
+  WorkspacePicker,
+} from './chat/pickers'
+import { relativeTime, sessionTitle } from './chat/presentation'
+import { createStyles } from './chat/styles'
+import { useLiveSessionStatus } from './device-screens'
+import { SessionInfo } from './chat/session-info'
+import { workspaceStableKey } from '../lib/workspace-key'
+import { HostSessionsDrawer } from './host-sessions-drawer'
+import { AutomationTasksModal } from './automation-tasks-modal'
 import { resolveSessionDisplayTitle } from './session-title'
-import { promptImageFromBase64, promptImageFromAsset, sessionImageLimits, validatePromptImages } from './chat-images'
+import { SessionToolsPanel } from './session-tools-panel'
 
+import { browseScope, browseKey, useBrowseMemory, updateBrowseEntry } from '../services/browse-memory'
+const EMPTY_IMAGES: PromptImage[] = []
 const EMPTY_CHAT_ITEMS: ChatItem[] = []
+const EMPTY_UI_ARTIFACTS: UiArtifact[] = []
+const EMPTY_UI_BY_SECTION = new Map<string, { cards: UiArtifact[]; pointers: UiArtifact[] }>()
+const EMPTY_UI_IDS = new Set<string>()
 
-export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack: () => void; onNewSession?: () => void; onOpenWorkspaces?: () => void }) {
+type SectionArtifacts = { cards: UiArtifact[]; pointers: UiArtifact[] }
+
+/**
+ * Artifact identity is `uiId` plus `version`: a ui_patch can only advance the
+ * version, so equal pairs mean equal content. Used to keep the per-section
+ * buckets referentially stable across streaming deltas.
+ */
+function sameArtifacts(a: readonly UiArtifact[], b: readonly UiArtifact[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let index = 0; index < a.length; index += 1) {
+    const left = a[index]
+    const right = b[index]
+    if (left === right) continue
+    if (left === undefined || right === undefined) return false
+    if (left.uiId !== right.uiId || left.version !== right.version) return false
+  }
+  return true
+}
+
+/** Soft hint threshold; the composer accepts longer input instead of silently truncating. */
+const LONG_DRAFT_HINT = 12_000
+
+/** Hard cap mirroring the largest backend prompt budget (ACP/CodeX 256 KiB). */
+const LONG_DRAFT_MAX = 256_000
+
+export function ChatScreen({ onBack, onOpenDevices, onNewSession, onOpenWorkspaces }: { onBack: () => void; onOpenDevices: () => void; onNewSession?: () => void; onOpenWorkspaces?: (focusWorkspaceKey?: string) => void }) {
+  // New subagent children and running-state changes must reach `sessions`
+  // without leaving the chat (the list screens unmount here).
   const session = useAppStore(state => state.selectedSession)
+  useLiveSessionStatus(session !== undefined && (session.backend ?? 'harness') === 'harness')
+  const hostId = useAppStore(state => state.selectedDevice?.deviceId)
+  const hostPlatform = useAppStore(state => state.selectedDevice?.platform)
   const messages = useAppStore(state => session === undefined ? EMPTY_CHAT_ITEMS : state.messages[session.sessionId] ?? EMPTY_CHAT_ITEMS)
   const busy = useAppStore(state => state.busyAction)
+  const codexReadySessionId = useAppStore(state => state.codexReadySessionId)
   const connection = useAppStore(state => state.connection)
+  const imageGeneration = chatImageConnectionGeneration()
+  const imageLoader = useMemo(() => session === undefined || connection.phase !== 'connected'
+    ? undefined : sessionChatImageLoader(session), [session?.sessionId, session?.backend, hostId, imageGeneration, connection.phase])
   const historyHasMore = useAppStore(state => state.historyHasMore)
   const historyLoadingOlder = useAppStore(state => state.historyLoadingOlder)
   const sessionModels = useAppStore(state => state.sessionModels)
@@ -68,6 +204,7 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
   const loadOlderHistory = useAppStore(state => state.loadOlderHistory)
   const selectModel = useAppStore(state => state.selectModel)
   const selectPermission = useAppStore(state => state.selectPermission)
+  const retrySendMessage = useAppStore(state => state.retrySendMessage)
   const loadAgentPresets = useAppStore(state => state.loadAgentPresets)
   const selectAgentPreset = useAppStore(state => state.selectAgentPreset)
   const createSession = useAppStore(state => state.createSession)
@@ -77,13 +214,43 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
   const agentPresetOptions = useAppStore(state => state.agentPresetOptions)
   const agentPresetLoading = useAppStore(state => state.agentPresetLoading)
   const agentPresetSelecting = useAppStore(state => state.agentPresetSelecting)
-  const [draft, setDraft] = useState('')
+  const previewImageUri = useAppStore(state => state.previewImageUri)
+  const setPreviewImageUri = useAppStore(state => state.setPreviewImageUri)
+  const memoryScope = browseScope(useAppStore.getState())
+  const memoryKey = browseKey(memoryScope, session?.sessionId ?? '')
+  const draft = useBrowseMemory(state => state.entries[memoryKey]?.draft ?? '')
+  const memoryError = useBrowseMemory(state => state.error)
+  const setDraft = (value: string) => updateBrowseEntry(memoryScope, session?.sessionId ?? '', {draft: value})
   const [trajectory, setTrajectory] = useState(false)
+  const [subagentsOpen, setSubagentsOpen] = useState(false)
+  const [teamOpen, setTeamOpen] = useState(false)
+
+  const [sessionsOpen, setSessionsOpen] = useState(false)
+  const [automationTasksOpen, setAutomationTasksOpen] = useState(false)
+  const [sessionInfoOpen, setSessionInfoOpen] = useState(false)
 
   // Web-style blue marks: `/` commands and `@` references render in accent blue.
   const draftSegments = useMemo(() => splitDraftSegments(draft), [draft])
-  const [images, setImages] = useState<PromptImage[]>([])
+  const images = useBrowseMemory(state => state.entries[memoryKey]?.images ?? EMPTY_IMAGES)
+  const setImages = (value: PromptImage[] | ((previous: PromptImage[]) => PromptImage[])) => {
+    const previous = useBrowseMemory.getState().entries[memoryKey]?.images ?? EMPTY_IMAGES
+    updateBrowseEntry(memoryScope, session?.sessionId ?? '', {images: typeof value === 'function' ? value(previous) : value})
+  }
   const [pickingImages, setPickingImages] = useState(false)
+  const [pickingFiles, setPickingFiles] = useState(false)
+  const [stagedFiles, setStagedFiles] = useState<StagedFile[]>([])
+  const sessionGenerationRef = useRef(0)
+  useLayoutEffect(() => {
+    let lastSessionId = useAppStore.getState().selectedSession?.sessionId
+    return useAppStore.subscribe((state) => {
+      const currentId = state.selectedSession?.sessionId
+      if (currentId !== lastSessionId) {
+        lastSessionId = currentId
+        sessionGenerationRef.current += 1
+        setStagedFiles([])
+      }
+    })
+  }, [])
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
   const [plusMenuOpen, setPlusMenuOpen] = useState(false)
   const [modePickerOpen, setModePickerOpen] = useState(false)
@@ -91,6 +258,7 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false)
   const [toolPickerOpen, setToolPickerOpen] = useState(false)
   const [toolsMode, setToolsMode] = useState<'files' | 'terminal'>()
+  const [fileLinkPath, setFileLinkPath] = useState<string>()
   const [promptsPickerOpen, setPromptsPickerOpen] = useState(false)
   const [customPrompts, setCustomPrompts] = useState<readonly CustomPrompt[]>()
   const [promptEditing, setPromptEditing] = useState<CustomPrompt | 'new' | null>(null)
@@ -103,8 +271,8 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
   const [mentionQuery, setMentionQuery] = useState('')
   const [selection, setSelection] = useState({ start: 0, end: 0 })
   const composerInputRef = useRef<TextInput>(null)
-  const keyboardVisibleRef = useRef(false)
-  const draftRef = useRef('')
+  const draftRef = useRef(draft)
+  draftRef.current = draft
   const selectionRef = useRef({ start: 0, end: 0 })
   /** Start index of the active `/` / `@` trigger inside the draft. */
   const mentionSpanRef = useRef(0)
@@ -114,12 +282,6 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
   const [fileListFailed, setFileListFailed] = useState(false)
   const skillRequestedRef = useRef<string | undefined>(undefined)
   const filesRequestedRef = useRef<string | undefined>(undefined)
-  useEffect(() => {
-    keyboardVisibleRef.current = Keyboard.isVisible()
-    const shown = Keyboard.addListener('keyboardDidShow', () => { keyboardVisibleRef.current = true })
-    const hidden = Keyboard.addListener('keyboardDidHide', () => { keyboardVisibleRef.current = false })
-    return () => { shown.remove(); hidden.remove() }
-  }, [])
   const [permissionOptions, setPermissionOptions] = useState<PermissionSelect['options']>()
   const [permissionError, setPermissionError] = useState<string>()
   const [permissionRevision, setPermissionRevision] = useState(0)
@@ -180,7 +342,7 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
   useEffect(() => {
     const sessionId = session?.sessionId
     if (mentionType === null || sessionId === undefined) return
-    if (session?.backend === 'codex' || connection.phase !== 'connected') return
+    if (session?.backend === 'codex' || session?.backend === 'claude' || connection.phase !== 'connected') return
     if (mentionType === 'command' && skillCatalog === undefined && skillRequestedRef.current !== sessionId) {
       skillRequestedRef.current = sessionId
       void Promise.resolve().then(() => requireSessionTools().listSkills(sessionId))
@@ -196,83 +358,314 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
   }, [mentionType, session?.sessionId, session?.backend, connection.phase, skillCatalog, workspaceFileRefs])
   const [reconnectingSession, setReconnectingSession] = useState(false)
   const [newSessionPending, setNewSessionPending] = useState(false)
+  const creatingSessionRef = useRef(false)
+  const lastNewSessionTimeRef = useRef(0)
   const listRef = useRef<FlatList<ChatSection>>(null)
-  const lastStreamingScrollAt = useRef(0)
+  const lastAutoScrollAt = useRef(0)
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const scrollFrameRef = useRef<number | null>(null)
-  const scrollAnimatedRef = useRef(false)
-  const laidOutSessionRef = useRef<string | undefined>(undefined)
+  const listViewportRef = useRef({ width: 0, height: 0 })
+  const listContentRef = useRef({ width: 0, height: 0 })
+  const userScrollingRef = useRef(false)
+  const hasTrailingScrollRef = useRef(false)
+  const pendingScrollStreakRef = useRef(0)
+  const scrollIntentGenerationRef = useRef(0)
   /** Keep the viewport on the latest turn until the user scrolls away. */
   const pinToBottomRef = useRef(true)
   /** Re-pin while the first session layout (markdown / images) is still settling. */
   const initialPinRef = useRef(true)
+  const [newContent, setNewContent] = useState(false)
+  const visibleAnchor = useRef<string | undefined>(undefined)
+  const laidOutSessionRef = useRef<string | undefined>(undefined)
+  const restoringPosition = useRef(false)
+  const savedPosition = useRef(useBrowseMemory.getState().entries[memoryKey]?.position)
+  const lastPositionSave = useRef(0)
+  const lastContentVersion = useMemo(() => visibleMessageVersion(messages), [messages])
+  const contentBefore = useRef<{key: string; version?: string}>({key: memoryKey})
+  const viewability = useRef(({viewableItems}: {viewableItems: Array<{key: string}>}) => {
+    visibleAnchor.current = viewableItems[0]?.key
+  }).current
+  /** Last reported scroll offset; content and viewport changes re-check the latest turn from it. */
+  const listOffsetRef = useRef(0)
+  /** Mirrors the floating jump button so scroll events only re-render on a crossing. */
+  const awayFromLatestRef = useRef(false)
+  const [awayFromLatest, setAwayFromLatest] = useState(false)
   const visibleMessages = useMemo(() => (session?.backend === 'codex' ? mergeReplyReasoning(messages) : messages).filter(item =>
-    item.kind !== 'message' || (item.role !== 'system' && !item.context && (
+    item.kind !== 'message' || (item.role !== 'system' && !item.context && item.sendState !== 'queued'
+      && (
       hasVisibleMessageText(item.text)
       || hasVisibleMessageText(item.reasoning ?? '')
-      || (item.images?.length ?? 0) > 0))), [messages, session?.backend])
-  const visibleSections = useMemo(() => chatSections(visibleMessages), [visibleMessages])
-  const interleavedTurns = useMemo(() => {
-    const seen = new Set<string>()
-    const interleaved = new Set<string>()
-    for (const section of visibleSections) if (section.kind === 'process') {
-      if (seen.has(section.turn)) interleaved.add(section.turn)
-      seen.add(section.turn)
+      || (item.images?.length ?? 0) > 0
+      // Output-less failure turns keep an empty assistant row carrying only the
+      // turnEnd reason — it must stay visible so the failure is explainable.
+      || item.turnEnd !== undefined))), [messages, session?.backend])
+  // Feed the previous list back so untouched groups keep their identity; the
+  // streaming delta then only rebuilds the group that actually changed.
+  const previousSectionsRef = useRef<readonly ChatSection[]>([])
+  const visibleSections = useMemo(() => {
+    const next = chatSections(visibleMessages, previousSectionsRef.current)
+    previousSectionsRef.current = next
+    return next
+  }, [visibleMessages])
+  const uiBySectionCache = useRef<ReadonlyMap<string, SectionArtifacts>>(EMPTY_UI_BY_SECTION)
+  const uiBySection = useMemo<ReadonlyMap<string, SectionArtifacts>>(() => {
+    if (hostId === undefined || session === undefined
+      || (session.backend !== undefined && session.backend !== 'harness')) return EMPTY_UI_BY_SECTION
+    const next = placeUiArtifacts(projectUiArtifacts(messages, hostId, session.sessionId), visibleSections)
+    if (next.size === 0) {
+      uiBySectionCache.current = EMPTY_UI_BY_SECTION
+      return EMPTY_UI_BY_SECTION
     }
-    return interleaved
-  }, [visibleSections])
-  const lastItem = visibleMessages.at(-1)
-  const lastContentVersion = lastItem?.kind === 'message'
-    ? `${lastItem.id}:${lastItem.text.length}:${lastItem.reasoning?.length ?? 0}`
-    : undefined
+    const previous = uiBySectionCache.current
+    if (previous.size === 0) {
+      uiBySectionCache.current = next
+      return next
+    }
+    // `placeUiArtifacts` allocates a fresh bucket and fresh arrays on every run,
+    // so an unchanged card would still hand ChatProcessGroup a new prop and
+    // defeat its memo. An equal bucket is reusable as-is.
+    let changed = next.size !== previous.size
+    const stable = new Map<string, SectionArtifacts>()
+    for (const [key, bucket] of next) {
+      const old = previous.get(key)
+      if (old !== undefined && sameArtifacts(old.cards, bucket.cards) && sameArtifacts(old.pointers, bucket.pointers)) {
+        stable.set(key, old)
+      } else {
+        stable.set(key, bucket)
+        changed = true
+      }
+    }
+    if (!changed) return previous
+    uiBySectionCache.current = stable
+    return stable
+  }, [messages, hostId, session?.sessionId, session?.backend, visibleSections])
+  const visibleUiIdsCache = useRef<ReadonlySet<string>>(EMPTY_UI_IDS)
+  const visibleUiIds = useMemo(() => {
+    if (uiBySection.size === 0) return EMPTY_UI_IDS
+    const next = new Set([...uiBySection.values()].flatMap(value => value.cards.map(card => card.uiId)))
+    // Identical members -> identical reference, so memoized rows keep their props.
+    const cached = visibleUiIdsCache.current
+    if (cached.size === next.size) {
+      let identical = true
+      for (const id of next) {
+        if (!cached.has(id)) { identical = false; break }
+      }
+      if (identical) return cached
+    }
+    visibleUiIdsCache.current = next
+    return next
+  }, [uiBySection])
+
+  // The caches above describe one transcript. Switching sessions must drop them,
+  // otherwise the first render of the next session would compare against a
+  // foreign list (harmless for correctness, wasteful for memory).
+  useEffect(() => {
+    previousSectionsRef.current = []
+    uiBySectionCache.current = EMPTY_UI_BY_SECTION
+    visibleUiIdsCache.current = EMPTY_UI_IDS
+  }, [session?.sessionId])
+  // Queued prompts: the Host `inbox` projection is authoritative (includes
+  // items queued from other devices); local `queued` rows are the fallback for
+  // Hosts without projections. Rows in this state are hidden from the timeline.
+  const inboxProjection = (session?.projections?.values as Record<string, unknown> | undefined)?.inbox
+  const queueItems = useMemo(() => {
+    const inboxItems = inboxProjection === undefined ? [] : inboxQueuedItems(inboxProjection)
+    const adopted = inboxRpcIds(inboxProjection)
+    const pending = messages.flatMap(item => item.kind === 'message' && item.role === 'user' && item.sendState === 'queued'
+      && item.queuedAdopted !== true
+      && (item.requestRpcId === undefined || !adopted.has(item.requestRpcId)) ? [{ preview: item.text }] : [])
+    // Union (the official QueueDock's pendingQueue behaviour): inbox rows are
+    // authoritative and local rows not yet adopted by the projection cover the
+    // lag window, so a queued prompt is never invisible on both ends. Only
+    // inbox rows carry the host item id needed for queue actions.
+    return [...inboxItems, ...pending]
+  }, [inboxProjection, messages])
+  // Fork ancestry does not make a conversation a subagent child.
+  const childSessions = useMemo(
+    () => sessions.filter(item => isSubagentSession(item) && item.parentSessionId === session?.sessionId),
+    [sessions, session?.sessionId])
+  // Agent team: the `agentTeam` projection carries the durable roster
+  // (member name + role description + phase) and the task board (subject +
+  // status + owning member). This is the team view — distinct from the
+  // subagent child-session list above.
+  const teamState = useMemo(() => {
+    const raw = (session?.projections?.values as Record<string, unknown> | undefined)?.agentTeam
+    if (typeof raw !== 'object' || raw === null) return undefined
+    const record = raw as Record<string, unknown>
+    const members = Array.isArray(record.members) ? record.members.filter((entry): entry is TeamMemberSnapshot =>
+      typeof entry === 'object' && entry !== null && typeof (entry as Record<string, unknown>).id === 'string') : []
+    const tasks = Array.isArray(record.tasks) ? record.tasks.filter((entry): entry is TeamTaskSnapshot =>
+      typeof entry === 'object' && entry !== null && typeof (entry as Record<string, unknown>).id === 'string') : []
+    return { members, tasks } satisfies { members: TeamMemberSnapshot[]; tasks: TeamTaskSnapshot[] }
+  }, [session?.projections?.values])
   const sessionId = session?.sessionId
   const panelOpen = plusMenuOpen || modelPickerOpen || modePickerOpen || permissionPickerOpen
     || workspacePickerOpen || toolPickerOpen || toolsMode !== undefined || trajectory || mentionType !== null
-    || promptsPickerOpen || promptsManagerOpen || promptEditing !== null
+    || promptsPickerOpen || promptsManagerOpen || promptEditing !== null || subagentsOpen || teamOpen || sessionInfoOpen
+  const autoScrollAllowedRef = useRef(false)
+  autoScrollAllowedRef.current = !panelOpen && !historyLoadingOlder && sessionId !== undefined && visibleMessages.length > 0
 
   const { colors } = useTheme()
   const styles = useThemedStyles(createStyles)
+  // Landscape phones are short: keep the composer compact when the IME is up
+  // and let the list use a readable centred column on wide windows.
+  const { landscape, compactHeight, height, width, contentMaxWidth } = useResponsiveLayout()
+  const plusMenuListMaxHeight = usePickerListMaxHeight()
+  const compactComposer = landscape || compactHeight
+  const composerInputMaxHeight = compactComposer ? Math.max(48, Math.min(96, Math.round(height * 0.22))) : 126
+  // Tablets keep the session list visible beside the conversation. Short
+  // landscape phone windows stay single-pane; a wide tablet keeps the split
+  // even while the IME reduces the window height.
+  const tabletSplit = width >= 760 && (height >= 520 || width >= 1000)
+  useEffect(() => {
+    if (tabletSplit) setSessionsOpen(false)
+  }, [tabletSplit])
+  const readableColumn = { width: '100%' as const, maxWidth: contentMaxWidth, alignSelf: 'center' as const }
 
-  const scrollToBottom = useCallback((animated: boolean) => {
-    listRef.current?.scrollToEnd({ animated })
+  // Swipe right gesture to open sessions drawer with haptic feedback
+  const edgeSwipeResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onStartShouldSetPanResponderCapture: () => false,
+        onMoveShouldSetPanResponder: (_evt, g) => {
+          if (tabletSplit || sessionsOpen) return false
+          return shouldStartSwipeRightToOpen({ dx: g.dx, dy: g.dy, x0: g.x0 }, trajectory)
+        },
+        onMoveShouldSetPanResponderCapture: () => false,
+        onPanResponderRelease: (_evt, g) => {
+          if (tabletSplit || sessionsOpen) return
+          if (shouldConfirmSwipeRightOpen({ dx: g.dx, dy: g.dy, x0: g.x0, vx: g.vx })) {
+            Keyboard.dismiss()
+            setMentionType(null)
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined)
+            setSessionsOpen(true)
+          }
+        },
+      }),
+    [sessionsOpen, tabletSplit, trajectory]
+  )
+
+  const cancelPendingScroll = useCallback(() => {
+    hasTrailingScrollRef.current = false
+    pendingScrollStreakRef.current = 0
+    if (scrollTimerRef.current !== null) clearTimeout(scrollTimerRef.current)
+    if (scrollFrameRef.current !== null) cancelAnimationFrame(scrollFrameRef.current)
+    scrollTimerRef.current = null
+    scrollFrameRef.current = null
   }, [])
 
-  // FlatList can report several content-size changes while markdown rows are
-  // measuring. Coalesce those reports into one native scroll command so the
-  // initial render does not monopolize the JS responder queue.
-  const scheduleScrollToBottom = useCallback((animated: boolean) => {
-    scrollAnimatedRef.current = scrollAnimatedRef.current || animated
-    if (scrollFrameRef.current !== null) return
-    scrollFrameRef.current = requestAnimationFrame(() => {
-      scrollFrameRef.current = null
-      const shouldAnimate = scrollAnimatedRef.current
-      scrollAnimatedRef.current = false
-      scrollToBottom(shouldAnimate)
-    })
-  }, [scrollToBottom])
+  // Follow measured content and viewport changes (including the keyboard).
+  // Keep a trailing command so the last streaming measurement is never lost,
+  // while coalescing high-frequency deltas (~30 Hz) with no React state updates.
+  const scheduleScrollToBottom = useCallback(() => {
+    if (!pinToBottomRef.current && !initialPinRef.current) return
+    if (userScrollingRef.current) return
 
-  // Entering a session (or switching sessions) should land on the latest turn.
-  useEffect(() => {
-    setTrajectory(false)
+    if (scrollTimerRef.current !== null || scrollFrameRef.current !== null) {
+      hasTrailingScrollRef.current = true
+      return
+    }
+
+    const runScroll = () => {
+      scrollFrameRef.current = requestAnimationFrame(() => {
+        scrollFrameRef.current = null
+        if (!autoScrollAllowedRef.current || userScrollingRef.current
+          || (!pinToBottomRef.current && !initialPinRef.current)) {
+          hasTrailingScrollRef.current = false
+          pendingScrollStreakRef.current = 0
+          return
+        }
+        lastAutoScrollAt.current = Date.now()
+        // Nonanimated commands also keep native momentum callbacks reserved
+        // for user flings, so they cannot disable following during a reply.
+        listRef.current?.scrollToEnd({ animated: false })
+
+        if (hasTrailingScrollRef.current && pendingScrollStreakRef.current < 2) {
+          hasTrailingScrollRef.current = false
+          pendingScrollStreakRef.current += 1
+          scheduleScrollToBottom()
+        } else {
+          hasTrailingScrollRef.current = false
+          pendingScrollStreakRef.current = 0
+        }
+      })
+    }
+
+    const elapsed = Date.now() - lastAutoScrollAt.current
+    const delay = Math.max(0, 33 - elapsed)
+    if (delay === 0) {
+      runScroll()
+    } else {
+      scrollTimerRef.current = setTimeout(() => {
+        scrollTimerRef.current = null
+        runScroll()
+      }, delay)
+    }
+  }, [])
+
+  // Following the latest turn is suspended once the user scrolls away, so the
+  // floating button is the only way back without a manual fling. It follows
+  // measured metrics rather than a gesture, so an older history page loading
+  // above, a window resize or a running reply also re-check it.
+  const syncLatestTurnIndicator = useCallback((distanceFromEnd: number) => {
+    const away = !pinToBottomRef.current && !initialPinRef.current && distanceFromEnd > LATEST_EDGE_PX
+    if (awayFromLatestRef.current === away) return
+    awayFromLatestRef.current = away
+    setAwayFromLatest(away)
+  }, [])
+
+  // Re-enable follow mode before jumping, so a reply that streams in right
+  // after the tap keeps appending at the end. The queued follow pass also
+  // re-asserts the end once the rows below finish re-measuring, which a single
+  // scroll command cannot guarantee on a virtualized list.
+  const jumpToLatest = useCallback(() => {
+    scrollIntentGenerationRef.current++
+    cancelPendingScroll()
+    userScrollingRef.current = false
     pinToBottomRef.current = true
     initialPinRef.current = true
-    laidOutSessionRef.current = undefined
-  }, [sessionId])
+    awayFromLatestRef.current = false
+    setAwayFromLatest(false)
+    setNewContent(false)
+    restoringPosition.current = false
+    if (session !== undefined) {
+      updateBrowseEntry(memoryScope, session.sessionId, {
+        position: { offset: 0, atBottom: true }, seenAt: session.updatedAt,
+      })
+    }
+    listRef.current?.scrollToEnd({ animated: false })
+    scheduleScrollToBottom()
+  }, [cancelPendingScroll, scheduleScrollToBottom, memoryScope, session?.sessionId, session?.updatedAt])
 
-  useEffect(() => () => {
-    if (scrollFrameRef.current !== null) cancelAnimationFrame(scrollFrameRef.current)
-    scrollFrameRef.current = null
-    scrollAnimatedRef.current = false
-  }, [])
+  // Restore reading position before the new list can emit scroll events.
+  useLayoutEffect(() => {
+    scrollIntentGenerationRef.current++
+    cancelPendingScroll()
+    setTrajectory(false)
+    savedPosition.current = useBrowseMemory.getState().entries[memoryKey]?.position
+    const bottom = savedPosition.current?.atBottom !== false
+    pinToBottomRef.current = bottom
+    initialPinRef.current = bottom
+    restoringPosition.current = !bottom
+    setNewContent(false)
+    laidOutSessionRef.current = undefined
+    userScrollingRef.current = false
+    listViewportRef.current = { width: 0, height: 0 }
+    listContentRef.current = { width: 0, height: 0 }
+    listOffsetRef.current = 0
+    awayFromLatestRef.current = !bottom
+    setAwayFromLatest(!bottom)
+  }, [memoryKey, cancelPendingScroll])
+
+  useEffect(() => cancelPendingScroll, [cancelPendingScroll])
 
   // A sheet or picker owns the user's next touch. Cancel a queued list jump
   // as soon as it opens so a streaming update cannot move the responder under
   // the panel.
   useEffect(() => {
-    if (!panelOpen || scrollFrameRef.current === null) return
-    cancelAnimationFrame(scrollFrameRef.current)
-    scrollFrameRef.current = null
-    scrollAnimatedRef.current = false
-  }, [panelOpen])
+    if (panelOpen) cancelPendingScroll()
+  }, [panelOpen, cancelPendingScroll])
 
   // Let the first layout frame finish before jumping to the end. This keeps
   // the top bar and Android back dispatch responsive while a large history
@@ -281,7 +674,7 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
     if (panelOpen || visibleMessages.length === 0 || historyLoadingOlder || sessionId === undefined) return
     if (!pinToBottomRef.current && !initialPinRef.current) return
     const timer = setTimeout(() => {
-      if (pinToBottomRef.current || initialPinRef.current) scheduleScrollToBottom(false)
+      if (pinToBottomRef.current || initialPinRef.current) scheduleScrollToBottom()
     }, 32)
     return () => clearTimeout(timer)
   }, [historyLoadingOlder, panelOpen, scheduleScrollToBottom, sessionId, visibleMessages.length])
@@ -293,58 +686,157 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
     initialPinRef.current = false
   }, [historyLoadingOlder])
 
-  // Scroll when a brand-new item is appended. Streaming deltas keep the same
-  // item id, so this fires once per assistant step instead of once per chunk.
+  // Streaming deltas keep the same item id, but update text length / reasoning.
+  // Compute a cheap signature of the last item so streaming increments trigger auto-scroll.
+  const streamingSignature = useMemo(() => computeStreamingSignature(visibleMessages), [visibleMessages])
+
+  // Scroll when a brand-new item is appended or the last message receives streaming tokens.
   useEffect(() => {
     if (panelOpen || visibleMessages.length === 0 || historyLoadingOlder || sessionId === undefined) return
     if (!pinToBottomRef.current && !initialPinRef.current) return
-    scheduleScrollToBottom(initialPinRef.current ? false : true)
-  }, [visibleMessages.length, historyLoadingOlder, panelOpen, scheduleScrollToBottom, sessionId])
+    scheduleScrollToBottom()
+  }, [streamingSignature, visibleMessages.length, historyLoadingOlder, panelOpen, scheduleScrollToBottom, sessionId])
 
-  // While an assistant message is streaming, its text grows on every chunk.
-  // Following it with animated scrolls piles up animation frames on the JS
-  // thread (freezing back navigation and the keyboard). Snap to the end at
-  // most ~10 Hz instead, without animation.
-  useEffect(() => {
-    if (panelOpen || visibleMessages.length === 0 || lastContentVersion === undefined || historyLoadingOlder) return
-    if (!pinToBottomRef.current) return
-    const now = Date.now()
-    if (now - lastStreamingScrollAt.current < 100) return
-    lastStreamingScrollAt.current = now
-    scheduleScrollToBottom(false)
-  }, [lastContentVersion, visibleMessages.length, historyLoadingOlder, panelOpen, scheduleScrollToBottom])
+  const onListLayout = useCallback((event: LayoutChangeEvent) => {
+    const { width, height } = event.nativeEvent.layout
+    const previous = listViewportRef.current
+    if (previous.width === width && previous.height === height) return
+    listViewportRef.current = { width, height }
+    // The viewport can change while the content stays put (keyboard, rotation,
+    // tablet split), which is exactly when the newest turn may leave the screen.
+    syncLatestTurnIndicator(listContentRef.current.height - height - listOffsetRef.current)
+    if (!autoScrollAllowedRef.current || (!pinToBottomRef.current && !initialPinRef.current)) return
+    scheduleScrollToBottom()
+  }, [scheduleScrollToBottom, syncLatestTurnIndicator])
 
-  const onListLayout = useCallback(() => {
+  const onListContentSizeChange = useCallback((width: number, height: number) => {
+    const previous = listContentRef.current
+    if (previous.width === width && previous.height === height) return
+    listContentRef.current = { width, height }
+    syncLatestTurnIndicator(height - listViewportRef.current.height - listOffsetRef.current)
+    if (!autoScrollAllowedRef.current || (!pinToBottomRef.current && !initialPinRef.current)) return
+    scheduleScrollToBottom()
+  }, [scheduleScrollToBottom, syncLatestTurnIndicator])
+
+  const restoreReadingPosition = useCallback(() => {
     // A session switch can render the list before its viewport and markdown
     // rows have measured. Defer one extra frame so the initial jump reaches
     // the actual end rather than the pre-layout content height.
     if (panelOpen || visibleMessages.length === 0 || historyLoadingOlder || sessionId === undefined) return
     if (laidOutSessionRef.current === sessionId) return
+    const position = savedPosition.current
+    const anchorIndex = visibleSections.findIndex(item => item.key === position?.key)
+    if (position?.atBottom === false && anchorIndex < 0 && busy?.startsWith('session:')) return
     laidOutSessionRef.current = sessionId
-    scheduleScrollToBottom(false)
-  }, [historyLoadingOlder, panelOpen, scheduleScrollToBottom, sessionId, visibleMessages.length])
+    if (position?.atBottom === false) {
+      requestAnimationFrame(() => {
+        if (anchorIndex >= 0) listRef.current?.scrollToIndex({index: anchorIndex, animated: false, viewPosition: 0})
+        else listRef.current?.scrollToOffset({offset: position.key === undefined ? position.offset : 0, animated: false})
+        restoringPosition.current = false
+      })
+    } else scheduleScrollToBottom()
+  }, [historyLoadingOlder, panelOpen, scheduleScrollToBottom, sessionId, visibleMessages.length, visibleSections, busy])
+  useEffect(() => {restoreReadingPosition()}, [restoreReadingPosition])
 
   const onListScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent
+    listOffsetRef.current = contentOffset.y
     const distanceFromEnd = contentSize.height - layoutMeasurement.height - contentOffset.y
-    const atBottom = distanceFromEnd <= 80
-    pinToBottomRef.current = atBottom
-  }, [])
+    // Content growth and IME resizing can also emit scroll events. Only a
+    // user's drag/fling changes the intent to follow the latest response.
+    if (restoringPosition.current) {
+      syncLatestTurnIndicator(distanceFromEnd)
+      return
+    }
+    const atBottom = distanceFromEnd <= LATEST_EDGE_PX
+    if (userScrollingRef.current) {
+      if (distanceFromEnd > LATEST_EDGE_PX) {
+        pinToBottomRef.current = false
+        initialPinRef.current = false
+      } else {
+        pinToBottomRef.current = true
+      }
+    } else if (atBottom) {
+      pinToBottomRef.current = true
+      initialPinRef.current = false
+    }
+    syncLatestTurnIndicator(distanceFromEnd)
+    if (atBottom) setNewContent(false)
+    if (session !== undefined && (Date.now() - lastPositionSave.current > 200 || atBottom)) {
+      lastPositionSave.current = Date.now()
+      updateBrowseEntry(memoryScope, session.sessionId, {position: {key: visibleAnchor.current, offset: contentOffset.y, atBottom},
+        ...(atBottom ? {seenAt: session.updatedAt} : {})})
+    }
+  }, [memoryScope, session?.sessionId, session?.updatedAt, syncLatestTurnIndicator])
+  useEffect(() => {
+    if (contentBefore.current.key === memoryKey && contentBefore.current.version !== undefined
+      && contentBefore.current.version !== lastContentVersion && !pinToBottomRef.current) setNewContent(true)
+    contentBefore.current = {key: memoryKey, version: lastContentVersion}
+  }, [lastContentVersion, memoryKey])
 
-  // Stable renderItem keeps FlatList rows from re-rendering on every streaming
-  // delta; ChatItemView is memoized so only the changing row re-renders.
+  const onListDragEnd = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    onListScroll(event)
+    const velocityY = Math.abs(event.nativeEvent.velocity?.y ?? 0)
+    if (velocityY <= 0.05) {
+      userScrollingRef.current = false
+      const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent
+      const distanceFromEnd = contentSize.height - layoutMeasurement.height - contentOffset.y
+      if (distanceFromEnd <= LATEST_EDGE_PX) {
+        pinToBottomRef.current = true
+        initialPinRef.current = false
+        scheduleScrollToBottom()
+      }
+    }
+  }, [onListScroll, scheduleScrollToBottom])
+
+  const onListMomentumEnd = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    onListScroll(event)
+    userScrollingRef.current = false
+    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent
+    const distanceFromEnd = contentSize.height - layoutMeasurement.height - contentOffset.y
+    if (distanceFromEnd <= LATEST_EDGE_PX) {
+      pinToBottomRef.current = true
+      initialPinRef.current = false
+      scheduleScrollToBottom()
+    }
+  }, [onListScroll, scheduleScrollToBottom])
+
+  // Artifact changes must invalidate FlatList cells even when their section is
+  // reused (a later turn can patch a card owned by an earlier turn).
   const renderChatItem = useCallback(({ item }: { item: ChatSection }) => item.kind === 'process'
-    ? <ChatProcessGroup items={item.items} foldAllowed={!interleavedTurns.has(item.turn)} busyAction={busy} onApproval={respondApproval} onQuestion={respondQuestion} />
+    ? <ChatProcessGroup items={item.items} artifacts={uiBySection.get(item.key)?.cards ?? EMPTY_UI_ARTIFACTS} updatedArtifacts={uiBySection.get(item.key)?.pointers ?? EMPTY_UI_ARTIFACTS} availableUiIds={visibleUiIds} busyAction={busy} onApproval={respondApproval} onQuestion={respondQuestion} />
     : <ChatItemView item={item.item} busyAction={busy} compact={false} onApproval={respondApproval} onQuestion={respondQuestion} />,
-  [busy, respondApproval, respondQuestion, interleavedTurns])
+  [busy, respondApproval, respondQuestion, uiBySection, visibleUiIds])
 
   // Keep chat's back action at the top of the Android responder stack. The
   // navigator also handles back globally, but a freshly mounted FlatList can
   // otherwise win the first dispatch while its cells are being measured.
-  const onBackRef = useRef(onBack)
-  onBackRef.current = onBack
+  // Back inside a subagent child returns to its parent conversation (the
+  // official subagent UI's navigation), instead of leaving the chat entirely.
+  const backFromChat = () => {
+    const parent = session !== undefined && isSubagentSession(session)
+      ? sessions.find(item => item.sessionId === session.parentSessionId)
+      : undefined
+    if (parent !== undefined) {
+      Keyboard.dismiss()
+      void openSession(parent)
+      return
+    }
+    Keyboard.dismiss()
+    onBack()
+  }
+  const onBackRef = useRef(backFromChat)
+  onBackRef.current = backFromChat
   useEffect(() => {
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (subagentsOpen) {
+        setSubagentsOpen(false)
+        return true
+      }
+      if (teamOpen) {
+        setTeamOpen(false)
+        return true
+      }
       if (plusMenuOpen) {
         Keyboard.dismiss()
         setPlusMenuOpen(false)
@@ -386,10 +878,15 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
       }
       if (toolsMode !== undefined) {
         setToolsMode(undefined)
+        setFileLinkPath(undefined)
         return true
       }
       if (trajectory) { setTrajectory(false); return true }
-      if (keyboardVisibleRef.current || Keyboard.isVisible()) {
+      // Dismiss the IME only while an input actually owns focus. A cached
+      // "keyboard visible" flag (or Keyboard.isVisible(), fed by the same
+      // events that Android can drop) once stale swallows every back press —
+      // the "back does nothing" dead end. Focus state is authoritative.
+      if (composerInputRef.current?.isFocused() === true) {
         Keyboard.dismiss()
         return true
       }
@@ -433,36 +930,99 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
     }
   }), [workspaceFileRefs])
 
+  const openFileLink = useCallback((href: string) => {
+    if (session?.backend === 'claude') return
+    const path = markdownFilePath(href)
+    if (path === undefined) return
+    setFileLinkPath(path)
+    setToolsMode('files')
+  }, [session?.backend])
+
   if (session === undefined) return null
 
   const submit = async () => {
-    if (!connected || permissionSelecting) return
-    const text = draft.trim()
-    if (text.length === 0 && images.length === 0) return
+    if (!sendReady || permissionSelecting) return
+    // Read the live ref: the render-closure `draft` can lag the last keystrokes
+    // typed right before the tap, silently dropping the tail of the message.
+    const submittedDraft = draftRef.current
+    const text = submittedDraft.trim()
+    if (text.length === 0 && images.length === 0 && stagedFiles.length === 0) return
     const submittedImages = images
+    const submittedFiles = stagedFiles
+    const promptText = submittedFiles.length > 0
+      ? formatUploadedFilesPrompt(text, submittedFiles)
+      : text
+    if (promptText.length > LONG_DRAFT_MAX) {
+      Alert.alert(zhCN.chat.draftTooLongTitle, zhCN.chat.draftTooLong(LONG_DRAFT_MAX))
+      return
+    }
     applyDraft('')
     setImages([])
+    setStagedFiles([])
     setMentionType(null)
     selectionRef.current = { start: 0, end: 0 }
     setSelection({ start: 0, end: 0 })
-    if (!await sendMessage(text, submittedImages)) {
-      applyDraft(draft)
-      setImages(submittedImages)
+    const targetSessionId = session.sessionId
+    const sendSessionGen = sessionGenerationRef.current
+    const sendGeneration = ++scrollIntentGenerationRef.current
+    const previousPin = pinToBottomRef.current
+    const previousInitialPin = initialPinRef.current
+    const previousAway = awayFromLatestRef.current
+    pinToBottomRef.current = true
+    initialPinRef.current = true
+    pendingScrollStreakRef.current = 0
+    awayFromLatestRef.current = false
+    setAwayFromLatest(false)
+    setNewContent(false)
+    scheduleScrollToBottom()
+    const outcome = await sendMessage(promptText, submittedImages)
+    if (outcome === 'rejected') {
+      if (session.sessionId === targetSessionId && scrollIntentGenerationRef.current === sendGeneration) {
+        cancelPendingScroll()
+        pinToBottomRef.current = previousPin
+        initialPinRef.current = previousInitialPin
+        awayFromLatestRef.current = previousAway
+        setAwayFromLatest(previousAway)
+        if (previousPin || previousInitialPin) {
+          scheduleScrollToBottom()
+        }
+      }
+      // Nothing was persisted (command failure): restore the draft without
+      // clobbering input typed while the send was in flight.
+      if (sessionGenerationRef.current === sendSessionGen && useAppStore.getState().selectedSession?.sessionId === targetSessionId) {
+        const inFlight = useBrowseMemory.getState().entries[memoryKey]?.draft ?? ''
+        setDraft(inFlight.length === 0 ? submittedDraft : `${submittedDraft}\n${inFlight}`)
+        setImages(previous => previous.length === 0 ? submittedImages : [...submittedImages, ...previous])
+        setStagedFiles(current => {
+          const combined = [...submittedFiles, ...current]
+          let acc = 0
+          return combined.filter(f => {
+            if (acc + f.size <= MAX_TOTAL_FILES_BYTES) {
+              acc += f.size
+              return true
+            }
+            return false
+          })
+        })
+      }
       Alert.alert(zhCN.messageActions.failed, useAppStore.getState().error ?? zhCN.messageActions.unavailable)
-    } else {
+    } else if (outcome === 'sent') {
       const result = useAppStore.getState().commandResult
       if (result?.sessionId === session.sessionId && useAppStore.getState().selectedSession?.sessionId === session.sessionId) {
         Alert.alert(zhCN.mention.commandSection, result.text)
         useAppStore.setState({ commandResult: undefined })
       }
     }
+    // 'kept': the row stays in the timeline with an inline failed/unconfirmed
+    // state and a retry affordance — no Alert and no draft restore.
   }
 
   const pickImages = async () => {
     const limits = sessionImageLimits(session)
-    const remaining = limits === undefined ? 0 : Math.max(0, limits.maxImagesPerMessage - images.length)
-    if (limits !== undefined && remaining === 0) {
-      Alert.alert(zhCN.chat.imageLimitTitle, zhCN.chat.tooManyImages(limits.maxImagesPerMessage))
+    const maxAllowed = limits?.maxImagesPerMessage ?? 4
+    const remaining = Math.max(0, maxAllowed - images.length)
+    if (remaining === 0) {
+      Alert.alert(zhCN.chat.imageLimitTitle, zhCN.chat.tooManyImages(maxAllowed))
       return
     }
     setPickingImages(true)
@@ -494,9 +1054,10 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
 
   const takePhoto = async () => {
     const limits = sessionImageLimits(session)
-    const remaining = limits === undefined ? 0 : Math.max(0, limits.maxImagesPerMessage - images.length)
-    if (limits !== undefined && remaining === 0) {
-      Alert.alert(zhCN.chat.imageLimitTitle, zhCN.chat.tooManyImages(limits.maxImagesPerMessage))
+    const maxAllowed = limits?.maxImagesPerMessage ?? 4
+    const remaining = Math.max(0, maxAllowed - images.length)
+    if (remaining === 0) {
+      Alert.alert(zhCN.chat.imageLimitTitle, zhCN.chat.tooManyImages(maxAllowed))
       return
     }
     setPickingImages(true)
@@ -528,6 +1089,160 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
     }
   }
 
+  const canAttachImages = sessionImageLimits(session) !== undefined
+    || session.backend === 'antigravity' || session.backend === 'cursor' || session.backend === 'codex'
+
+  const pickFiles = async () => {
+    const targetSessionId = session.sessionId
+    const capturedGen = sessionGenerationRef.current
+    setPickingFiles(true)
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: '*/*',
+        multiple: true,
+        copyToCacheDirectory: true,
+      })
+      if (result.canceled || !result.assets) return
+
+      if (sessionGenerationRef.current !== capturedGen || useAppStore.getState().selectedSession?.sessionId !== targetSessionId) return
+
+      const newStagedFiles: StagedFile[] = []
+      const newImages: PromptImage[] = []
+      const limits = sessionImageLimits(session)
+      const imageBudget = documentImageReadBudget(limits)
+      const currentImages = useBrowseMemory.getState().entries[memoryKey]?.images ?? EMPTY_IMAGES
+      let stagedImagesCount = currentImages.length
+      let stagedImagesBytes = currentImages.reduce((acc, img) => acc + img.bytes, 0)
+      let stagedTextBytes = stagedFiles.reduce((acc, f) => acc + f.size, 0)
+
+      for (const asset of result.assets) {
+        const name = asset.name ?? 'file'
+        const ext = name.split(/[?#]/, 1)[0]?.split('.').at(-1)?.toLowerCase()
+        const isImage = asset.mimeType?.startsWith('image/') || ['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext ?? '')
+
+        if (isImage && !canAttachImages) {
+          Alert.alert(zhCN.chat.imageLimitTitle, zhCN.chat.unsupportedImage(name))
+          continue
+        }
+
+        const fileObj = new File(asset.uri)
+        let realSize = 0
+        try {
+          const statSize = fileObj.size
+          if (typeof statSize === 'number' && Number.isFinite(statSize) && statSize > 0) {
+            realSize = statSize
+          }
+        } catch {
+          realSize = 0
+        }
+
+        if (realSize <= 0) {
+          Alert.alert(zhCN.chat.filePickerFailedTitle, `无法获取 ${name} 的真实磁盘大小。`)
+          continue
+        }
+
+        if (isImage) {
+          const maxAllowed = limits?.maxImagesPerMessage ?? 4
+          if (stagedImagesCount >= maxAllowed) {
+            Alert.alert(zhCN.chat.imageLimitTitle, zhCN.chat.tooManyImages(maxAllowed))
+            continue
+          }
+          if (realSize > imageBudget.maxImageBytes) {
+            Alert.alert(zhCN.chat.imageLimitTitle, zhCN.chat.imageTooLarge(name, formatFileBytes(imageBudget.maxImageBytes)))
+            continue
+          }
+          if (stagedImagesBytes + realSize > imageBudget.maxMessageImageBytes) {
+            Alert.alert(zhCN.chat.imageLimitTitle, zhCN.chat.imagesTooLarge(formatFileBytes(imageBudget.maxMessageImageBytes)))
+            continue
+          }
+          try {
+            const base64 = await readDocumentImageBase64(fileObj, stagedImagesBytes, limits)
+            const imgDim = await imageSize(asset.uri)
+            const image = promptImageFromBase64({
+              uri: asset.uri,
+              base64,
+              ...(asset.mimeType ? { mimeType: asset.mimeType } : {}),
+              name,
+              width: imgDim.width,
+              height: imgDim.height,
+            })
+            newImages.push(image)
+            stagedImagesCount += 1
+            stagedImagesBytes += image.bytes
+          } catch {
+            Alert.alert(zhCN.chat.imagePickerFailedTitle, zhCN.chat.imagePickerFailedBody)
+          }
+        } else if (isTextFile(name, asset.mimeType)) {
+          if (realSize > MAX_SINGLE_FILE_BYTES) {
+            Alert.alert(zhCN.chat.filePickerFailedTitle, `${name} 超过单文件大小上限 (${formatFileBytes(MAX_SINGLE_FILE_BYTES)})`)
+            continue
+          }
+          if (stagedTextBytes + realSize > MAX_TOTAL_FILES_BYTES) {
+            Alert.alert(zhCN.chat.filePickerFailedTitle, `本次选择的文件合计超过上限 (${formatFileBytes(MAX_TOTAL_FILES_BYTES)})，后续文件已停止读取。`)
+            break
+          }
+          try {
+            const textContent = await fileObj.text()
+            if (!isValidUtf8Text(textContent)) {
+              Alert.alert(zhCN.chat.filePickerFailedTitle, `“${name}” 包含非有效 UTF-8 字符或控制字符，已跳过。`)
+              continue
+            }
+            newStagedFiles.push({
+              id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              name,
+              size: realSize,
+              mimeType: asset.mimeType ?? 'text/plain',
+              uri: asset.uri,
+              content: textContent,
+            })
+            stagedTextBytes += realSize
+          } catch {
+            Alert.alert(zhCN.chat.filePickerFailedTitle, `无法读取 ${name}，请确保为有效的 UTF-8 文本文件。`)
+          }
+        } else {
+          Alert.alert(zhCN.chat.filePickerFailedTitle, `暂不支持二进制文件 “${name}”，请选择代码或文本文件。`)
+        }
+      }
+
+      if (sessionGenerationRef.current !== capturedGen || useAppStore.getState().selectedSession?.sessionId !== targetSessionId) return
+
+      if (newImages.length > 0) {
+        setImages(current => {
+          const nextImages = [...current, ...newImages]
+          const problem = validatePromptImages(nextImages, limits)
+          if (problem !== undefined) {
+            Alert.alert(zhCN.chat.imageLimitTitle, problem)
+            return current
+          }
+          return nextImages
+        })
+      }
+
+      if (newStagedFiles.length > 0) {
+        setStagedFiles(current => {
+          let currentBytes = current.reduce((acc, f) => acc + f.size, 0)
+          const accepted: StagedFile[] = []
+          let exceeded = false
+          for (const file of newStagedFiles) {
+            if (currentBytes + file.size <= MAX_TOTAL_FILES_BYTES) {
+              currentBytes += file.size
+              accepted.push(file)
+            } else {
+              exceeded = true
+            }
+          }
+          if (exceeded) {
+            Alert.alert(zhCN.chat.filePickerFailedTitle, `部分文件超过总附件上限 (${formatFileBytes(MAX_TOTAL_FILES_BYTES)})，未能添加。`)
+          }
+          return [...current, ...accepted]
+        })
+      }
+    } catch {
+      Alert.alert(zhCN.chat.filePickerFailedTitle, zhCN.chat.filePickerFailedBody)
+    } finally {
+      setPickingFiles(false)
+    }
+  }
 
   const openPlusMenu = () => {
     // The composer TextInput often still owns focus when the user taps +.
@@ -555,7 +1270,7 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
       setTrajectory(false)
       return
     }
-    onBack()
+    onBackRef.current()
   }
 
   const pickModel = async (group: ModelProviderGroup, model: ModelCatalogModel, reasoningEffort?: string) => {
@@ -589,10 +1304,12 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
 
   const connectionRetrying = reconnectingSession || connection.phase === 'connecting' || connection.phase === 'reconnecting'
   const connected = connection.phase === 'connected' && !reconnectingSession
+  const sendReady = connected && !busy?.startsWith('session:')
+    && (session?.backend !== 'codex' || codexReadySessionId === session.sessionId)
   const hasActiveChatItem = visibleMessages.some(isActiveChatItem)
   const canStop = connected && (busy === 'send-message' || busy === 'stop-session' || session.running || hasActiveChatItem)
   const stopping = busy === 'stop-session'
-  const replyActive = busy === 'send-message' || busy === 'stop-session' || session.running || hasActiveChatItem
+  const replyActive = connected && (busy === 'send-message' || busy === 'stop-session' || session.running || hasActiveChatItem)
   const projectedPermissions = sessionPermissions(session)
   const permissions = projectedPermissions === undefined ? undefined : { ...projectedPermissions, options: permissionOptions ?? projectedPermissions.options }
   const currentPermission = permissions?.options.find(option => option.value === permissions.currentValue)
@@ -621,11 +1338,27 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
 
   const pickToolMode = (mode: 'files' | 'terminal') => {
     setToolPickerOpen(false)
+    setFileLinkPath(undefined)
     setToolsMode(mode)
   }
 
+  const sessionBlank = visibleMessages.length === 0 && session.blank !== false
+
   const startNewSession = async () => {
-    if (newSessionPending || busy !== undefined) return
+    const now = Date.now()
+    if (now - lastNewSessionTimeRef.current < 800) return
+    if (creatingSessionRef.current || newSessionPending || busy !== undefined) return
+
+    if (sessionBlank) {
+      Keyboard.dismiss()
+      setMentionType(null)
+      applyDraft('')
+      setImages([])
+      return
+    }
+
+    creatingSessionRef.current = true
+    lastNewSessionTimeRef.current = now
     setNewSessionPending(true)
     try {
       const created = await createSession(currentWorkspace?.workspaceId)
@@ -635,15 +1368,16 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
         Alert.alert(zhCN.chat.newChatFailedTitle, zhCN.chat.newChatFailedBody)
       }
     } finally {
+      creatingSessionRef.current = false
       setNewSessionPending(false)
     }
   }
 
   const sendPrompt = async (prompt: CustomPrompt) => {
     setPromptsPickerOpen(false)
-    const ok = await sendMessage(prompt.text)
-    if (ok) AccessibilityInfo.announceForAccessibility(zhCN.chat.toolPromptSent(prompt.title))
-    else Alert.alert(zhCN.chat.toolPromptSendFailed, zhCN.chat.toolPromptSendFailed)
+    const outcome = await sendMessage(prompt.text)
+    if (outcome === 'sent') AccessibilityInfo.announceForAccessibility(zhCN.chat.toolPromptSent(prompt.title))
+    else if (outcome === 'rejected') Alert.alert(zhCN.chat.toolPromptSendFailed, zhCN.chat.toolPromptSendFailed)
   }
 
   const persistPrompts = async (next: readonly CustomPrompt[]): Promise<boolean> => {
@@ -691,8 +1425,6 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
     const current = customPrompts ?? BUILT_IN_PROMPTS
     await persistPrompts(current.filter(item => item.id !== prompt.id))
   }
-
-  const sessionBlank = visibleMessages.length === 0 && session.blank !== false
 
   const moveSessionToWorkspace = async (workspace: WorkspaceView) => {
     const previousId = session.sessionId
@@ -838,16 +1570,34 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
           },
         ]
       : []
-  return (
-    <KeyboardInset>
+  const header = <>
       <TopBar
         title={sessionTitle(session)}
-        titleLines={2}
-        onBack={handleBack}
+        onTitlePress={() => { Keyboard.dismiss(); setMentionType(null); setSessionInfoOpen(true) }}
+        titleLines={1}
+        onBack={tabletSplit ? undefined : trajectory ? handleBack : () => {
+          Keyboard.dismiss()
+          setMentionType(null)
+          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined)
+          setSessionsOpen(true)
+        }}
+        backIcon={trajectory ? ArrowLeft : Menu}
+        backLabel={trajectory ? zhCN.common.back : zhCN.chat.openHostSessions}
         action={<>
           <IconButton label={trajectory ? zhCN.trajectory.close : zhCN.trajectory.open}
             icon={trajectory ? MessageSquare : ListTree} dense tint={trajectory ? colors.primary : undefined}
             onPress={() => { Keyboard.dismiss(); setMentionType(null); setTrajectory(value => !value) }} />
+          {childSessions.length > 0 && (
+            <IconButton label={zhCN.chat.subagentsTitle(childSessions.length)}
+              icon={Layers} dense tint={childSessions.some(item => item.running) ? colors.primary : undefined}
+              onPress={() => { Keyboard.dismiss(); setMentionType(null); setSubagentsOpen(true) }} />
+          )}
+          {teamState !== undefined && teamState.members.length > 0 && (
+            <IconButton label={zhCN.chat.teamTitle(teamState.members.length)}
+              icon={Users} dense tint={teamState.members.some(item =>
+                item.phase === 'active' && sessions.find(row => row.sessionId === item.id)?.running === true) ? colors.primary : undefined}
+              onPress={() => { Keyboard.dismiss(); setMentionType(null); setTeamOpen(true) }} />
+          )}
           <IconButton label={zhCN.chat.newChat} icon={OfficialMenuIcons.newChat} dense onPress={() => void startNewSession()} disabled={newSessionPending || busy !== undefined} />
           {!connected && <IconButton label={zhCN.chat.reconnect} icon={RefreshCw} dense onPress={() => void reconnectCurrentSession()} disabled={connectionRetrying} />}
         </>}
@@ -855,47 +1605,107 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
       {!connected && (
         <View style={styles.connectionBanner} accessibilityRole="alert">
           <View style={styles.connectionDot} />
-          <Text style={styles.connectionBannerText}>{connectionRetrying ? zhCN.chat.reconnecting : zhCN.chat.offline}</Text>
+          <Text style={styles.connectionBannerText}>
+            {connectionRetrying ? <>{zhCN.chat.reconnecting.replace(/…$/, '')}<AnimatedEllipsis /></> : zhCN.chat.offline}
+          </Text>
         </View>
       )}
+    </>
+  return (
+    <ChatImageProvider value={imageLoader}><MarkdownLinkProvider onLinkPress={openFileLink}><KeyboardInset>
+      {memoryError !== undefined && <Text accessibilityRole="alert" style={{color: colors.danger, padding: 8}}>{memoryError}</Text>}
+      <View style={[styles.splitRoot, tabletSplit && styles.splitRootWide]}>
+        {tabletSplit && (
+          <View style={styles.splitSidebar}>
+            <HostSessionsDrawer
+              inline
+              onOpenWorkspaces={() => {
+                Keyboard.dismiss()
+                if (onOpenWorkspaces) onOpenWorkspaces()
+                else onBack()
+              }}
+              onBack={onBack}
+              backLabel={zhCN.chat.backToWorkspaces}
+              onClose={() => Keyboard.dismiss()}
+              onSelect={async next => { await openSession(next) }}
+              onOpenAutomationTasks={() => setAutomationTasksOpen(true)}
+            />
+          </View>
+        )}
+        <View style={styles.splitMain} {...edgeSwipeResponder.panHandlers}>
+      {/* Messages scroll beneath the frosted header; the trajectory view keeps its own fixed search bar below it. */}
+      <BlurHeaderFrame header={header} inset={trajectory}>{headerHeight => <ChatErrorBoundary key={session.sessionId} resetKey={session.sessionId}>{trajectory ? <ChatTrajectory key={session.sessionId} items={messages} renderImages={images => <ChatImages images={images} />} hasMore={historyHasMore} loading={historyLoadingOlder} loadOlder={() => void loadOlderHistory()} renderItem={item => <ChatItemView item={item} compact={false} busyAction={busy} onApproval={respondApproval} onQuestion={respondQuestion} />} /> : <>
+        <FlatList
+          ref={listRef}
+          key={session.sessionId}
+          style={[styles.list, readableColumn]}
+          contentContainerStyle={[styles.listContent, { paddingTop: headerHeight + spacing.xl }, visibleMessages.length === 0 && styles.emptyList]}
+          data={visibleSections}
+          keyExtractor={item => item.key}
+          renderItem={renderChatItem}
+          initialNumToRender={6}
+          maxToRenderPerBatch={6}
+          updateCellsBatchingPeriod={16}
+          windowSize={7}
+          removeClippedSubviews
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          onLayout={onListLayout}
+          onContentSizeChange={onListContentSizeChange}
+          onScroll={onListScroll}
+          onViewableItemsChanged={viewability}
+          onScrollToIndexFailed={info => {
+            listRef.current?.scrollToOffset({offset: Math.max(0, info.averageItemLength * info.index), animated: false})
+          }}
+          maintainVisibleContentPosition={{minIndexForVisible: 0}}
+          scrollEventThrottle={16}
+          onScrollBeginDrag={() => {
+            scrollIntentGenerationRef.current++
+            cancelPendingScroll()
+            userScrollingRef.current = true
+            Keyboard.dismiss()
+          }}
+          onScrollEndDrag={onListDragEnd}
+          onMomentumScrollBegin={() => {
+            cancelPendingScroll()
+            userScrollingRef.current = true
+          }}
+          onMomentumScrollEnd={onListMomentumEnd}
+          ListEmptyComponent={busy === `session:${session.sessionId}`
+            ? <View style={{ padding: spacing.xl }}><ActivityIndicator size="large" color={colors.primary} /></View>
+            : <WelcomeMessage />}
+          ListHeaderComponent={historyHasMore ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={zhCN.chat.older}
+              disabled={historyLoadingOlder}
+              onPress={() => void loadOlderHistory()}
+              style={styles.olderButton}
+            >
+              {historyLoadingOlder
+                ? <ActivityIndicator size="small" color={colors.primary} />
+                : <Text style={styles.olderText}>{zhCN.chat.older}</Text>}
+            </Pressable>
+          ) : undefined}
+        />
+        {/* Floats over the last row only while an older turn owns the viewport. */}
+        {awayFromLatest && (
+          <View pointerEvents="box-none" style={styles.latestTurnLayer}>
+            <View pointerEvents="box-none" style={[readableColumn, styles.latestTurnColumn]}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={newContent ? zhCN.comfort.newContent : zhCN.chat.jumpToLatest}
+                onPress={jumpToLatest}
+                hitSlop={6}
+                style={({ pressed }) => [styles.latestTurnButton, pressed && styles.latestTurnButtonPressed]}
+              >
+                <ArrowDown size={20} color={colors.primary} strokeWidth={2.4} />
+              </Pressable>
+            </View>
+          </View>
+        )}
+      </>}</ChatErrorBoundary>}</BlurHeaderFrame>
 
-      {trajectory ? <ChatTrajectory key={session.sessionId} items={messages} renderImages={images => <ChatImages images={images} />} hasMore={historyHasMore} loading={historyLoadingOlder} loadOlder={() => void loadOlderHistory()} renderItem={item => <ChatItemView item={item} compact={false} busyAction={busy} onApproval={respondApproval} onQuestion={respondQuestion} />} /> : <FlatList
-        ref={listRef}
-        key={session.sessionId}
-        style={styles.list}
-        contentContainerStyle={[styles.listContent, visibleMessages.length === 0 && styles.emptyList]}
-        data={visibleSections}
-        keyExtractor={item => item.key}
-        renderItem={renderChatItem}
-        initialNumToRender={6}
-        maxToRenderPerBatch={6}
-        updateCellsBatchingPeriod={16}
-        windowSize={7}
-        removeClippedSubviews
-        keyboardShouldPersistTaps="handled"
-        keyboardDismissMode="on-drag"
-        onLayout={onListLayout}
-        onScroll={onListScroll}
-        scrollEventThrottle={16}
-        onScrollBeginDrag={() => {
-          initialPinRef.current = false
-          Keyboard.dismiss()
-        }}
-        ListEmptyComponent={<WelcomeMessage />}
-        ListHeaderComponent={historyHasMore ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={zhCN.chat.older}
-            disabled={historyLoadingOlder}
-            onPress={() => void loadOlderHistory()}
-            style={styles.olderButton}
-          >
-            {historyLoadingOlder
-              ? <ActivityIndicator size="small" color={colors.primary} />
-              : <Text style={styles.olderText}>{zhCN.chat.older}</Text>}
-          </Pressable>
-        ) : undefined}
-      />}
 
       {mentionType !== null && (
         <Pressable
@@ -906,6 +1716,8 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
         />
       )}
       <View style={styles.composerWrap}>
+        <View style={[styles.composerInner, readableColumn]}>
+        {queueItems.length > 0 && <QueueDock items={queueItems} />}
 
         {images.length > 0 && (
           <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="always" contentContainerStyle={styles.imageTray}>
@@ -924,15 +1736,37 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
             ))}
           </ScrollView>
         )}
+        {stagedFiles.length > 0 && (
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="always" contentContainerStyle={styles.fileTray}>
+            {stagedFiles.map((file, index) => (
+              <View key={`${file.id}:${index}`} style={styles.fileCard}>
+                <FileText size={16} color={colors.primary} />
+                <View style={styles.fileCardMeta}>
+                  <Text style={styles.fileCardName} numberOfLines={1}>{file.name}</Text>
+                  <Text style={styles.fileCardSize}>{formatFileBytes(file.size)}</Text>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={file.name ? `移除文件“${file.name}”` : '移除文件'}
+                  hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                  onPress={() => setStagedFiles(current => current.filter((_, fileIndex) => fileIndex !== index))}
+                  style={styles.removeFileButton}
+                >
+                  <X size={13} color={colors.muted} />
+                </Pressable>
+              </View>
+            ))}
+          </ScrollView>
+        )}
         {replyActive && (
           <View
             accessible
-            accessibilityLabel={stopping ? zhCN.chat.stopping : session.backend === 'codex' ? zhCN.chat.codexGenerating : zhCN.chat.generating}
+            accessibilityLabel={stopping ? zhCN.chat.stopping : session.backend === 'codex' ? zhCN.chat.codexGenerating : session.backend === 'cursor' ? zhCN.chat.cursorGenerating : session.backend === 'claude' ? zhCN.chat.claudeGenerating : session.backend === 'opencode' ? zhCN.chat.opencodeGenerating : session.backend === 'pi' ? zhCN.chat.piGenerating : session.backend === 'antigravity' ? zhCN.chat.antigravityGenerating : zhCN.chat.generating}
             accessibilityLiveRegion="polite"
             style={styles.replyStatus}
           >
             <Svg width={18} height={18} viewBox={`0 0 ${FISH_LOGO_VIEWBOX.width} ${FISH_LOGO_VIEWBOX.height}`} accessible={false}><Path d={FISH_LOGO_PATH} fill={colors.accent} /></Svg>
-            <Text style={styles.replyStatusText}>{stopping ? zhCN.chat.stopping : session.backend === 'codex' ? zhCN.chat.codexGenerating : zhCN.chat.generating}</Text>
+            <Text style={styles.replyStatusText}>{stopping ? zhCN.chat.stopping : session.backend === 'codex' ? zhCN.chat.codexGenerating : session.backend === 'cursor' ? zhCN.chat.cursorGenerating : session.backend === 'claude' ? zhCN.chat.claudeGenerating : session.backend === 'opencode' ? zhCN.chat.opencodeGenerating : session.backend === 'pi' ? zhCN.chat.piGenerating : session.backend === 'antigravity' ? zhCN.chat.antigravityGenerating : zhCN.chat.generating}</Text>
             {!stopping && <ReplyStatusDots />}
           </View>
         )}
@@ -945,16 +1779,27 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
             {/* Native attributed text keeps references blue without an opaque Android value layer. */}
             <TextInput
               ref={composerInputRef}
-              accessibilityLabel={session.backend === 'codex' ? zhCN.chat.codexMessageLabel : zhCN.chat.messageLabel}
-              style={styles.composerInput}
+              accessibilityLabel={session.backend === 'codex'
+                ? zhCN.chat.codexMessageLabel
+                : session.backend === 'cursor'
+                  ? zhCN.chat.cursorMessageLabel
+                  : session.backend === 'claude' ? zhCN.chat.claudeMessageLabel : session.backend === 'opencode' ? zhCN.chat.opencodeMessageLabel : session.backend === 'pi' ? zhCN.chat.piMessageLabel : session.backend === 'antigravity'
+                    ? zhCN.chat.antigravityMessageLabel
+                    : zhCN.chat.messageLabel}
+              style={[styles.composerInput, compactComposer && { maxHeight: composerInputMaxHeight }]}
               onChangeText={onChangeText}
               onSelectionChange={onSelectionChange}
 
               selection={selection}
-              placeholder={session.backend === 'codex' ? zhCN.chat.codexPlaceholder : zhCN.chat.placeholder}
+              placeholder={session.backend === 'codex'
+                ? zhCN.chat.codexPlaceholder
+                : session.backend === 'cursor'
+                  ? zhCN.chat.cursorPlaceholder
+                  : session.backend === 'claude' ? zhCN.chat.claudePlaceholder : session.backend === 'opencode' ? zhCN.chat.opencodePlaceholder : session.backend === 'pi' ? zhCN.chat.piPlaceholder : session.backend === 'antigravity'
+                    ? zhCN.chat.antigravityPlaceholder
+                    : zhCN.chat.placeholder}
               placeholderTextColor={colors.muted}
               multiline
-              maxLength={12_000}
               editable={connected && !permissionSelecting}
               selectionColor={colors.accent}
               cursorColor={colors.accent}
@@ -980,6 +1825,7 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
               accessibilityState={{ disabled: !connected || permissionSelecting, expanded: promptsPickerOpen }}
               disabled={!connected || permissionSelecting}
               onPress={openPromptsPicker}
+              hitSlop={{ top: 8, bottom: 8 }}
               style={({ pressed }) => [styles.quickPromptsButton, pressed && styles.plusPressed, (!connected || permissionSelecting) && styles.plusDisabled]}
             >
               <Text style={styles.quickPromptsText} numberOfLines={1}>{zhCN.chat.quickPrompts}</Text>
@@ -992,7 +1838,7 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
                 {modelSelecting ? <ActivityIndicator size="small" color={colors.muted} /> : <ChevronDown size={14} color={colors.muted} />}
               </Pressable>
             )}
-            {canStop
+            {canStop && draft.trim().length === 0 && images.length === 0 && stagedFiles.length === 0
               ? <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={zhCN.chat.stop}
@@ -1005,49 +1851,105 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
                     ? <ActivityIndicator size="small" color={colors.white} />
                     : <CircleStop size={20} color={colors.white} />}
                 </Pressable>
-              : <Pressable
+              : <>
+                {/* With text in the composer the primary action is the send
+                    (queueing) button — tapping where Send lives must never stop
+                    the running task (official InputBar behaviour). Stop stays
+                    available as its own secondary button. */}
+                {canStop && (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={zhCN.chat.stop}
+                    accessibilityState={{ disabled: stopping, busy: stopping }}
+                    disabled={stopping}
+                    onPress={() => void stopSession()}
+                    style={({ pressed }) => [styles.stopButtonSmall, pressed && !stopping && styles.stopPressed, stopping && styles.sendDisabled]}
+                  >
+                    {stopping
+                      ? <ActivityIndicator size="small" color={colors.white} />
+                      : <CircleStop size={17} color={colors.white} />}
+                  </Pressable>
+                )}
+                <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={zhCN.chat.send}
-                  accessibilityState={{ disabled: !connected || permissionSelecting || (draft.trim().length === 0 && images.length === 0) }}
-                  disabled={!connected || permissionSelecting || (draft.trim().length === 0 && images.length === 0)}
+                  accessibilityState={{ disabled: !sendReady || permissionSelecting || (draft.trim().length === 0 && images.length === 0 && stagedFiles.length === 0) }}
+                  disabled={!sendReady || permissionSelecting || (draft.trim().length === 0 && images.length === 0 && stagedFiles.length === 0)}
                   onPress={() => void submit()}
-                  style={({ pressed }) => [styles.sendButton, pressed && styles.sendPressed, (!connected || permissionSelecting || (draft.trim().length === 0 && images.length === 0)) && styles.sendDisabled]}
+                  style={({ pressed }) => [styles.sendButton, pressed && styles.sendPressed, (!sendReady || permissionSelecting || (draft.trim().length === 0 && images.length === 0 && stagedFiles.length === 0)) && styles.sendDisabled]}
                 >
                   <ArrowUp size={20} color={colors.white} />
-                </Pressable>}
+                </Pressable>
+                </>}
           </View>
         </View>
         </View>
-        <Text style={styles.composerHint}>
-          {session.backend === 'codex' ? zhCN.chat.codexPolicyHint : zhCN.chat.policyHint}
-        </Text>
+        {draft.length > LONG_DRAFT_HINT && (
+          <Text style={styles.composerHint}>{zhCN.chat.draftLong(draft.length)}</Text>
+        )}
+        {/* Landscape phones leave almost no space above the IME once the
+            composer is visible; keep the privacy note for roomier windows. */}
+        {!compactComposer && (
+          <Text style={styles.composerHint}>
+            {session.backend === 'codex'
+              ? zhCN.chat.codexPolicyHint
+              : session.backend === 'cursor'
+                ? zhCN.chat.cursorPolicyHint
+                : session.backend === 'claude' ? zhCN.chat.claudePolicyHint : session.backend === 'opencode' ? zhCN.chat.opencodePolicyHint : session.backend === 'pi' ? zhCN.chat.piPolicyHint : session.backend === 'antigravity'
+                  ? zhCN.chat.antigravityPolicyHint
+                  : zhCN.chat.policyHint}
+          </Text>
+        )}
+        </View>
+      </View>
+        </View>
       </View>
 
-      <Modal visible={plusMenuOpen} transparent animationType="fade" onRequestClose={closePlusMenu}>
+      <Modal visible={plusMenuOpen} transparent animationType="fade" onRequestClose={closePlusMenu} statusBarTranslucent>
         <ModalSurface onClose={closePlusMenu}>
             <View style={styles.modalHeader}><Text style={styles.modalTitle}>{zhCN.chat.moreActions}</Text><IconButton label={zhCN.common.close} icon={X} onPress={closePlusMenu} /></View>
+            <ScrollView
+              style={{ maxHeight: plusMenuListMaxHeight }}
+              keyboardShouldPersistTaps="handled"
+              nestedScrollEnabled
+            >
             <View style={styles.plusCardRow}>
+              {canAttachImages && (
+                <>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={zhCN.chat.takePhoto}
+                    accessibilityState={{ disabled: pickingImages || pickingFiles }}
+                    disabled={pickingImages || pickingFiles}
+                    onPress={() => { closePlusMenu(); void takePhoto() }}
+                    style={({ pressed }) => [styles.plusCard, pressed && styles.plusMenuOptionPressed, (pickingImages || pickingFiles) && styles.plusMenuOptionDisabled]}
+                  >
+                    <Camera size={22} color={colors.primary} />
+                    <Text style={styles.plusCardText}>{zhCN.chat.takePhoto}</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={zhCN.chat.photos}
+                    accessibilityState={{ disabled: pickingImages || pickingFiles }}
+                    disabled={pickingImages || pickingFiles}
+                    onPress={() => { closePlusMenu(); void pickImages() }}
+                    style={({ pressed }) => [styles.plusCard, pressed && styles.plusMenuOptionPressed, (pickingImages || pickingFiles) && styles.plusMenuOptionDisabled]}
+                  >
+                    <Images size={22} color={colors.primary} />
+                    <Text style={styles.plusCardText}>{zhCN.chat.photos}</Text>
+                  </Pressable>
+                </>
+              )}
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={zhCN.chat.takePhoto}
-                accessibilityState={{ disabled: pickingImages }}
-                disabled={pickingImages}
-                onPress={() => { closePlusMenu(); void takePhoto() }}
-                style={({ pressed }) => [styles.plusCard, pressed && styles.plusMenuOptionPressed, pickingImages && styles.plusMenuOptionDisabled]}
+                accessibilityLabel={zhCN.chat.files}
+                accessibilityState={{ disabled: pickingImages || pickingFiles }}
+                disabled={pickingImages || pickingFiles}
+                onPress={() => { closePlusMenu(); void pickFiles() }}
+                style={({ pressed }) => [styles.plusCard, pressed && styles.plusMenuOptionPressed, (pickingImages || pickingFiles) && styles.plusMenuOptionDisabled]}
               >
-                <Camera size={22} color={colors.primary} />
-                <Text style={styles.plusCardText}>{zhCN.chat.takePhoto}</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={zhCN.chat.photos}
-                accessibilityState={{ disabled: pickingImages }}
-                disabled={pickingImages}
-                onPress={() => { closePlusMenu(); void pickImages() }}
-                style={({ pressed }) => [styles.plusCard, pressed && styles.plusMenuOptionPressed, pickingImages && styles.plusMenuOptionDisabled]}
-              >
-                <Images size={22} color={colors.primary} />
-                <Text style={styles.plusCardText}>{zhCN.chat.photos}</Text>
+                <FileText size={22} color={colors.primary} />
+                <Text style={styles.plusCardText}>{zhCN.chat.files}</Text>
               </Pressable>
             </View>
             <Pressable
@@ -1063,7 +1965,7 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
                 <ChevronRight size={16} color={colors.muted} />
               </View>
             </Pressable>
-            {session.backend !== 'codex' && (
+            {session.backend !== 'codex' && session.backend !== 'cursor' && session.backend !== 'antigravity' && session.backend !== 'pi' && session.backend !== 'opencode' && session.backend !== 'claude' && (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={zhCN.chat.selectMode}
@@ -1082,7 +1984,7 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
                 </View>
               </Pressable>
             )}
-            {session.backend !== 'codex' && connected && (
+            {connected && session.backend !== 'claude' && (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={zhCN.chat.toolAccess}
@@ -1113,6 +2015,7 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
                 </View>
               </Pressable>
             )}
+            </ScrollView>
         </ModalSurface>
       </Modal>
 
@@ -1124,14 +2027,59 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
       />
       {toolsMode !== undefined && connected && (
         <SessionToolsPanel
-          key={`${session.sessionId}:${toolsMode}`}
+          key={`${session.sessionId}:${toolsMode}:${fileLinkPath ?? ''}`}
           mode={toolsMode}
           sessionId={session.sessionId}
-          onClose={() => setToolsMode(undefined)}
+          initialFile={toolsMode === 'files' ? fileLinkPath : undefined}
+          onClose={() => { setToolsMode(undefined); setFileLinkPath(undefined) }}
         />
       )}
       <PermissionPicker loading={permissionLoading} error={permissionError} onRetry={() => setPermissionRevision(v => v + 1)} visible={permissionPickerOpen} permissions={permissions} onClose={() => setPermissionPickerOpen(false)} onPick={pickPermission} />
       <ModePicker visible={modePickerOpen} options={agentPresetOptions} current={currentAgentPresetId} loading={agentPresetLoading} selecting={agentPresetSelecting} onClose={() => setModePickerOpen(false)} onPick={pickMode} />
+      <ChildAgentPanel visible={subagentsOpen} sessions={childSessions} onClose={() => setSubagentsOpen(false)}
+        onOpen={session => { setSubagentsOpen(false); void openSession(session) }} />
+      <TeamAgentPanel visible={teamOpen} members={teamState?.members ?? []} tasks={teamState?.tasks ?? []}
+        sessions={sessions} onClose={() => setTeamOpen(false)}
+        onOpen={session => { setTeamOpen(false); void openSession(session) }} />
+      {sessionInfoOpen && <SessionInfo
+        key={`${hostId}:${session.sessionId}`}
+        session={session}
+        workspace={currentWorkspace}
+        onClose={() => setSessionInfoOpen(false)}
+        onOpenWorkspace={() => {
+          setSessionInfoOpen(false)
+          if (onOpenWorkspaces !== undefined) onOpenWorkspaces(currentWorkspace === undefined ? undefined : workspaceStableKey(currentWorkspace, hostPlatform))
+          else onBack()
+        }}
+      />}
+      {sessionsOpen && !tabletSplit && <HostSessionsDrawer
+        onOpenWorkspaces={() => {
+          Keyboard.dismiss()
+          setSessionsOpen(false)
+          if (onOpenWorkspaces) onOpenWorkspaces()
+          else onBack()
+        }}
+        onBack={() => {
+          Keyboard.dismiss()
+          setSessionsOpen(false)
+          onOpenDevices()
+        }}
+        onClose={() => setSessionsOpen(false)}
+        onOpenAutomationTasks={() => {
+          setSessionsOpen(false)
+          setAutomationTasksOpen(true)
+        }}
+        onSelect={async next => {
+          const pending = openSession(next)
+          const visible = useAppStore.getState().selectedSession?.sessionId === next.sessionId
+          if (visible) {
+            setSessionsOpen(false)
+          }
+          if (await pending && !visible) {
+            setSessionsOpen(false)
+          }
+        }}
+      />}
       <WorkspacePicker visible={workspacePickerOpen} workspaces={workspaces} currentSessionId={session.sessionId} sessionBackend={session.backend} busy={busy} onClose={() => setWorkspacePickerOpen(false)} onPick={pickWorkspace} onManage={onOpenWorkspaces} />
       <ToolAccessPicker visible={toolPickerOpen} onClose={() => setToolPickerOpen(false)} onPick={pickToolMode} />
       <PromptsPicker
@@ -1164,529 +2112,47 @@ export function ChatScreen({ onBack, onNewSession, onOpenWorkspaces }: { onBack:
         onClose={() => setPromptEditing(null)}
         onSave={(title, text) => void savePromptEdit(title, text)}
       />
-    </KeyboardInset>
-  )
-}
-
-
-function ModePicker({ visible, options, current, loading, selecting, onClose, onPick }: {
-  visible: boolean
-  options?: AgentPresetOption[]
-  current?: string
-  loading: boolean
-  selecting: boolean
-  onClose: () => void
-  onPick: (preset: string) => void
-}) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const listMaxHeight = usePickerListMaxHeight()
-  return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <ModalSurface onClose={onClose}>
-          <View style={styles.modalHeader}><Text style={styles.modalTitle}>{zhCN.chat.selectMode}</Text><IconButton label={zhCN.common.close} icon={X} onPress={onClose} /></View>
-          <ScrollView
-            style={{ maxHeight: listMaxHeight }}
-            contentContainerStyle={styles.modalListContent}
-            keyboardShouldPersistTaps="handled"
-            nestedScrollEnabled
-          >
-            {options === undefined || options.length === 0 ? (
-              loading
-                ? <View style={styles.modeLoading}><ActivityIndicator color={colors.primary} /></View>
-                : <Text style={styles.modelFailures}>{zhCN.chat.modeLoadFailed}</Text>
-            ) : options.map(option => {
-              const isCurrent = option.id === current
-              const broken = option.broken !== undefined
-              const description = agentPresetDescription(option)
-              return (
-                <Pressable
-                  key={option.id}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: isCurrent, disabled: selecting || broken }}
-                  disabled={selecting || broken}
-                  onPress={() => onPick(option.id)}
-                  style={[styles.permissionOption, isCurrent && styles.modelOptionCurrent, (selecting || broken) && styles.plusMenuOptionDisabled]}
-                >
-                  <View style={styles.permissionOptionCopy}>
-                    <Text style={styles.permissionOptionName}>{agentPresetName(option)}</Text>
-                    {description !== undefined && <Text style={styles.permissionOptionDescription}>{description}</Text>}
-                  </View>
-                  {isCurrent && <Check size={16} color={colors.primary} />}
-                </Pressable>
-              )
-            })}
-          </ScrollView>
-      </ModalSurface>
-    </Modal>
-  )
-}
-
-function PermissionPicker({ visible, permissions, onClose, onPick, loading, error, onRetry }: {
-  loading: boolean
-  error?: string
-  onRetry: () => void
-  visible: boolean
-  permissions?: PermissionSelect
-  onClose: () => void
-  onPick: (preset: string) => void
-}) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const listMaxHeight = usePickerListMaxHeight()
-  if (permissions === undefined) return null
-  return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <ModalSurface onClose={onClose}>
-          <View style={styles.modalHeader}><Text style={styles.modalTitle}>{zhCN.chat.approvalMode}</Text><IconButton label={zhCN.common.close} icon={X} onPress={onClose} /></View>
-          <ScrollView
-            style={{ maxHeight: listMaxHeight }}
-            contentContainerStyle={styles.modalListContent}
-            keyboardShouldPersistTaps="handled"
-            nestedScrollEnabled
-          >
-            {loading && <ActivityIndicator color={colors.primary} />}
-            {error && <View><Text accessibilityRole="alert" style={{ color: colors.danger }}>{error}</Text><Button label={zhCN.tools.retry} onPress={onRetry} /></View>}
-            {permissions.options.filter(option => option.value !== 'custom').map(option => {
-              const current = option.value === permissions.currentValue
-              return (
-                <Pressable key={option.value} accessibilityRole="button" accessibilityState={{ selected: current }} onPress={() => onPick(option.value)} style={[styles.permissionOption, current && styles.modelOptionCurrent]}>
-                  <View style={styles.permissionOptionCopy}><Text style={styles.permissionOptionName}>{permissionDisplayName(option.value, option.name)}</Text>{permissionDisplayDescription(option.value, option.description) !== undefined && <Text style={styles.permissionOptionDescription}>{permissionDisplayDescription(option.value, option.description)}</Text>}</View>
-                  {current && <Check size={16} color={colors.primary} />}
-                </Pressable>
-              )
-            })}
-          </ScrollView>
-      </ModalSurface>
-    </Modal>
-  )
-}
-
-
-function WorkspacePicker({ visible, workspaces, currentSessionId, sessionBackend, busy, onClose, onPick, onManage }: {
-  visible: boolean
-  workspaces: WorkspaceView[]
-  currentSessionId: string
-  sessionBackend?: WorkspaceView['backend']
-  busy?: string
-  onClose: () => void
-  onPick: (workspace: WorkspaceView) => void
-  onManage?: () => void
-}) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const listMaxHeight = usePickerListMaxHeight()
-  const options = workspaces.filter(workspace => (workspace.backend ?? 'harness') === (sessionBackend ?? 'harness'))
-  return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <ModalSurface onClose={onClose}>
-          <View style={styles.modalHeader}><Text style={styles.modalTitle}>{zhCN.chat.selectWorkspace}</Text><IconButton label={zhCN.common.close} icon={X} onPress={onClose} /></View>
-          <Text style={styles.pickerHint}>{zhCN.chat.moveSessionHint}</Text>
-          <ScrollView
-            style={{ maxHeight: listMaxHeight }}
-            contentContainerStyle={styles.modalListContent}
-            keyboardShouldPersistTaps="handled"
-            nestedScrollEnabled
-          >
-            {options.length === 0 ? (
-              <View style={styles.pickerEmpty}>
-                <Text style={styles.permissionOptionName}>{zhCN.chat.workspacePickerEmptyTitle}</Text>
-                <Text style={styles.permissionOptionDescription}>{zhCN.chat.workspacePickerEmptyBody}</Text>
-                {onManage !== undefined && <Button label={zhCN.chat.manageWorkspaces} onPress={() => { onClose(); onManage() }} />}
-              </View>
-            ) : options.map(workspace => {
-              const isCurrent = workspace.sessionIds.includes(currentSessionId)
-              return (
-                <Pressable
-                  key={workspace.workspaceId}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: isCurrent, disabled: busy !== undefined }}
-                  disabled={busy !== undefined}
-                  onPress={() => onPick(workspace)}
-                  style={[styles.permissionOption, isCurrent && styles.modelOptionCurrent, busy !== undefined && styles.plusMenuOptionDisabled]}
-                >
-                  <View style={styles.permissionOptionCopy}>
-                    <Text style={styles.permissionOptionName}>{workspace.title}</Text>
-                    <Text style={styles.permissionOptionDescription} numberOfLines={1}>{workspace.path}</Text>
-                  </View>
-                  {isCurrent && <Check size={16} color={colors.primary} />}
-                </Pressable>
-              )
-            })}
-          </ScrollView>
-      </ModalSurface>
-    </Modal>
-  )
-}
-
-function ToolAccessPicker({ visible, onClose, onPick }: {
-  visible: boolean
-  onClose: () => void
-  onPick: (mode: 'files' | 'terminal') => void
-}) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const listMaxHeight = usePickerListMaxHeight()
-  const options = [
-    { id: 'files' as const, icon: Folder, name: zhCN.tools.files, description: zhCN.chat.toolFilesDescription },
-    { id: 'terminal' as const, icon: Terminal, name: zhCN.tools.terminal, description: zhCN.chat.toolTerminalDescription },
-  ]
-  return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <ModalSurface onClose={onClose}>
-          <View style={styles.modalHeader}><Text style={styles.modalTitle}>{zhCN.chat.toolAccess}</Text><IconButton label={zhCN.common.close} icon={X} onPress={onClose} /></View>
-          <ScrollView
-            style={{ maxHeight: listMaxHeight }}
-            contentContainerStyle={styles.modalListContent}
-            keyboardShouldPersistTaps="handled"
-            nestedScrollEnabled
-          >
-            {options.map(option => {
-              const Icon = option.icon
-              return (
-                <Pressable
-                  key={option.id}
-                  accessibilityRole="button"
-                  onPress={() => onPick(option.id)}
-                  style={({ pressed }) => [styles.permissionOption, pressed && styles.plusMenuOptionPressed]}
-                >
-                  <Icon size={20} color={colors.primary} />
-                  <View style={styles.permissionOptionCopy}>
-                    <Text style={styles.permissionOptionName}>{option.name}</Text>
-                    <Text style={styles.permissionOptionDescription}>{option.description}</Text>
-                  </View>
-                  <ChevronRight size={16} color={colors.muted} />
-                </Pressable>
-              )
-            })}
-          </ScrollView>
-      </ModalSurface>
-    </Modal>
-  )
-}
-
-function PromptsPicker({ visible, prompts, onClose, onPick, onManage }: {
-  visible: boolean
-  prompts: readonly CustomPrompt[]
-  onClose: () => void
-  onPick: (prompt: CustomPrompt) => void
-  onManage: () => void
-}) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const listMaxHeight = usePickerListMaxHeight()
-  return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <ModalSurface onClose={onClose}>
-        <View style={styles.modalHeader}>
-          <Text style={styles.modalTitle}>{zhCN.chat.toolPrompts}</Text>
-          <IconButton label={zhCN.common.close} icon={X} onPress={onClose} />
-        </View>
-        <ScrollView
-          style={{ maxHeight: Math.max(140, listMaxHeight - 56) }}
-          contentContainerStyle={styles.modalListContent}
-          keyboardShouldPersistTaps="handled"
-          nestedScrollEnabled
-        >
-          {prompts.length === 0 ? (
-            <View style={styles.pickerEmpty}>
-              <Text style={styles.permissionOptionName}>{zhCN.chat.toolPromptEmptyTitle}</Text>
-              <Text style={styles.permissionOptionDescription}>{zhCN.chat.toolPromptEmptyBody}</Text>
-            </View>
-          ) : prompts.map(prompt => (
-            <Pressable
-              key={prompt.id}
-              accessibilityRole="button"
-              accessibilityLabel={prompt.title}
-              onPress={() => onPick(prompt)}
-              style={({ pressed }) => [styles.permissionOption, pressed && styles.plusMenuOptionPressed]}
-            >
-              <View style={styles.permissionOptionCopy}>
-                <Text style={styles.permissionOptionName}>{prompt.title}</Text>
-                <Text style={styles.permissionOptionDescription} numberOfLines={2}>{prompt.text}</Text>
-              </View>
-              <ChevronRight size={16} color={colors.muted} />
-            </Pressable>
-          ))}
-        </ScrollView>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={zhCN.chat.toolPromptEdit}
-          onPress={onManage}
-          style={({ pressed }) => [styles.effortRow, pressed && styles.plusMenuOptionPressed]}
-        >
-          <Text style={styles.effortRowLabel}>{zhCN.chat.toolPromptEdit}</Text>
-          <View style={styles.plusMenuOptionValue}>
-            <ChevronRight size={16} color={colors.muted} />
-          </View>
-        </Pressable>
-      </ModalSurface>
-    </Modal>
-  )
-}
-
-function PromptsManager({ visible, prompts, promptsLoading, onBack, onClose, onAdd, onEdit, onDelete }: {
-  visible: boolean
-  prompts: readonly CustomPrompt[]
-  promptsLoading?: boolean
-  onBack: () => void
-  onClose: () => void
-  onAdd: () => void
-  onEdit: (prompt: CustomPrompt) => void
-  onDelete: (prompt: CustomPrompt) => void
-}) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const listMaxHeight = usePickerListMaxHeight()
-  return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onBack}>
-      <ModalSurface onClose={onClose}>
-        <View style={styles.modalHeader}>
-          <View style={styles.modalHeaderCopy}>
-            <IconButton label={zhCN.common.back} icon={ChevronLeft} onPress={onBack} />
-            <Text style={styles.modalTitle} numberOfLines={1}>{zhCN.chat.toolPromptEdit}</Text>
-          </View>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <IconButton label={zhCN.chat.toolPromptAdd} icon={Plus} tint={colors.primary} onPress={onAdd} disabled={promptsLoading} />
-            <IconButton label={zhCN.common.close} icon={X} onPress={onClose} />
-          </View>
-        </View>
-        <ScrollView
-          style={{ maxHeight: listMaxHeight }}
-          contentContainerStyle={styles.modalListContent}
-          keyboardShouldPersistTaps="handled"
-          nestedScrollEnabled
-        >
-          {prompts.length === 0 ? (
-            <View style={styles.pickerEmpty}>
-              <Text style={styles.permissionOptionName}>{zhCN.chat.toolPromptEmptyTitle}</Text>
-              <Text style={styles.permissionOptionDescription}>{zhCN.chat.toolPromptEmptyBody}</Text>
-            </View>
-          ) : prompts.map(prompt => (
-            <View key={prompt.id} style={[styles.permissionOption, { paddingRight: 4 }]}>
-              <View style={styles.permissionOptionCopy}>
-                <Text style={styles.permissionOptionName}>{prompt.title}</Text>
-                <Text style={styles.permissionOptionDescription} numberOfLines={2}>{prompt.text}</Text>
-              </View>
-              <IconButton label={zhCN.chat.toolPromptEditTitle(prompt.title)} icon={Pencil} onPress={() => onEdit(prompt)} dense disabled={promptsLoading} />
-              <IconButton label={zhCN.common.delete} icon={Trash2} onPress={() => onDelete(prompt)} dense disabled={promptsLoading} />
-            </View>
-          ))}
-        </ScrollView>
-      </ModalSurface>
-    </Modal>
-  )
-}
-
-function PromptEditor({ visible, prompt, promptsLoading, onBack, onClose, onSave }: {
-  visible: boolean
-  prompt?: CustomPrompt
-  promptsLoading?: boolean
-  onBack: () => void
-  onClose: () => void
-  onSave: (title: string, text: string) => void
-}) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const listMaxHeight = usePickerListMaxHeight()
-  const [title, setTitle] = useState('')
-  const [text, setText] = useState('')
-  useEffect(() => {
-    if (!visible) return
-    setTitle(prompt?.title ?? '')
-    setText(prompt?.text ?? '')
-  }, [visible, prompt?.id])
-  const canSave = title.trim().length > 0 && text.trim().length > 0 && !promptsLoading
-  return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onBack}>
-      <ModalSurface onClose={onClose}>
-        <View style={styles.modalHeader}>
-          <View style={styles.modalHeaderCopy}>
-            <IconButton label={zhCN.common.back} icon={ChevronLeft} onPress={onBack} />
-            <Text style={styles.modalTitle} numberOfLines={1}>
-              {prompt === undefined ? zhCN.chat.toolPromptAdd : zhCN.chat.toolPromptEditTitle(prompt.title)}
-            </Text>
-          </View>
-          <IconButton label={zhCN.common.close} icon={X} onPress={onClose} />
-        </View>
-        <ScrollView style={{ maxHeight: listMaxHeight }} keyboardShouldPersistTaps="handled">
-          <Text style={styles.promptInputLabel}>{zhCN.chat.toolPromptTitlePlaceholder}</Text>
-          <TextInput
-            accessibilityLabel={zhCN.chat.toolPromptTitlePlaceholder}
-            placeholder={zhCN.chat.toolPromptTitlePlaceholder}
-            placeholderTextColor={colors.muted}
-            value={title}
-            onChangeText={setTitle}
-            style={styles.promptInput}
-          />
-          <Text style={[styles.promptInputLabel, { marginTop: 12 }]}>{zhCN.chat.toolPromptTextPlaceholder}</Text>
-          <TextInput
-            accessibilityLabel={zhCN.chat.toolPromptTextPlaceholder}
-            placeholder={zhCN.chat.toolPromptTextPlaceholder}
-            placeholderTextColor={colors.muted}
-            value={text}
-            onChangeText={setText}
-            multiline
-            style={[styles.promptInput, styles.promptTextArea]}
-          />
-        </ScrollView>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={zhCN.chat.toolPromptSave}
-          disabled={!canSave}
-          onPress={() => onSave(title, text)}
-          style={({ pressed }) => [styles.effortRow, { justifyContent: 'center', backgroundColor: canSave ? colors.primary : colors.surface, marginTop: 12 }, pressed && canSave && styles.plusMenuOptionPressed]}
-        >
-          <Check size={16} color={canSave ? colors.surface : colors.disabled} />
-          <Text style={[styles.effortRowLabel, { color: canSave ? colors.surface : colors.disabled, marginLeft: 6 }]}>{zhCN.chat.toolPromptSave}</Text>
-        </Pressable>
-      </ModalSurface>
-    </Modal>
-  )
-}
-
-function ModelPicker({ visible, models, onClose, onPick }: {
-  visible: boolean
-  models?: import('../types').SessionModels
-  onClose: () => void
-  onPick: (group: ModelProviderGroup, model: ModelCatalogModel, reasoningEffort?: string) => void
-}) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const listMaxHeight = usePickerListMaxHeight()
-  const [effortView, setEffortView] = useState(false)
-  useEffect(() => {
-    if (!visible) setEffortView(false)
-  }, [visible])
-  if (models === undefined) return null
-  const currentGroup = models.groups.find(group => group.id === models.current.provider)
-  const currentModel = currentGroup?.models.find(model => model.id === models.current.model)
-  const efforts = currentModel?.reasoning?.efforts ?? []
-  const activeEffortId = models.current.reasoningEffort ?? currentModel?.reasoning?.defaultEffort
-  const activeEffort = efforts.find(effort => effort.id === activeEffortId)
-  const showEffortRow = !effortView && efforts.length > 0
-  return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <ModalSurface onClose={onClose}>
-          <View style={styles.modalHeader}>
-            <View style={styles.modalHeaderCopy}>
-              {effortView && (
-                <IconButton label={zhCN.common.back} icon={ChevronLeft} onPress={() => setEffortView(false)} />
-              )}
-              <Text style={styles.modalTitle} numberOfLines={1}>
-                {effortView ? zhCN.chat.reasoningEffort : zhCN.chat.selectModel}
-              </Text>
-            </View>
-            <IconButton label={zhCN.common.close} icon={X} onPress={onClose} />
-          </View>
-          <ScrollView
-            style={{ maxHeight: showEffortRow ? Math.max(140, listMaxHeight - 56) : listMaxHeight }}
-            contentContainerStyle={styles.modalListContent}
-            keyboardShouldPersistTaps="handled"
-            nestedScrollEnabled
-          >
-            {!effortView ? (
-              <>
-                {models.groups.map(group => (
-                  <View key={group.id} style={styles.modelGroupBlock}>
-                    <Text style={styles.modelGroupTitle}>{group.name}</Text>
-                    {group.models.map(model => {
-                      const current = models.current.provider === group.id && models.current.model === model.id
-                      return (
-                        <Pressable
-                          key={model.id}
-                          accessibilityRole="button"
-                          accessibilityState={{ selected: current }}
-                          onPress={() => {
-                            if (current) onPick(group, model, models.current.reasoningEffort)
-                            else onPick(group, model)
-                          }}
-                          style={[styles.modelOption, current && styles.modelOptionCurrent]}
-                        >
-                          <View style={styles.modelOptionCopy}>
-                            <Text style={styles.modelOptionName} numberOfLines={1}>{model.name}</Text>
-                          </View>
-                          {current && <Check size={16} color={colors.primary} />}
-                        </Pressable>
-                      )
-                    })}
-                  </View>
-                ))}
-                {models.failures.length > 0 && (
-                  <Text style={styles.modelFailures}>{models.failures.map(failure => failure.message).join('; ')}</Text>
-                )}
-              </>
-            ) : (
-              <>
-                {efforts.map(effort => {
-                  const current = activeEffortId === effort.id
-                  return (
-                    <Pressable
-                      key={effort.id}
-                      accessibilityRole="button"
-                      accessibilityState={{ selected: current }}
-                      accessibilityLabel={zhCN.chat.reasoningEffortLabel(effort.name)}
-                      onPress={() => {
-                        if (currentGroup !== undefined && currentModel !== undefined) {
-                          onPick(currentGroup, currentModel, effort.id)
-                        }
-                      }}
-                      style={[styles.modelOption, current && styles.modelOptionCurrent]}
-                    >
-                      <View style={styles.modelOptionCopy}>
-                        <Text style={styles.modelOptionName} numberOfLines={1}>{effort.name}</Text>
-                      </View>
-                      {current && <Check size={16} color={colors.primary} />}
-                    </Pressable>
-                  )
-                })}
-              </>
-            )}
-          </ScrollView>
-          {showEffortRow && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={zhCN.chat.reasoningEffort}
-              onPress={() => setEffortView(true)}
-              style={({ pressed }) => [styles.effortRow, pressed && styles.plusMenuOptionPressed]}
-            >
-              <Text style={styles.effortRowLabel}>{zhCN.chat.reasoningEffort}</Text>
-              <View style={styles.plusMenuOptionValue}>
-                <Text style={styles.effortRowValue} numberOfLines={1}>{activeEffort?.name ?? zhCN.chat.reasoningEffortDefault}</Text>
-                <ChevronRight size={16} color={colors.muted} />
-              </View>
-            </Pressable>
+      <Modal
+        visible={previewImageUri !== undefined}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setPreviewImageUri(undefined)}
+        statusBarTranslucent
+      >
+        <View style={styles.lightboxBackdrop}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setPreviewImageUri(undefined)} />
+          {previewImageUri !== undefined && (
+            <Image
+              source={{ uri: previewImageUri }}
+              style={styles.lightboxImage}
+              resizeMode="contain"
+            />
           )}
-      </ModalSurface>
-    </Modal>
-  )
-}
-
-/**
- * Keep the dismiss target behind the sheet instead of nesting Pressables.
- * Android's responder negotiation can otherwise let the backdrop consume a
- * child press, which makes every option in a transparent modal look inert.
- */
-export function ModalSurface({ onClose, children }: { onClose: () => void; children: ReactNode }) {
-  const styles = useThemedStyles(createStyles)
-  return (
-    <View style={styles.modalBackdrop} pointerEvents="box-none">
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={zhCN.common.close}
-        onPress={onClose}
-        pointerEvents="box-only"
-        style={StyleSheet.absoluteFill}
+          <Pressable
+            style={styles.lightboxClose}
+            onPress={() => setPreviewImageUri(undefined)}
+            accessibilityRole="button"
+            accessibilityLabel={zhCN.common.close}
+            hitSlop={12}
+          >
+            <X size={24} color="#ffffff" />
+          </Pressable>
+        </View>
+      </Modal>
+      <AutomationTasksModal
+        visible={automationTasksOpen}
+        onClose={() => setAutomationTasksOpen(false)}
+        onOpenSession={async targetSession => {
+          setAutomationTasksOpen(false)
+          await openSession(targetSession)
+        }}
+        onNewTask={async () => {
+          setAutomationTasksOpen(false)
+          await createSession(currentWorkspace?.workspaceId)
+        }}
       />
-      <View style={styles.modalSheet} pointerEvents="box-none">{children}</View>
-    </View>
+    </KeyboardInset></MarkdownLinkProvider></ChatImageProvider>
   )
-}
-
-/** Keep the picker sheet within ~70% of the screen while letting long catalogs scroll. */
-export function usePickerListMaxHeight(): number {
-  const { height } = useWindowDimensions()
-  return Math.max(180, Math.round(height * 0.7) - 96)
 }
 
 interface WorkspaceFileRef {
@@ -1718,16 +2184,6 @@ async function loadWorkspaceFileRefs(sessionId: string): Promise<WorkspaceFileRe
   return refs
 }
 
-
-
-function relativeTime(timestamp: number): string {
-  const delta = Math.max(0, Date.now() - timestamp)
-  if (delta < 60_000) return zhCN.time.justNow
-  if (delta < 3_600_000) return zhCN.time.minutesAgo(Math.floor(delta / 60_000))
-  if (delta < 86_400_000) return zhCN.time.hoursAgo(Math.floor(delta / 3_600_000))
-  return new Date(timestamp).toLocaleDateString(zhCN.time.locale)
-}
-
 /** Resolve image dimensions for files that arrive without picker metadata (document picker). */
 function imageSize(uri: string): Promise<{ width: number; height: number }> {
   return new Promise((resolve, reject) => {
@@ -1735,692 +2191,9 @@ function imageSize(uri: string): Promise<{ width: number; height: number }> {
   })
 }
 
-/** Official built-in mode copy, mirroring the DSH client "ui-agent-preset" locales. */
-function builtinPresetName(id: string): string | undefined {
-  switch (id) {
-    case 'standard': return zhCN.chat.presetStandardName
-    case 'ptc': return zhCN.chat.presetPtcName
-    case 'minimal': return zhCN.chat.presetMinimalName
-    case 'cordis': return zhCN.chat.presetCordisName
-    default: return undefined
-  }
-}
+export { ModalSurface,usePickerListMaxHeight } from './chat/modal'
 
-function builtinPresetDescription(id: string): string | undefined {
-  switch (id) {
-    case 'standard': return zhCN.chat.presetStandardDescription
-    case 'ptc': return zhCN.chat.presetPtcDescription
-    case 'minimal': return zhCN.chat.presetMinimalDescription
-    case 'cordis': return zhCN.chat.presetCordisDescription
-    default: return undefined
-  }
-}
-
-/** Host roster name, with official Chinese copy for the built-in presets. */
-function agentPresetName(option: AgentPresetOption): string {
-  return builtinPresetName(option.id) ?? option.name ?? option.id
-}
-
-function agentPresetDescription(option: AgentPresetOption): string | undefined {
-  return builtinPresetDescription(option.id) ?? option.description
-}
-
-/** Official Chinese copy for the permission presets (DSH "ui-permission-presets"). */
-function permissionDisplayName(value: string, fallback?: string): string {
-  switch (value) {
-    case 'read-only': return zhCN.chat.permissionReadOnly
-    case 'workspace-write': return zhCN.chat.permissionWorkspaceWrite
-    case 'danger-full-access': return zhCN.chat.permissionFullAccess
-    default: return fallback ?? value
-  }
-}
-
-function permissionDisplayDescription(value: string, fallback?: string): string | undefined {
-  switch (value) {
-    case 'read-only': return zhCN.chat.permissionReadOnlyDescription
-    case 'workspace-write': return zhCN.chat.permissionWorkspaceWriteDescription
-    case 'danger-full-access': return zhCN.chat.permissionFullAccessDescription
-    default: return fallback
-  }
-}
-
-function sessionTitle(session: RemoteSession): string {
-  const title = resolveSessionDisplayTitle(session)
-  if (title !== undefined) return title
-  if (session.blank && session.parentSessionId === undefined) return zhCN.sessions.untitled
-  return session.parentSessionId === undefined ? zhCN.sessions.untitled : zhCN.sessions.child
-}
-
-/** ui-chat has two independent folds: activity ranges, then a normally ended whole Turn. */
-const ChatProcessGroup = memo(function ChatProcessGroup({ items, foldAllowed, busyAction, onApproval, onQuestion }: {
-  items: ChatItem[]
-  foldAllowed: boolean
-  busyAction?: string
-  onApproval: (itemId: string, outcome: 'allowed-once' | 'rejected') => Promise<void>
-  onQuestion: (itemId: string, selected: Record<string, string[]>) => Promise<void>
-}) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const [open, setOpen] = useState(false)
-  const backend = useAppStore(state => state.selectedSession?.backend)
-  const last = items.at(-1)
-  const codexClosed = backend === 'codex' && !items.some(isActiveChatItem)
-    && last?.kind === 'message' && last.role === 'assistant'
-  const end = items.find(item => item.turnEnd !== undefined)?.turnEnd
-    ?? (codexClosed ? { reason: 'completed' as const, time: 0 } : undefined)
-  const pending = items.some(item => (item.kind === 'approval' || item.kind === 'question') && item.outcome === undefined)
-  const canFold = end?.reason === 'completed' && foldAllowed && !pending
-  const answer = end?.reason === 'completed' && last?.kind === 'message' && last.role === 'assistant'
-    && (hasVisibleMessageText(last.text) || (last.images?.length ?? 0) > 0) ? last : undefined
-  const process: ChatItem[] = answer === undefined ? items : [
-    ...items.slice(0, -1),
-    ...(hasVisibleMessageText(answer.reasoning ?? '') ? [{ ...answer, text: '', images: undefined }] : []),
-  ]
-  const segments = useMemo(() => processSegments(process), [items, answer])
-  const expanded = !canFold || open
-  const label = end?.reason === 'stopped' ? zhCN.chatProcess.stopped
-    : end?.reason === 'failed' ? zhCN.chat.failed : zhCN.chat.completed
-  return <View style={styles.processGroup}>
-    {end !== undefined && <Pressable accessibilityRole="button" accessibilityLabel={label}
-      accessibilityState={{ expanded, disabled: !canFold || process.length === 0 }}
-      disabled={!canFold || process.length === 0} onPress={() => setOpen(value => !value)}
-      style={({ pressed }) => [styles.turnProcessHeader, pressed && styles.reasoningHeaderPressed]}>
-      <Text style={styles.turnProcessLabel}>{label}</Text>
-      {canFold && process.length > 0 && (expanded ? <ChevronUp size={17} color={colors.muted} /> : <ChevronDown size={17} color={colors.muted} />)}
-    </Pressable>}
-    {expanded && segments.map((segment, index) => segment.kind === 'response'
-      ? <MessageBubble key={segment.key} item={segment.item} compact />
-      : <ChatActivityGroup key={segment.key} items={segment.items} closed={end !== undefined || index < segments.length - 1}
-          busyAction={busyAction} onApproval={onApproval} onQuestion={onQuestion} />)}
-    {answer !== undefined && <MessageBubble item={{ ...answer, reasoning: undefined }} compact />}
-  </View>
-})
-
-const ChatActivityGroup = memo(function ChatActivityGroup({ items, closed, busyAction, onApproval, onQuestion }: {
-  items: ChatItem[]
-  closed: boolean
-  busyAction?: string
-  onApproval: (itemId: string, outcome: 'allowed-once' | 'rejected') => Promise<void>
-  onQuestion: (itemId: string, selected: Record<string, string[]>) => Promise<void>
-}) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const { height } = useWindowDimensions()
-  const [open, setOpen] = useState(false)
-  const body = useRef<ScrollView>(null)
-  const pending = items.some(item => (item.kind === 'approval' || item.kind === 'question') && item.outcome === undefined)
-  const expanded = pending || open
-  const tools = items.filter((item): item is ToolActivity => item.kind === 'tool')
-  const activeTool = closed ? undefined : tools.findLast(item => item.state === 'running')
-  const runningReasoning = closed ? undefined : items.findLast(item => item.kind === 'message' && item.streamingPhase === 'reasoning')
-  const running = activeTool !== undefined || runningReasoning !== undefined
-  const counts = new Map<ProcessActivity, number>()
-  for (const tool of tools) counts.set(toolActivity(tool), (counts.get(toolActivity(tool)) ?? 0) + 1)
-  const ranked = [...counts].sort((a, b) => b[1] - a[1]).map(([kind]) => kind)
-  const labels = zhCN.chatProcess.processActivity
-  const label = pending ? labels.questions.running
-    : running ? labels[activeTool === undefined ? 'thinking' : toolActivity(activeTool)].running
-      : completedProcessTitle(ranked)
-  const detail = activeTool !== undefined ? processDetail(activeTool)
-    : runningReasoning && runningReasoning.kind === 'message' ? compactActivityText(runningReasoning.reasoning)?.slice(-160) : undefined
-  return <View style={styles.processGroup}>
-    <Pressable accessibilityRole="button" accessibilityLabel={detail === undefined ? label : `${label} · ${detail}`}
-      accessibilityState={{ expanded, disabled: pending }} disabled={pending}
-      onPress={() => setOpen(value => !value)}
-      style={({ pressed }) => [styles.processHeader, pressed && styles.reasoningHeaderPressed]}>
-      {expanded ? <ChevronUp size={17} color={colors.muted} /> : <ChevronDown size={17} color={colors.muted} />}
-      <Text style={styles.processLabel} numberOfLines={1}>{label}{detail === undefined ? '' : ` · ${detail}`}</Text>
-    </Pressable>
-    {expanded && <ScrollView ref={body} style={{ maxHeight: Math.min(400, height / 2) }} nestedScrollEnabled
-      keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
-      onLayout={() => { if (running) body.current?.scrollToEnd({ animated: false }) }}
-      contentContainerStyle={styles.processBody}>
-      {items.map(item => item.kind === 'message' && item.role === 'assistant' && !hasVisibleMessageText(item.text)
-        ? <View key={item.id} style={styles.activityReasoning}><NativeMarkdown text={item.reasoning ?? ''} /></View>
-        : <ChatItemView key={item.id} item={item} compact={false} busyAction={busyAction} onApproval={onApproval} onQuestion={onQuestion} />)}
-    </ScrollView>}
-  </View>
-})
-
-const ChatItemView = memo(function ChatItemView({ item, busyAction, compact, onApproval, onQuestion }: {
-  item: ChatItem
-  busyAction?: string
-  compact: boolean
-  onApproval: (itemId: string, outcome: 'allowed-once' | 'rejected') => Promise<void>
-  onQuestion: (itemId: string, selected: Record<string, string[]>) => Promise<void>
-}) {
-  if (item.kind === 'approval') return <ApprovalCard item={item} busy={busyAction === `approval:${item.id}`} onRespond={onApproval} />
-  if (item.kind === 'question') return <QuestionCard item={item} busy={busyAction === `question:${item.id}`} onRespond={onQuestion} />
-  if (item.kind === 'tool') return <ToolRow item={item} compact={compact} />
-  if (!compact && item.role === 'assistant'
-    && !hasVisibleMessageText(item.text)
-    && hasVisibleMessageText(item.reasoning ?? '')) return <ReasoningDisclosure item={item} />
-  return <MessageBubble item={item} compact={compact} />
-})
-
-function MessageBubble({ item, compact }: { item: ChatMessage; compact: boolean }) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const user = item.role === 'user'
-  const remote = item.role === 'assistant'
-  const showReasoning = !compact && remote && hasVisibleMessageText(item.reasoning ?? '')
-  const showText = hasVisibleMessageText(item.text)
-  const showImages = item.images !== undefined && item.images.length > 0
-  const showStreaming = item.streaming === true && item.streamingPhase !== 'reasoning'
-
-  // Harness renders assistant prose directly on the conversation canvas.
-  if (remote) {
-    return (
-      <View style={styles.assistantBlock}>
-        {showReasoning && <ReasoningDisclosure item={item} />}
-        {showImages && <ChatImages images={item.images!} />}
-        {showText && (
-          <View style={styles.assistantText}>
-            <NativeMarkdown text={item.text} />
-          </View>
-        )}
-        {showStreaming && (
-          <View style={styles.assistantText}>
-            <StreamingCursor />
-          </View>
-        )}
-        {!item.streaming && showText && <MessageActions item={item} />}
-      </View>
-    )
-  }
-
-  if (user) return <View style={styles.userBlock}>
-    <View style={styles.userBubble}>
-      {showImages && <ChatImages images={item.images!} alignEnd />}
-      {showText && <NativeMarkdown text={item.text} />}
-    </View>
-    <MessageActions item={item} />
-  </View>
-
-  return (
-    <View style={[styles.messageRow, user && styles.messageRowUser]}>
-      <View style={[styles.avatar, user ? styles.avatarUser : styles.avatarAssistant]}>
-        {user ? (
-          <User size={16} color={colors.white} />
-        ) : (
-          <Bot size={17} color={colors.primary} />
-        )}
-      </View>
-      <View style={[styles.messageBody, user && styles.messageBodyUser]}>
-        <Text style={styles.messageLabel}>{user ? zhCN.chat.you : zhCN.chat.system}</Text>
-        {showImages && <ChatImages images={item.images!} alignEnd={user} />}
-        {showText && <NativeMarkdown text={item.text} />}
-        {showStreaming && <StreamingCursor />}
-      </View>
-    </View>
-  )
-}
-
-function ReasoningDisclosure({ item }: { item: ChatMessage }) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const [expanded, setExpanded] = useState(false)
-  const active = item.streamingPhase === 'reasoning'
-  const label = active ? zhCN.chat.reasoningActive : zhCN.chat.reasoning
-  const preview = compactActivityText(item.reasoning) ?? ''
-  const actionLabel = expanded ? zhCN.chat.reasoningCollapse : zhCN.chat.reasoningExpand
-  return (
-    <View style={styles.reasoningCard}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`${actionLabel}。${preview}`}
-        accessibilityState={{ expanded }}
-        onPress={() => setExpanded(value => !value)}
-        style={({ pressed }) => [styles.reasoningHeader, pressed && styles.reasoningHeaderPressed]}
-      >
-        <Sparkles size={16} color={active ? colors.accent : colors.muted} />
-        <Text style={[styles.reasoningLabel, active && styles.reasoningLabelActive]}>{label}</Text>
-        <Text style={styles.activitySeparator}>·</Text>
-        <Text style={styles.reasoningPreview} numberOfLines={1}>{preview}</Text>
-        {expanded
-          ? <ChevronDown size={17} color={colors.muted} />
-          : <ChevronRight size={17} color={colors.muted} />}
-      </Pressable>
-      {expanded && <View style={styles.reasoningBody}><NativeMarkdown text={item.reasoning ?? ''} /></View>}
-    </View>
-  )
-}
-
-function ToolRow({ item, compact }: { item: ToolActivity; compact: boolean }) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const [expanded, setExpanded] = useState(false)
-  const stateText = item.state === 'running' ? zhCN.status.running : item.state === 'failed' ? zhCN.chat.failed : zhCN.chat.completed
-  const detail = processDetail(item)
-  const name = toolDisplayName(item)
-  const hasDetail = !compact && (item.callDetail !== undefined || item.resultDetail !== undefined)
-  return (
-    <View style={[styles.toolCard, expanded && styles.toolCardExpanded]}>
-      <Pressable
-        accessibilityRole={hasDetail ? 'button' : undefined}
-        accessibilityLabel={hasDetail ? (expanded ? zhCN.chat.toolCollapse(name) : zhCN.chat.toolExpand(name)) : undefined}
-        accessibilityState={hasDetail ? { expanded } : undefined}
-        disabled={!hasDetail}
-        onPress={() => setExpanded(value => !value)}
-        style={({ pressed }) => [styles.toolRow, pressed && hasDetail && styles.toolRowPressed]}
-      >
-        <View style={styles.toolIcon}>{/command|bash|shell|命令|终端/i.test(item.toolName)
-          ? <Terminal size={16} color={colors.muted} /> : <Code2 size={16} color={colors.muted} />}</View>
-        <View style={styles.toolCopy}>
-          <Text style={styles.toolName} numberOfLines={1}>{name}</Text>
-          {detail !== undefined && <Text style={styles.activitySeparator}>·</Text>}
-          {detail !== undefined && <Text style={styles.toolSummary} numberOfLines={1}>{detail}</Text>}
-        </View>
-        {item.state === 'failed' && <Text style={styles.toolFailed}>{stateText}</Text>}
-        {hasDetail && (expanded
-          ? <ChevronDown size={17} color={colors.muted} />
-          : <ChevronRight size={17} color={colors.muted} />)}
-      </Pressable>
-      {item.images !== undefined && item.images.length > 0 && <ChatImages images={item.images} tool />}
-      {expanded && hasDetail && (
-        <View style={styles.toolDetails}>
-          {item.callDetail !== undefined && <ToolDetailView label={zhCN.chat.toolCall} detail={item.callDetail} />}
-          {item.resultDetail !== undefined && <ToolDetailView label={zhCN.chat.toolResult} detail={item.resultDetail} />}
-        </View>
-      )}
-    </View>
-  )
-}
-
-function ChatImages({ images, alignEnd = false, tool = false }: { images: ChatImage[]; alignEnd?: boolean; tool?: boolean }) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  return (
-    <View style={[styles.messageImages, alignEnd && styles.messageImagesUser, tool && styles.toolImages]}>
-      {images.map((image, index) => image.uri !== undefined
-        ? <Image key={`${image.uri}:${index}`} source={{ uri: image.uri }} style={styles.messageImage} resizeMode="cover" />
-        : (
-            <View key={`${image.name ?? 'image'}:${index}`} style={styles.messageImagePlaceholder}>
-              <Images size={20} color={colors.primary} />
-              <Text style={styles.messageImageName} numberOfLines={1}>{image.name ?? zhCN.chat.unnamedImage}</Text>
-            </View>
-          ))}
-    </View>
-  )
-}
-
-function ToolDetailView({ label, detail }: { label: string; detail: ToolDisplayDetail }) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  return (
-    <View style={styles.toolDetailBlock}>
-      <Text style={styles.toolDetailLabel}>{label}</Text>
-      {detail.format === 'markdown'
-        ? <NativeMarkdown text={detail.text} />
-        : <Text selectable style={styles.toolDetailCode}>{detail.text}</Text>}
-      {detail.truncated && <Text style={styles.toolDetailTruncated}>{zhCN.chat.toolTruncated}</Text>}
-    </View>
-  )
-}
-
-function compactActivityText(value: string | undefined): string | undefined {
-  if (value === undefined) return undefined
-  const compact = value.replace(/\\[nrt]/g, ' ').replace(/\s+/g, ' ').trim()
-  return compact.length === 0 ? undefined : compact
-}
-
-function ApprovalCard({ item, busy, onRespond }: {
-  item: ApprovalActivity
-  busy: boolean
-  onRespond: (itemId: string, outcome: 'allowed-once' | 'rejected') => Promise<void>
-}) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  if (item.outcome !== undefined) {
-    const denied = item.outcome === 'rejected' || item.outcome === 'cancelled' || item.outcome === 'unavailable'
-    const handledElsewhere = item.outcome === 'unavailable'
-    return (
-      <View style={styles.permissionResolved}>
-        {denied && !handledElsewhere ? <X size={18} color={colors.danger} /> : <Check size={18} color={colors.success} />}
-        <Text style={styles.permissionResolvedText}>{handledElsewhere ? zhCN.chat.approvalHandled : denied ? zhCN.chat.denied : zhCN.chat.allowedOnce}</Text>
-      </View>
-    )
-  }
-  return (
-    <View style={styles.permissionCard} accessibilityRole="alert">
-      <View style={styles.permissionHeader}>
-        <View style={styles.permissionIcon}><ShieldAlert size={20} color={colors.warning} /></View>
-        <View style={styles.permissionHeaderCopy}>
-          <Text style={styles.permissionTitle}>{zhCN.chat.permissionTitle}</Text>
-          <Text style={styles.permissionKind}>{zhCN.chat.hostOperation(item.toolName)}</Text>
-        </View>
-      </View>
-      {item.reason !== undefined && (
-        <View style={styles.permissionDetail}>
-          <Text selectable style={styles.permissionText}>{item.reason}</Text>
-        </View>
-      )}
-      <Text style={styles.permissionScope}>{zhCN.chat.permissionScope}</Text>
-      <View style={styles.permissionActions}>
-        <Button label={zhCN.chat.allowOnce} onPress={() => void onRespond(item.id, 'allowed-once')} loading={busy} />
-        <Button label={zhCN.chat.deny} variant="quiet" onPress={() => void onRespond(item.id, 'rejected')} disabled={busy} />
-      </View>
-    </View>
-  )
-}
-
-function QuestionCard({ item, busy, onRespond }: {
-  item: QuestionActivity
-  busy: boolean
-  onRespond: (itemId: string, selected: Record<string, string[]>) => Promise<void>
-}) {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const [selected, setSelected] = useState<Record<string, string[]>>({})
-
-  if (item.outcome !== undefined) {
-    return (
-      <View style={styles.permissionResolved}>
-        <Check size={18} color={colors.success} />
-        <Text style={styles.permissionResolvedText}>{item.outcome === 'answered' ? zhCN.chat.answered : zhCN.chat.questionCancelled}</Text>
-      </View>
-    )
-  }
-
-  const toggle = (questionId: string, label: string, multi: boolean) => {
-    setSelected(current => {
-      const values = current[questionId] ?? []
-      const next = multi
-        ? (values.includes(label) ? values.filter(value => value !== label) : [...values, label])
-        : values.includes(label) ? [] : [label]
-      return { ...current, [questionId]: next }
-    })
-  }
-
-  const allAnswered = item.questions.every(question => (selected[question.id] ?? []).length > 0)
-
-  return (
-    <View style={styles.questionCard} accessibilityRole="alert">
-      <View style={styles.permissionHeader}>
-        <View style={styles.permissionIcon}><ShieldAlert size={20} color={colors.accent} /></View>
-        <View style={styles.permissionHeaderCopy}>
-          <Text style={styles.permissionTitle}>{zhCN.chat.questionTitle}</Text>
-          <Text style={styles.permissionKind}>{zhCN.chat.answerToContinue}</Text>
-        </View>
-      </View>
-      {item.questions.map(question => (
-        <View key={question.id} style={styles.questionBlock}>
-          <Text style={styles.questionText}>{question.question}</Text>
-          {question.detail !== undefined && <Text selectable style={styles.questionDetail}>{question.detail}</Text>}
-          {(question.options ?? []).map(option => {
-            const chosen = (selected[question.id] ?? []).includes(option.label)
-            return (
-              <Pressable
-                key={option.label}
-                accessibilityRole="button"
-                accessibilityState={{ selected: chosen }}
-                onPress={() => toggle(question.id, option.label, question.multiSelect === true)}
-                style={[styles.optionRow, chosen && styles.optionChosen]}
-              >
-                <View style={[styles.optionDot, chosen && styles.optionDotChosen]}>{chosen && <Check size={12} color={colors.white} />}</View>
-                <Text style={styles.optionLabel}>{option.label}</Text>
-              </Pressable>
-            )
-          })}
-        </View>
-      ))}
-      <Button label={zhCN.chat.submitAnswer} onPress={() => void onRespond(item.id, selected)} loading={busy} disabled={!allAnswered} />
-    </View>
-  )
-}
-
-function WelcomeMessage() {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  return (
-    <View style={styles.welcome}>
-      <Svg
-        width={76}
-        height={(76 * FISH_LOGO_VIEWBOX.height) / FISH_LOGO_VIEWBOX.width}
-        viewBox={`0 0 ${FISH_LOGO_VIEWBOX.width} ${FISH_LOGO_VIEWBOX.height}`}
-      >
-        <Path d={FISH_LOGO_PATH} fill={colors.ink} />
-      </Svg>
-      <View style={styles.welcomeRow}>
-        <Text style={styles.welcomeSlogan}>{zhCN.chat.welcomeSlogan}</Text>
-        <View style={styles.welcomeBadge}>
-          <Text style={styles.welcomeBadgeText}>{zhCN.chat.welcomeBadge}</Text>
-        </View>
-      </View>
-    </View>
-  )
-}
-
-function StreamingCursor() {
-  const opacity = useRef(new Animated.Value(1)).current
-  const styles = useThemedStyles(createStyles)
-
-  useEffect(() => {
-    const animation = Animated.loop(Animated.sequence([
-      Animated.timing(opacity, { toValue: 0.2, duration: 450, useNativeDriver: true }),
-      Animated.timing(opacity, { toValue: 1, duration: 450, useNativeDriver: true }),
-    ]))
-    animation.start()
-    return () => animation.stop()
-  }, [opacity])
-
-  return <Animated.View style={[styles.streamingCursor, { opacity }]} accessibilityLabel={zhCN.chat.generating} />
-}
-
-function ReplyStatusDots() {
-  const { colors } = useTheme()
-  const styles = useThemedStyles(createStyles)
-  const progress = useRef(new Animated.Value(0)).current
-  const [reduceMotion, setReduceMotion] = useState(false)
-
-  useEffect(() => {
-    let mounted = true
-    void AccessibilityInfo.isReduceMotionEnabled().then(enabled => {
-      if (mounted) setReduceMotion(enabled)
-    })
-    const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduceMotion)
-    return () => {
-      mounted = false
-      subscription.remove()
-    }
-  }, [])
-
-  useEffect(() => {
-    if (reduceMotion) return
-    const animation = Animated.loop(Animated.timing(progress, {
-      toValue: 3,
-      duration: 900,
-      useNativeDriver: true,
-    }))
-    animation.start()
-    return () => animation.stop()
-  }, [progress, reduceMotion])
-
-  return (
-    <View style={styles.replyDots} importantForAccessibility="no-hide-descendants">
-      {[0, 1, 2].map(index => (
-        <Animated.Text
-          key={index}
-          style={[styles.replyDot, { color: colors.accent, opacity: reduceMotion ? 1 : progress.interpolate({
-              inputRange: [index, index + 0.5, index + 1],
-              outputRange: [0.25, 1, 0.25],
-              extrapolate: 'clamp',
-            }) }]}
-        >·</Animated.Text>
-      ))}
-    </View>
-  )
-}
-
-function isActiveChatItem(item: ChatItem): boolean {
-  if (item.turnEnd !== undefined) return false
-  if (item.kind === 'message') return item.streaming === true
-  if (item.kind === 'tool') return item.state === 'running'
-  if (item.kind === 'approval' || item.kind === 'question') return item.outcome === undefined
-  return false
-}
-
-function createStyles(colors: ThemeColors) {
-  return StyleSheet.create({
-  flex: { flex: 1, backgroundColor: colors.background },
-  modelChip: { minWidth: 0, flexShrink: 1, flexDirection: 'row', alignItems: 'center', gap: spacing.xs, paddingHorizontal: spacing.sm, paddingVertical: 6, borderRadius: radius.sm, backgroundColor: colors.surfaceStrong },
-  permissionChip: { minWidth: 0, flexShrink: 1, flexDirection: 'row', alignItems: 'center', gap: spacing.xs, paddingHorizontal: spacing.sm, paddingVertical: 6, borderRadius: radius.sm, backgroundColor: colors.primarySoft },
-  permissionChipDisabled: { opacity: 0.52 },
-  modelChipText: { ...type.smallStrong, color: colors.ink, flexShrink: 1 },
-  olderButton: { alignSelf: 'center', paddingVertical: spacing.xs, paddingHorizontal: spacing.md, marginBottom: spacing.sm },
-  olderText: { ...type.smallStrong, color: colors.primary },
-  modalBackdrop: { flex: 1, backgroundColor: colors.modalBackdrop, justifyContent: 'flex-end' },
-  // Keep the sheet above the full-screen dismiss target on Android. Without an
-  // explicit stacking order, the transparent backdrop can win hit testing on
-  // some RN/Android combinations even though it is rendered first.
-  modalSheet: { zIndex: 1, elevation: 1, maxHeight: '70%', backgroundColor: colors.background, borderTopLeftRadius: radius.lg, borderTopRightRadius: radius.lg, padding: spacing.lg, paddingBottom: spacing.xxl },
-  modalHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm, marginBottom: spacing.md },
-  modalHeaderCopy: { minWidth: 0, flex: 1, flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
-  modalTitle: { ...type.heading, color: colors.ink, flexShrink: 1 },
-  modalListContent: { paddingBottom: spacing.xs },
-  pickerHint: { ...type.caption, color: colors.muted, marginBottom: spacing.sm },
-  pickerEmpty: { paddingVertical: spacing.md, gap: spacing.sm, alignItems: 'flex-start' },
-  modelGroupBlock: { marginBottom: spacing.md },
-  modelGroupTitle: { ...type.caption, color: colors.muted, textTransform: 'uppercase', marginBottom: spacing.xs },
-  modelOption: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, padding: spacing.sm, borderRadius: radius.md, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, marginBottom: spacing.xs },
-  modelOptionCurrent: { borderColor: colors.primary, backgroundColor: colors.primarySoft },
-  modelOptionCopy: { minWidth: 0, flex: 1 },
-  modelOptionName: { ...type.small, color: colors.ink },
-  permissionOption: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, padding: spacing.sm, borderRadius: radius.md, backgroundColor: colors.surface, marginBottom: spacing.xs },
-  permissionOptionCopy: { flex: 1 },
-  permissionOptionName: { ...type.small, color: colors.ink },
-  permissionOptionDescription: { ...type.caption, color: colors.muted, marginTop: 2 },
-  modelFailures: { ...type.caption, color: colors.danger, marginTop: spacing.sm },
-  connectionBanner: { minHeight: 40, paddingHorizontal: spacing.lg, paddingVertical: spacing.xs, backgroundColor: colors.warningSoft, flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
-  connectionDot: { width: 8, height: 8, borderRadius: radius.pill, backgroundColor: colors.warning },
-  connectionBannerText: { ...type.small, color: colors.ink, flex: 1 },
-  list: { flex: 1 },
-  listContent: { paddingHorizontal: spacing.lg, paddingTop: spacing.xl, paddingBottom: spacing.xxl, gap: spacing.xxs },
-  emptyList: { flexGrow: 1, justifyContent: 'center' },
-  messageRow: { flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm, marginVertical: spacing.xs },
-  messageRowUser: { flexDirection: 'row-reverse' },
-  assistantBlock: { alignSelf: 'stretch', gap: spacing.xxs, marginVertical: spacing.xs },
-  assistantText: { paddingHorizontal: 0 },
-  userBlock: { alignSelf: 'flex-end', maxWidth: '88%', marginVertical: spacing.sm },
-  userBubble: { backgroundColor: colors.surfaceStrong, borderRadius: radius.lg, paddingHorizontal: spacing.md, paddingVertical: spacing.xs },
-  avatar: { width: 32, height: 32, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center' },
-  avatarUser: { backgroundColor: colors.primary },
-  avatarAssistant: { backgroundColor: colors.primarySoft },
-  remoteAvatarLogo: { width: 32, height: 32 },
-  messageBody: { flex: 1, maxWidth: '88%' },
-  messageBodyUser: { alignItems: 'flex-end' },
-  messageLabel: { ...type.caption, color: colors.muted, marginBottom: 4 },
-  messageImages: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, marginBottom: spacing.xs },
-  messageImagesUser: { justifyContent: 'flex-end' },
-  toolImages: { marginLeft: 32, marginRight: spacing.xs, marginBottom: spacing.sm },
-  messageImage: { width: 132, height: 104, borderRadius: radius.md, backgroundColor: colors.surfaceStrong },
-  messageImagePlaceholder: { width: 132, minHeight: 76, borderRadius: radius.md, backgroundColor: colors.primarySoft, alignItems: 'center', justifyContent: 'center', padding: spacing.sm, gap: spacing.xs },
-  messageImageName: { ...type.caption, color: colors.primary, maxWidth: '100%' },
-  reasoningCard: { alignSelf: 'stretch', borderRadius: radius.md, overflow: 'hidden' },
-  reasoningHeader: { minHeight: 48, paddingHorizontal: spacing.xs, flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
-  reasoningHeaderPressed: { backgroundColor: colors.surfaceStrong },
-  reasoningLabel: { ...type.smallStrong, color: colors.muted },
-  reasoningLabelActive: { color: colors.accent },
-  reasoningPreview: { ...type.small, color: colors.muted, flex: 1 },
-  activitySeparator: { ...type.small, color: colors.subtle },
-  reasoningBody: { backgroundColor: colors.surface, padding: spacing.sm, marginHorizontal: spacing.xs, marginBottom: spacing.xs, borderRadius: radius.sm },
-  processGroup: { alignSelf: 'stretch' },
-  processHeader: { minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 6, borderRadius: radius.sm },
-  processLabel: { ...type.small, color: colors.muted, flex: 1 },
-  turnProcessHeader: { minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
-  turnProcessLabel: { ...type.small, color: colors.muted },
-  activityReasoning: { paddingVertical: spacing.xs },
-  processBody: { gap: spacing.xxs },
-  streamingCursor: { width: 7, height: 16, backgroundColor: colors.accent, borderRadius: 2, marginTop: 3 },
-  toolCard: { borderRadius: radius.md, overflow: 'hidden' },
-  toolCardExpanded: { backgroundColor: colors.surface },
-  toolRow: { minHeight: 48, paddingHorizontal: spacing.xs, paddingVertical: spacing.xxs, flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
-  toolRowPressed: { backgroundColor: colors.surfaceStrong },
-  toolIcon: { width: 24, height: 24, alignItems: 'center', justifyContent: 'center' },
-  toolCopy: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 6 },
-  toolName: { ...type.small, color: colors.muted, flexShrink: 1 },
-  toolSummary: { ...type.small, color: colors.muted, flex: 1 },
-  toolStateGroup: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
-  toolState: { ...type.caption, color: colors.success },
-  toolFailed: { color: colors.danger },
-  toolDetails: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.separator, padding: spacing.sm, gap: spacing.md },
-  toolDetailBlock: { gap: spacing.xs },
-  toolDetailLabel: { ...type.caption, color: colors.muted },
-  toolDetailCode: { fontFamily: 'monospace', fontSize: 13, lineHeight: 20, color: colors.ink, backgroundColor: colors.surfaceStrong, borderRadius: radius.sm, padding: spacing.sm },
-  toolDetailTruncated: { ...type.caption, color: colors.warning },
-  permissionCard: { borderRadius: radius.lg, backgroundColor: colors.warningSoft, padding: spacing.md, gap: spacing.md, marginVertical: spacing.xs },
-  questionCard: { borderRadius: radius.lg, backgroundColor: colors.accentSoft, padding: spacing.md, gap: spacing.md, marginVertical: spacing.xs },
-  permissionHeader: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
-  permissionIcon: { width: 40, height: 40, borderRadius: radius.md, backgroundColor: colors.background, alignItems: 'center', justifyContent: 'center' },
-  permissionHeaderCopy: { flex: 1 },
-  permissionTitle: { ...type.bodyStrong, color: colors.ink },
-  permissionKind: { ...type.small, color: colors.muted },
-  permissionDetail: { backgroundColor: colors.background, borderRadius: radius.md, padding: spacing.sm },
-  permissionCode: { fontFamily: 'monospace', fontSize: 14, lineHeight: 21, color: colors.ink },
-  permissionText: { ...type.body, color: colors.ink },
-  permissionScope: { ...type.caption, color: colors.muted },
-  permissionActions: { gap: spacing.xs },
-  permissionResolved: { borderRadius: radius.md, backgroundColor: colors.surface, padding: spacing.sm, flexDirection: 'row', gap: spacing.xs, alignItems: 'center', marginVertical: spacing.xs },
-  permissionResolvedText: { ...type.smallStrong, color: colors.ink },
-  questionBlock: { gap: spacing.xs },
-  questionText: { ...type.bodyStrong, color: colors.ink },
-  questionDetail: { ...type.small, color: colors.muted },
-  optionRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, padding: spacing.sm, borderRadius: radius.md, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.background },
-  optionChosen: { borderColor: colors.accent, backgroundColor: colors.accentSoft },
-  optionDot: { width: 20, height: 20, borderRadius: radius.pill, borderWidth: 1.5, borderColor: colors.border, alignItems: 'center', justifyContent: 'center' },
-  optionDotChosen: { borderColor: colors.accent, backgroundColor: colors.accent },
-  optionLabel: { ...type.small, color: colors.ink, flex: 1 },
-  welcome: { alignItems: 'center', paddingHorizontal: spacing.xl },
-  welcomeRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, marginTop: spacing.md },
-  welcomeSlogan: { ...type.heading, color: colors.ink },
-  welcomeBadge: { borderRadius: radius.pill, backgroundColor: colors.surfaceStrong, paddingHorizontal: spacing.sm, paddingVertical: 3, marginTop: 2 },
-  welcomeBadgeText: { fontSize: 11, fontWeight: '600', color: colors.muted },
-  mentionBackdrop: { ...StyleSheet.absoluteFill, backgroundColor: colors.menuDismiss },
-  composerWrap: { backgroundColor: colors.background, paddingHorizontal: spacing.sm, paddingTop: spacing.sm, paddingBottom: spacing.xs },
-
-  replyStatus: { minHeight: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start', gap: spacing.xs, paddingVertical: spacing.sm, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.separator },
-  replyStatusText: { ...type.small, color: colors.accent },
-  replyDots: { flexDirection: 'row', alignItems: 'center', marginLeft: -spacing.xs },
-  replyDot: { ...type.caption, fontSize: 18, lineHeight: 18, fontWeight: '700' },
-  imageTray: { gap: spacing.xs, paddingBottom: spacing.xs },
-  imagePreviewWrap: { width: 72, height: 72 },
-  imagePreview: { width: 72, height: 72, borderRadius: radius.sm, backgroundColor: colors.surfaceStrong },
-  removeImageButton: { position: 'absolute', right: -3, top: -3, width: 24, height: 24, borderRadius: radius.pill, backgroundColor: colors.ink, alignItems: 'center', justifyContent: 'center' },
-  composerCard: { borderWidth: 1, borderColor: colors.border, borderRadius: radius.lg, backgroundColor: colors.background, paddingHorizontal: spacing.xs, paddingTop: spacing.xxs, paddingBottom: spacing.xs, gap: spacing.xxs },
-  composerControls: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs, paddingHorizontal: 2 },
-  composerSpacer: { flex: 1 },
-  // Keep the actual target at the Android 48dp minimum. hitSlop is not
-  // reliable when a control sits inside a clipped/native text-input surface.
-  plusButton: { width: 48, height: 48, borderRadius: radius.pill, backgroundColor: colors.surfaceStrong, alignItems: 'center', justifyContent: 'center' },
-  quickPromptsButton: { minWidth: 48, minHeight: 48, flexShrink: 0, paddingHorizontal: spacing.sm, borderRadius: radius.sm, backgroundColor: colors.surfaceStrong, alignItems: 'center', justifyContent: 'center' },
-  quickPromptsText: { ...type.smallStrong, color: colors.primary },
-  plusPressed: { opacity: 0.7 },
-  plusDisabled: { opacity: 0.52 },
-  plusMenuOption: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, padding: spacing.md, borderRadius: radius.md, backgroundColor: colors.surface, marginBottom: spacing.xs },
-  plusMenuOptionPressed: { backgroundColor: colors.surfaceStrong },
-  plusMenuOptionDisabled: { opacity: 0.5 },
-  plusMenuOptionText: { ...type.body, color: colors.ink, flex: 1 },
-  plusCardRow: { flexDirection: 'row', gap: spacing.sm, marginBottom: spacing.xs },
-  plusCard: { flex: 1, minHeight: 76, alignItems: 'center', justifyContent: 'center', gap: spacing.xs, paddingVertical: spacing.sm, paddingHorizontal: spacing.xxs, borderRadius: radius.md, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
-  plusCardText: { ...type.smallStrong, color: colors.ink },
-  plusMenuOptionValue: { minWidth: 0, flexShrink: 1, flexDirection: 'row', alignItems: 'center', gap: spacing.xxs },
-  plusMenuOptionValueText: { ...type.small, color: colors.muted, flexShrink: 1 },
-  modeLoading: { paddingVertical: spacing.lg, alignItems: 'center' },
-  effortRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm, paddingHorizontal: spacing.sm, paddingVertical: spacing.sm, borderRadius: radius.md, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, marginTop: spacing.xs },
-  effortRowLabel: { ...type.smallStrong, color: colors.ink },
-  effortRowValue: { ...type.small, color: colors.muted, flexShrink: 1 },
-  composerInputWrap: { position: 'relative' },
-
-  composerInput: { ...type.body, color: colors.ink, minHeight: 40, maxHeight: 126, paddingVertical: 8, paddingHorizontal: spacing.sm, textAlignVertical: 'top' },
-
-  sendButton: { width: 38, height: 38, borderRadius: radius.pill, backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center' },
-  sendPressed: { backgroundColor: colors.primaryPressed },
-  stopButton: { width: 38, height: 38, borderRadius: radius.pill, backgroundColor: colors.danger, alignItems: 'center', justifyContent: 'center' },
-  stopPressed: { opacity: 0.78 },
-  sendDisabled: { backgroundColor: colors.disabled },
-  composerHint: { ...type.caption, color: colors.muted, textAlign: 'center', marginTop: 5 },
-  promptInputLabel: { ...type.caption, color: colors.muted, marginBottom: 4, marginTop: 4 },
-  promptInput: { borderRadius: radius.md, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, color: colors.ink, paddingHorizontal: spacing.sm, paddingVertical: 8, ...type.body, minHeight: 40 },
-  promptTextArea: { minHeight: 88, textAlignVertical: 'top' },
-  })
+function visibleMessageVersion(items: ChatItem[]): string {
+  const last = items[items.length - 1]
+  return last === undefined ? '' : JSON.stringify(last)
 }

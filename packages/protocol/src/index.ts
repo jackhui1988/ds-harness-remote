@@ -10,6 +10,8 @@ export const MAX_SECURE_MESSAGE_BYTES = 4 * 1024 * 1024
 export const HARNESS_API_TRANSFER_CHUNK_BYTES = 512 * 1024
 /** Decoded bytes carried by one authenticated Codex domain transfer chunk. */
 export const CODEX_APP_TRANSFER_CHUNK_BYTES = 512 * 1024
+/** Decoded bytes carried by one authenticated Agent ACP domain transfer chunk. */
+export const AGENT_ACP_TRANSFER_CHUNK_BYTES = 512 * 1024
 /**
  * Bounded transfer size for Harness image prompts. The upstream default admits
  * up to 200 MiB of source images; their base64 JSON envelope needs roughly
@@ -17,6 +19,7 @@ export const CODEX_APP_TRANSFER_CHUNK_BYTES = 512 * 1024
  */
 export const MAX_HARNESS_API_TRANSFER_BYTES = 288 * 1024 * 1024
 export const MAX_CODEX_APP_TRANSFER_BYTES = 288 * 1024 * 1024
+export const MAX_AGENT_ACP_TRANSFER_BYTES = 288 * 1024 * 1024
 export const MAX_DEVICE_NAME_LENGTH = 128
 export const MAX_DEVICE_PLATFORM_LENGTH = 64
 export const MAX_DEVICE_VERSION_LENGTH = 64
@@ -58,6 +61,22 @@ export const MIN_REPLAY_WINDOW_MS = 15 * 60_000
 export const MAX_ALPHA_STREAMS_PER_CONNECTION = 16
 /** Generic Agent Client Protocol capability and bounded gateway limits. */
 export const ACP_CAPABILITY = 'agent.acp.v1' as const
+export const ACP_PI_CAPABILITY = 'agent.acp.pi.v1' as const
+export const ACP_WORKSPACE_FILES_CAPABILITY = 'agent.acp.workspace-files.v1' as const
+export const ACP_TERMINAL_CAPABILITY = 'agent.acp.terminal.v1' as const
+export const ACP_ANTIGRAVITY_MODELS_CAPABILITY = 'agent.acp.antigravity.models.v1' as const
+export const ACP_ANTIGRAVITY_MODEL_LOAD_CAPABILITY = 'agent.acp.antigravity.model-load.v1' as const
+export const ACP_OPENCODE_CAPABILITY = 'agent.acp.opencode.v1' as const
+export const ACP_OPENCODE_ARCHIVE_CAPABILITY = 'agent.acp.opencode.archive.v1' as const
+export const ACP_TOOL_CALL_ENDPOINTS = ['workspaceFiles/list', 'workspaceFiles/stat', 'workspaceFiles/read', 'workspaceFiles/readBytes', 'workspaceFiles/readAll',
+  'terminal/environment', 'terminal/shells', 'terminal/list', 'terminal/create', 'terminal/write', 'terminal/resize', 'terminal/rename', 'terminal/close'] as const
+export const ACP_TOOL_STREAM_ENDPOINTS = ['workspaceFiles/changes', 'terminal/follow', 'terminal/retain'] as const
+export interface AcpModelSelection { provider: string; model: string; reasoningEffort?: string }
+export interface AcpSessionModels {
+  current: AcpModelSelection; routable: boolean;
+  groups: Array<{ id: string; name: string; models: Array<{ id: string; name: string; reasoning?: { efforts: Array<{ id: string; name: string }>; defaultEffort?: string } }> }>;
+  failures: Array<{ id: string; name: string; message: string }>;
+}
 export const MAX_ACP_PROMPT_BYTES = 64 * 1024
 export const MAX_ACP_UPDATE_BYTES = 512 * 1024
 
@@ -92,7 +111,12 @@ export const controlFrameTypes = [
 ] as const
 
 export const rpcMethods = [
+  'workspace.upload.open',
+  'workspace.upload.chunk',
+  'workspace.upload.commit',
+  'workspace.upload.abort',
   'harness.transport.describe',
+  'remote.history.configure',
   'harness.api.call',
   'harness.api.transfer.open',
   'harness.api.transfer.chunk',
@@ -121,6 +145,15 @@ export const rpcMethods = [
   'codex.app.transfer.commit',
   'codex.app.transfer.read',
   'codex.app.transfer.close',
+  'agent.acp.call',
+  'agent.acp.respond',
+  'agent.acp.stream.open',
+  'agent.acp.stream.close',
+  'agent.acp.transfer.open',
+  'agent.acp.transfer.chunk',
+  'agent.acp.transfer.commit',
+  'agent.acp.transfer.read',
+  'agent.acp.transfer.close',
   'acp.initialize',
   'acp.session.new',
   'acp.session.load',
@@ -128,6 +161,7 @@ export const rpcMethods = [
   'acp.session.respond_permission',
   'acp.session.cancel',
   'acp.session.set_mode',
+  'plugin.route.call',
 ] as const
 
 export const remoteEvents = [
@@ -137,6 +171,9 @@ export const remoteEvents = [
   'harness.remote.stream.closed',
   'codex.app.frame',
   'codex.app.stream.closed',
+  'agent.acp.frame',
+  'agent.acp.stream.closed',
+  'agent.acp.catalog.changed',
   'acp.session.update',
   'acp.session.request_permission',
   'acp.session.closed',
@@ -373,6 +410,9 @@ export interface TransportSelectedPayload {
   connectionId: string
   targetDeviceId: string
   transport: SelectedTransport
+  /** Relay hostname the client actually used when transport is "turn"
+   *  (best-effort, from ICE stats; absent for other transports). */
+  turnNode?: string
 }
 
 /** Capabilities both ends announce in ``hello`` to negotiate the data plane. */
@@ -392,14 +432,18 @@ export const transportCapabilities = [
  * harness.remote.v3); advertising both is a protocol violation.
  */
 export const harnessCapabilityValues = [
+  'remote.history.compact.v1',
+  'workspace.upload.v1',
   'harness.api.v1',
   'harness.api.transfer.v1',
   'harness.remote.v1',
   'harness.remote.v3',
   'harness.remote.transfer.v1',
+  'harness.remote.stream.transfer.v1',
   'fileviewer.read.v1',
   'codex.appserver.v1',
   'codex.appserver.transfer.v1',
+  'plugin.route.v1',
 ] as const
 
 export type TransportCapability = typeof transportCapabilities[number]
@@ -447,10 +491,10 @@ export interface RpcRequestPayload<TParams = unknown> {
   params: TParams
 }
 
-export type AcpBackend = 'codex' | 'cursor' | (string & {})
+export type AcpBackend = 'codex' | 'cursor' | 'antigravity' | 'pi' | 'opencode' | (string & {})
 export interface AcpInitializeParams { protocolVersion: 1; backend?: AcpBackend }
-export interface AcpInitializeResult { protocolVersion: 1; capability: typeof ACP_CAPABILITY; backend: AcpBackend; capabilities: string[] }
-export interface AcpSessionParams { sessionId?: string; cwd?: string; mode?: string }
+export interface AcpInitializeResult { protocolVersion: 1; capability: typeof ACP_CAPABILITY; backend: AcpBackend; capabilities: string[]; availableBackends?: AcpBackend[] }
+export interface AcpSessionParams { sessionId?: string; cwd?: string; mode?: string; backend?: AcpBackend }
 export interface AcpPromptParams { sessionId: string; prompt: string; images?: Array<{ mimeType: string; data: string }> }
 export interface AcpPermissionResponseParams { sessionId: string; requestId: string; decision: 'allow_once' | 'deny' }
 export interface AcpCancelParams { sessionId: string }
@@ -494,6 +538,17 @@ export interface TransportStats {
   rttMs?: number
   bytesSent?: number
   bytesReceived?: number
+}
+
+/** Local plugin web route call tunneled inside the authenticated business channel. */
+export interface PluginRouteCallParams {
+  route: string
+  body: { endpoint: string; payload?: Record<string, unknown> | null }
+}
+
+export interface PluginRouteCallResult {
+  status: number
+  json: unknown
 }
 
 /** Native Harness API request tunneled inside the authenticated business channel. */
@@ -584,6 +639,8 @@ export interface HarnessRemoteStreamOpenParams {
   streamId: string
   endpoint: string
   payload: unknown
+  /** Opt in only after the Host advertises harness.remote.stream.transfer.v1. */
+  transferFrames?: boolean
 }
 
 export interface HarnessRemoteStreamCloseParams {
@@ -594,6 +651,8 @@ export interface HarnessRemoteFrameData {
   streamId: string
   hasValue: true
   value?: unknown
+  /** Mutually exclusive with value; reads reconstruct the complete original frame. */
+  transfer?: Extract<HarnessApiTransferCommitResult, { kind: 'chunked' }>
 }
 
 export interface HarnessRemoteStreamClosedData {
@@ -606,8 +665,21 @@ export interface HarnessRemoteStreamClosedData {
   }
 }
 
+export interface RemoteWorkspaceTypeDescription {
+  id: string
+  name: string
+  capability: string
+  available: boolean
+}
+
+/** Read-only history delivery preference, scoped to one authenticated connection. */
+export interface RemoteHistoryConfigureParams {
+  compact: boolean
+}
+
 export interface HarnessTransportDescription {
   capabilities: string[]
+  workspaceTypes?: RemoteWorkspaceTypeDescription[]
 }
 
 export type CodexPermissionPreset = 'workspace-write' | 'danger-full-access'
@@ -671,6 +743,76 @@ export type CodexAppTransferCommitResult =
   | { kind: 'chunked'; transferId: string; totalBytes: number; totalChunks: number }
 
 export interface CodexAppTransferReadResult {
+  transferId: string
+  index: number
+  data: string
+}
+
+/** Fixed allowlisted Agent ACP call carried inside Remote. */
+export interface AgentAcpCallParams {
+  method: string
+  params: unknown
+}
+
+export interface AcpSessionArchivedData { backend: 'opencode'; sessionId: string; archived: true }
+
+export interface AgentAcpRespondParams {
+  requestHandle: string
+  decision: 'allow-once' | 'reject-once' | 'cancel'
+  /** Optional structured answer for backend extension methods (ask_question / create_plan). */
+  result?: unknown
+}
+
+export type AcpWorkspaceToolCallEndpoint = 'workspaceFiles/list' | 'workspaceFiles/stat' | 'workspaceFiles/read' | 'workspaceFiles/readBytes' | 'workspaceFiles/readAll'
+  | 'terminal/environment' | 'terminal/shells' | 'terminal/list' | 'terminal/create' | 'terminal/write' | 'terminal/resize' | 'terminal/rename' | 'terminal/close'
+export type AcpWorkspaceToolStreamEndpoint = 'workspaceFiles/changes' | 'terminal/follow' | 'terminal/retain'
+export interface AcpWorkspaceToolParams { sessionId: string; backend: 'cursor' | 'antigravity' | 'pi' | 'opencode'; endpoint: AcpWorkspaceToolCallEndpoint; args: Record<string, unknown> }
+export interface AcpModelParams { sessionId: string; backend: 'cursor' | 'claude' | 'antigravity' | 'pi' | 'opencode' }
+export interface AcpModelSelectionParams extends AcpModelParams { model: string; reasoningEffort?: string }
+export interface AgentAcpStreamOpenParams {
+  streamId: string
+  sessionId: string
+  tool?: { backend: 'cursor' | 'antigravity' | 'pi' | 'opencode'; endpoint: AcpWorkspaceToolStreamEndpoint; args: Record<string, unknown> }
+}
+
+export interface AgentAcpStreamCloseParams {
+  streamId: string
+}
+
+export interface AgentAcpFrameData {
+  streamId: string
+  frame: {
+    method: string
+    params: unknown
+  }
+}
+
+export interface AgentAcpStreamClosedData {
+  streamId: string
+  reason: 'cancelled' | 'completed' | 'failed' | 'peer-disconnected'
+}
+
+export interface AgentAcpTransferOpenParams {
+  transferId: string
+  totalBytes: number
+  totalChunks: number
+}
+
+export interface AgentAcpTransferChunkParams {
+  transferId: string
+  index: number
+  data: string
+}
+
+export interface AgentAcpTransferCommitParams { transferId: string }
+export interface AgentAcpTransferReadParams { transferId: string; index: number }
+export interface AgentAcpTransferCloseParams { transferId: string }
+
+export type AgentAcpTransferCommitResult =
+  | { kind: 'inline'; response: unknown }
+  | { kind: 'chunked'; transferId: string; totalBytes: number; totalChunks: number }
+
+export interface AgentAcpTransferReadResult {
   transferId: string
   index: number
   data: string
@@ -821,6 +963,30 @@ export const helloAckPayloadSchema = z.object({
   webrtcEnabled: z.boolean().optional(),
   webrtcFallbackTimeoutMs: z.number().int().positive().optional(),
 })
+
+export const remoteWorkspaceTypeDescriptionSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  capability: z.string().min(1),
+  available: z.boolean(),
+})
+
+export const harnessTransportDescriptionSchema = z.object({
+  capabilities: z.array(z.string().min(1)).refine(uniqueStrings),
+  workspaceTypes: z.array(remoteWorkspaceTypeDescriptionSchema).optional(),
+})
+
+export function parseRemoteWorkspaceTypes(value: unknown): RemoteWorkspaceTypeDescription[] {
+  if (!Array.isArray(value)) return []
+  const types: RemoteWorkspaceTypeDescription[] = []
+  for (const item of value) {
+    const result = remoteWorkspaceTypeDescriptionSchema.safeParse(item)
+    if (result.success) {
+      types.push(result.data)
+    }
+  }
+  return types
+}
 
 export const connectRequestPayloadSchema = z.object({
   hostDeviceId: z.string().min(1),

@@ -4,10 +4,12 @@ export interface TypertGatewayRequest {
   /** Typert Remote payloads require one plain object under `args`. */
   args: Readonly<Record<string, unknown>>
   signal?: AbortSignal
+  peer?: unknown
+  uplink?: AsyncIterable<unknown>
 }
 
 export type TypertRpcResult =
-  | { ok: true; value?: unknown }
+  | { ok: true; value?: unknown; attachments?: readonly { path: readonly (string | number)[]; bytes: Uint8Array }[] }
   | { ok: false; error: { code: string; message: string; details: Record<string, unknown> } }
 
 /** Legacy carrier open (≤0.1.6): the third argument is the cancellation signal. */
@@ -38,7 +40,7 @@ export interface TypertGatewayWireStreamLike {
   failure(error: unknown): { code: string; message: string; details: Record<string, unknown> }
 }
 
-/** Public Gateway face shared by Harness rc.2 and alpha releases. */
+/** Public Gateway face shared by supported Harness Typert releases. */
 export interface TypertGatewayLike {
   invoke(request: TypertGatewayRequest): Promise<unknown>
   stream?(request: TypertGatewayRequest): Promise<AsyncIterable<unknown>>
@@ -65,9 +67,12 @@ export interface LocalCarrierPeer {
 /** Carrier-level face captured from the alpha Gateway before target switching. */
 export interface LocalTypertGateway extends TypertGatewayLike {
   dispatch(endpoint: string, payload: unknown, signal: AbortSignal): Promise<TypertRpcResult>
-  open(endpoint: string, payload: unknown, signal: AbortSignal): Promise<AsyncIterable<unknown>>
+  open(endpoint: string, payload: unknown, signal: AbortSignal, uplink?: AsyncIterable<unknown>): Promise<AsyncIterable<unknown>>
   failure(error: unknown): { code: string; message: string; details: Record<string, unknown> }
   supportsCarrier: boolean
+  peer?: unknown
+  createPeer?(): LocalTypertGateway
+  dispose?(): Promise<void>
 }
 
 export interface RemoteTypertGatewayTarget {

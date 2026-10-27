@@ -42,6 +42,81 @@ function mapItems(
   return Object.fromEntries(Object.entries(messages).map(([sessionId, items]) => [sessionId, items.map(map)]))
 }
 
+/** One queued prompt as rendered in the queue dock. */
+export interface InboxQueuedItem {
+  /** Host queue item id — the target of `session.updateQueue` actions. */
+  id?: string
+  rpcId?: string
+  preview: string
+}
+
+/**
+ * Queued prompts from the Host `inbox` projection. Only `next-turn` entries are
+ * user-visible queue items; `next-step` is the agent's internal continuation
+ * input (mirrors the official QueueDock, which renders `next-turn` only).
+ */
+export function inboxQueuedItems(inbox: unknown): InboxQueuedItem[] {
+  const record = typeof inbox === 'object' && inbox !== null ? inbox as Record<string, unknown> : {}
+  const rows = Array.isArray(record['next-turn']) ? record['next-turn'] : []
+  const items: InboxQueuedItem[] = []
+  for (const row of rows) {
+    if (typeof row !== 'object' || row === null) { items.push({ preview: '' }); continue }
+    const source = (row as Record<string, unknown>).source
+    const rpcId = typeof source === 'object' && source !== null ? (source as Record<string, unknown>).rpcId : undefined
+    const id = (row as Record<string, unknown>).id
+    const content = (row as Record<string, unknown>).content
+    const preview = Array.isArray(content)
+      ? content.flatMap(block => typeof block === 'object' && block !== null
+        && (block as Record<string, unknown>).type === 'text'
+        && typeof (block as Record<string, unknown>).text === 'string'
+        ? [(block as Record<string, unknown>).text as string] : []).join(' ')
+      : ''
+    items.push({
+      ...(typeof id === 'string' && id.length > 0 ? { id } : {}),
+      ...(typeof rpcId === 'string' && rpcId.length > 0 ? { rpcId } : {}),
+      preview,
+    })
+  }
+  return items
+}
+
+/** Extract queued-prompt rpcIds from the Host `inbox` projection (`next-turn`). */
+export function inboxRpcIds(inbox: unknown): Set<string> {
+  const ids = new Set<string>()
+  for (const item of inboxQueuedItems(inbox)) {
+    if (item.rpcId !== undefined) ids.add(item.rpcId)
+  }
+  return ids
+}
+
+/**
+ * Delivery-state reconciliation against Host truth (no timers, no deletions):
+ * after a fresh history load plus an `inbox` snapshot, an optimistic row whose
+ * prompt is in neither source and that predates the current connection is
+ * judged — `queued` becomes `canceled` (removed remotely / claimed and later
+ * healed by its echo) and `unconfirmed` becomes `failed` (retryable). Rows are
+ * always kept: a late `user/message` echo still replaces them by requestRpcId.
+ */
+export function reconcileDeliveryStates(
+  items: ChatItem[],
+  queuedRpcIds: ReadonlySet<string>,
+  historyRpcIds: ReadonlySet<string>,
+  sentBefore: number,
+): ChatItem[] {
+  return items.map(item => {
+    // `failed` keeps its retry material and `canceled` is terminal (user
+    // removal / authoritative drop) — re-judging either would resurrect a
+    // removed prompt as resendable.
+    if (item.kind !== 'message' || item.sendState === 'failed' || item.sendState === 'canceled') return item
+    if (item.requestRpcId === undefined || item.createdAt >= sentBefore) return item
+    if (historyRpcIds.has(item.requestRpcId) || queuedRpcIds.has(item.requestRpcId)) return item
+    // A row without a local verdict only needs settling when the inbox adopted
+    // it and its echo never landed (lost-echo hole: it would hide forever).
+    if (item.sendState === undefined && item.queuedAdopted !== true) return item
+    return { ...item, sendState: item.sendState === 'unconfirmed' ? 'failed' as const : 'canceled' as const }
+  })
+}
+
 export function mergeHistoryAndLive(history: ChatItem[], live: ChatItem[], throughSeq?: number): ChatItem[] {
   const liveById = new Map(live.map(item => [item.id, item]))
   const historyIds = new Set(history.map(item => item.id))
@@ -56,7 +131,7 @@ export function mergeHistoryAndLive(history: ChatItem[], live: ChatItem[], throu
       const authoritative = liveSeq > historySeq ? cached : item
       return authoritative.kind === 'message' && cached.kind === 'message'
         ? { ...authoritative, ...(authoritative.feedback === undefined && cached.feedback !== undefined ? { feedback: cached.feedback } : {}),
-            ...(authoritative.role === 'user' && cached.images !== undefined ? { images: cached.images } : {}) }
+            ...(authoritative.role === 'user' && authoritative.images === undefined && cached.images !== undefined ? { images: cached.images } : {}) }
         : authoritative
     }),
     ...live.filter(item => {
@@ -82,22 +157,49 @@ export type ChatSection =
   | { kind: 'process'; key: string; turn: string; items: ChatItem[] }
 
 /** Group adjacent activity from one native turn, leaving user rows in place. */
-export function chatSections(items: ChatItem[]): ChatSection[] {
-  const sections: ChatSection[] = []
+export function chatSections(items: ChatItem[], previous?: readonly ChatSection[]): ChatSection[] {
+  // Two phases on purpose: build fresh buffers first, then hand back the old
+  // object per key when nothing about it moved. Pushing into `sections.at(-1)`
+  // while reusing a previous section would mutate the array the previous
+  // render still holds, which is exactly the corruption this cache must avoid.
+  const drafts: ChatSection[] = []
   for (const item of items) {
     const turn = item.kind === 'message' && item.role === 'user'
       ? undefined
       : item.turn ?? (item.kind === 'message' ? item.replyGroup : undefined)
-    const previous = sections.at(-1)
-    if (turn !== undefined && previous?.kind === 'process' && previous.turn === turn) {
-      previous.items.push(item)
+    const last = drafts.at(-1)
+    if (turn !== undefined && last?.kind === 'process' && last.turn === turn) {
+      last.items.push(item)
     } else if (turn !== undefined) {
-      sections.push({ kind: 'process', key: `process:${turn}:${item.id}`, turn, items: [item] })
+      drafts.push({ kind: 'process', key: `process:${turn}:${item.id}`, turn, items: [item] })
     } else {
-      sections.push({ kind: 'item', key: item.id, item })
+      drafts.push({ kind: 'item', key: item.id, item })
+    }
+  }
+  if (previous === undefined || previous.length === 0) return drafts
+  const reusable = new Map<string, ChatSection>()
+  for (const section of previous) reusable.set(section.key, section)
+  const sections: ChatSection[] = []
+  for (const draft of drafts) {
+    const old = reusable.get(draft.key)
+    if (old === undefined || old.kind !== draft.kind) {
+      sections.push(draft)
+    } else if (draft.kind === 'item') {
+      sections.push(old.kind === 'item' && old.item === draft.item ? old : draft)
+    } else {
+      sections.push(old.kind === 'process' && sameItems(old.items, draft.items) ? old : draft)
     }
   }
   return sections
+}
+
+/** True when both lists carry the same objects in the same order. */
+function sameItems(a: readonly ChatItem[], b: readonly ChatItem[]): boolean {
+  if (a.length !== b.length) return false
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index] !== b[index]) return false
+  }
+  return true
 }
 
 /**
@@ -125,7 +227,7 @@ export function mergeReplyReasoning(items: ChatItem[]): ChatItem[] {
 
     const group = groups.get(item.replyGroup) ?? { reasoning: [] }
     groups.set(item.replyGroup, group)
-    const textVisible = hasVisibleText(item.text)
+    const textVisible = hasVisibleText(item.text) || (item.images?.length ?? 0) > 0
     const reasoningVisible = hasVisibleText(item.reasoning ?? '')
 
     if (reasoningVisible) group.reasoning.push(item.reasoning!)
@@ -208,4 +310,25 @@ export function oldestSeq(events: HistoryEntry[]): number | undefined {
     if (Number.isSafeInteger(seq)) oldest = oldest === undefined ? seq : Math.min(oldest, seq)
   }
   return oldest
+}
+
+/**
+ * Distance from the newest row that still counts as "at the latest message".
+ * Follow mode and the jump-to-latest button share this edge, so the button
+ * appears exactly when the viewport has left the turn streaming appends to.
+ */
+export const LATEST_EDGE_PX = 80
+
+/**
+ * Cheap signature of the latest chat item so streaming token deltas trigger auto-scroll
+ * without deep item re-rendering.
+ */
+export function computeStreamingSignature(items: readonly ChatItem[]): string {
+  if (items.length === 0) return ''
+  const last = items[items.length - 1]
+  if (last === undefined) return ''
+  if (last.kind === 'message') {
+    return `${last.id}:${last.text.length}:${last.reasoning?.length ?? 0}:${last.turnEnd ? last.turnEnd.reason : ''}:${last.sendState ?? ''}`
+  }
+  return `${last.id}:${last.kind}`
 }

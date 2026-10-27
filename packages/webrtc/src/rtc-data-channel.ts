@@ -31,6 +31,7 @@ export interface RtcSelectedPath {
 export interface RtcPathDetails {
   transport?: RtcSelectedTransport
   mode?: RtcPathMode
+  relayUrl?: string
   localCandidateType?: string
   remoteCandidateType?: string
   localAddressScope?: RtcAddressScope
@@ -76,6 +77,7 @@ export interface RtcCandidatePairTelemetry {
 export interface RtcSelectedPathTelemetry {
   transport?: RtcSelectedTransport
   mode?: RtcPathMode
+  relayUrl?: string
   localCandidateType?: string
   remoteCandidateType?: string
   localAddressScope?: RtcAddressScope
@@ -178,6 +180,7 @@ export class RtcDataChannelTransport {
   private bytesReceived = 0
   private selected?: RtcSelectedTransport
   private selectedMode?: RtcPathMode
+  private selectedRelayUrlValue?: string
   private selectedPathTelemetry?: RtcSelectedPathTelemetry
   private readonly localCandidateTelemetry = emptyCandidateTelemetry()
   private readonly remoteCandidateTelemetry = emptyCandidateTelemetry()
@@ -221,6 +224,8 @@ export class RtcDataChannelTransport {
 
   /** Begin negotiation; resolves when the DataChannel is open. */
   connect(signal?: AbortSignal): Promise<void> {
+    if (this.closed) return Promise.reject(new RtcConnectError('RTC_CLOSED', 'WebRTC transport closed.'))
+    if (signal?.aborted) return Promise.reject(new RtcConnectError('RTC_ABORTED', 'WebRTC negotiation was aborted.'))
     if (this.opened) return Promise.resolve()
     if (this.connectPromise !== undefined) return this.connectPromise
     this.armAbort(signal)
@@ -278,6 +283,10 @@ export class RtcDataChannelTransport {
     return this.selected
   }
 
+  selectedRelayUrl(): string | undefined {
+    return this.selectedRelayUrlValue
+  }
+
   selectedPathMode(): RtcPathMode | undefined {
     return this.selectedMode
   }
@@ -332,6 +341,9 @@ export class RtcDataChannelTransport {
     if (this.closed) return
     this.closed = true
     this.clearNegotiation()
+    this.openReject?.(new RtcConnectError('RTC_CLOSED', 'WebRTC transport closed during negotiation.'))
+    this.openResolve = undefined
+    this.openReject = undefined
     this.clearWatchdog()
     const channel = this.channel
     this.channel = undefined
@@ -370,7 +382,9 @@ export class RtcDataChannelTransport {
     const channel = this.pc.createDataChannel(this.channelLabel, RTC_DATA_CHANNEL_OPTIONS)
     this.adoptChannel(channel)
     const offer = await this.pc.createOffer()
+    if (this.closed) return
     await this.pc.setLocalDescription(offer)
+    if (this.closed) return
     this.onSignal({ type: 'offer', sdp: requireSdp(offer) })
   }
 
@@ -443,7 +457,12 @@ export class RtcDataChannelTransport {
       this.opened = true
       const resolve = this.openResolve
       this.clearNegotiation()
-      void this.resolveSelectedTransport().then(() => resolve?.())
+      void this.resolveSelectedTransport().then(() => {
+        if (this.closed) return
+        this.openResolve = undefined
+        this.openReject = undefined
+        resolve?.()
+      })
     }
     channel.onmessage = event => {
       if (this.closed || !this.opened) return
@@ -490,6 +509,7 @@ export class RtcDataChannelTransport {
       }
       this.selected = selected?.transport
       this.selectedMode = selected?.mode
+      this.selectedRelayUrlValue = selected?.relayUrl
       this.selectedPathTelemetry = selectedPathTelemetry(selected)
       this.emitDiagnostic({
         type: 'selected-path',
@@ -511,10 +531,7 @@ export class RtcDataChannelTransport {
   }
 
   private async failOpenAfterStats(error: Error): Promise<void> {
-    await Promise.race([
-      this.refreshStatsDiagnostics().catch(() => undefined),
-      sleep(250),
-    ])
+    await this.refreshStatsDiagnostics().catch(() => undefined)
     this.failOpen(error)
   }
 
@@ -533,8 +550,6 @@ export class RtcDataChannelTransport {
     this.negotiateTimer = undefined
     this.removeAbort?.()
     this.removeAbort = undefined
-    this.openResolve = undefined
-    this.openReject = undefined
   }
 
   private requireOpenChannel(): RtcDataChannel {
@@ -580,7 +595,12 @@ export class RtcDataChannelTransport {
   }
 
   private async refreshStatsDiagnostics(): Promise<RtcPathDetails> {
-    const stats = [...await this.pc.getStats()]
+    // Native getStats() must not leave startup waiting after the channel opens.
+    const stats = [...await new Promise<RtcStats>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WebRTC statistics timed out.')), 250)
+      Promise.resolve().then(() => this.pc.getStats()).then(resolve, reject).finally(() => clearTimeout(timer))
+    })]
+    if (this.closed) return {}
     this.candidatePairTelemetry = inspectCandidatePairs(stats)
     return inspectSelectedPath(stats)
   }
@@ -667,12 +687,14 @@ export function inspectSelectedPath(stats: RtcStats): RtcPathDetails {
     const remoteAddressScope = summarizeAddress(candidateAddressValue(remote)).addressScope
     let selected: RtcSelectedPath | undefined
     if (localType === 'relay' || remoteType === 'relay') selected = { transport: 'turn', mode: 'TURN' }
+    const relayUrl = localType === 'relay' ? stringStat(local, 'url') : undefined
     if (local === undefined && remote === undefined) continue
     const lan = isLanCandidatePair(localType, remoteType, localAddressScope, remoteAddressScope)
     selected ??= { transport: lan ? 'lan' : 'p2p', mode: lan ? 'LAN' : 'P2P' }
     const currentRoundTripTime = numberStat(pair, 'currentRoundTripTime')
     return {
       ...selected,
+      ...(relayUrl === undefined ? {} : { relayUrl }),
       localCandidateType: stringStat(local, 'candidateType'),
       remoteCandidateType: stringStat(remote, 'candidateType'),
       localAddressScope,
@@ -856,6 +878,7 @@ function selectedPathTelemetry(details: RtcPathDetails): RtcSelectedPathTelemetr
   return {
     ...(details.transport === undefined ? {} : { transport: details.transport }),
     ...(details.mode === undefined ? {} : { mode: details.mode }),
+    ...(details.relayUrl === undefined ? {} : { relayUrl: details.relayUrl }),
     ...(details.localCandidateType === undefined ? {} : { localCandidateType: details.localCandidateType }),
     ...(details.remoteCandidateType === undefined ? {} : { remoteCandidateType: details.remoteCandidateType }),
     ...(details.localAddressScope === undefined ? {} : { localAddressScope: details.localAddressScope }),

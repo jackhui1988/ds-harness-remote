@@ -3,12 +3,11 @@ import * as Application from 'expo-application'
 import * as Crypto from 'expo-crypto'
 import * as Device from 'expo-device'
 import * as SecureStore from 'expo-secure-store'
-import { isLanguagePreference, strings, type LanguagePreference } from '../locales/i18n'
+import { isLanguagePreference, messageCatalogs, strings, type LanguagePreference } from '../locales/i18n'
 import type { Messages } from '../locales/types'
-import enUS from '../locales/en-US'
 import zhCN from '../locales/zh-CN'
-import { isThemePreference, type ThemePreference } from '../ui/theme'
-import type { AgentBackend, CodexPermissionPreset, DeviceCredentials, DeviceIdentity, RemoteDevice, ServerConfig, WorkspaceShortcut } from '../types'
+import { isThemePreference, isTypographyDensity, type ThemePreference, type TypographyDensity } from '../ui/theme'
+import type { AgentBackend, CodexPermissionPreset, DefaultPermissionPreset, DeviceCredentials, DeviceIdentity, RemoteDevice, ServerConfig, WorkspaceShortcut } from '../types'
 
 const KEYS = {
   config: 'dshremote.server.v1',
@@ -20,7 +19,12 @@ const KEYS = {
   transportPreference: 'dshremote.transport-preference.v1',
   languagePreference: 'dshremote.language-preference.v1',
   themePreference: 'dshremote.theme-preference.v1',
+  typographyDensity: 'dshremote.typography-density.v1',
+  compactHistory: 'dshremote.compact-history.v1',
+  statusBarVisible: 'dshremote.status-bar-visible.v1',
+  defaultPermissionPreset: 'dshremote.default-permission-preset.v1',
   collapsedWorkspaces: 'dshremote.collapsed-workspaces.v1',
+  hostSessionsDrawer: 'dshremote.host-sessions-drawer.v1',
   workspaceBackends: 'dshremote.workspace-backends.v1',
   codexPermissionPresets: 'dshremote.codex-permission-presets.v1',
   favoriteWorkspaces: 'dshremote.favorite-workspaces.v1',
@@ -156,6 +160,15 @@ export async function saveLanguagePreference(value: LanguagePreference): Promise
   await writeJson(KEYS.languagePreference, { value })
 }
 
+export async function loadStatusBarVisible(): Promise<boolean> {
+  const stored = await readJson<{ value: unknown }>(KEYS.statusBarVisible)
+  return typeof stored?.value === 'boolean' ? stored.value : true
+}
+
+export async function saveStatusBarVisible(value: boolean): Promise<void> {
+  await writeJson(KEYS.statusBarVisible, { value })
+}
+
 export async function loadThemePreference(): Promise<ThemePreference> {
   const stored = await readJson<{ value: unknown }>(KEYS.themePreference)
   return isThemePreference(stored?.value) ? stored.value : 'system'
@@ -163,6 +176,15 @@ export async function loadThemePreference(): Promise<ThemePreference> {
 
 export async function saveThemePreference(value: ThemePreference): Promise<void> {
   await writeJson(KEYS.themePreference, { value })
+}
+
+export async function loadDefaultPermissionPreset(): Promise<DefaultPermissionPreset> {
+  const stored = await readJson<{ value: unknown }>(KEYS.defaultPermissionPreset)
+  return codexPermissionPreset(stored?.value) ?? 'default'
+}
+
+export async function saveDefaultPermissionPreset(value: DefaultPermissionPreset): Promise<void> {
+  await writeJson(KEYS.defaultPermissionPreset, { value })
 }
 
 export async function loadCollapsedWorkspaceIds(deviceId: string): Promise<string[]> {
@@ -187,15 +209,42 @@ export function saveCollapsedWorkspaceIds(deviceId: string, workspaceIds: readon
   return collapsedWorkspacesWrite
 }
 
-export async function loadWorkspaceBackend(deviceId: string): Promise<'harness' | 'codex' | undefined> {
+// One queue protects read/modify/write across hosts and drawer remounts. A failed
+// operation rejects its caller, but must not poison later reads or writes.
+let hostSessionsDrawerWrite = Promise.resolve()
+
+export async function loadHostSessionsDrawerGroups(deviceId: string): Promise<Record<string, boolean>> {
+  await hostSessionsDrawerWrite
+  const stored = await readJson<unknown>(KEYS.hostSessionsDrawer)
+  const byDevice = isRecord(stored) && isRecord(stored.byDevice) ? stored.byDevice : {}
+  const groups = byDevice[deviceId]
+  return isRecord(groups)
+    ? Object.fromEntries(Object.entries(groups).filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean'))
+    : {}
+}
+
+export function saveHostSessionsDrawerGroup(deviceId: string, groupKey: string, expanded: boolean): Promise<void> {
+  const nextWrite = hostSessionsDrawerWrite.then(async () => {
+    const stored = await readJson<unknown>(KEYS.hostSessionsDrawer)
+    const byDevice = isRecord(stored) && isRecord(stored.byDevice) ? stored.byDevice : {}
+    const groups = isRecord(byDevice[deviceId]) ? byDevice[deviceId] : {}
+    await writeJson(KEYS.hostSessionsDrawer, {
+      byDevice: { ...byDevice, [deviceId]: { ...groups, [groupKey]: expanded } },
+    })
+  })
+  hostSessionsDrawerWrite = nextWrite.catch(() => undefined)
+  return nextWrite
+}
+
+export async function loadWorkspaceBackend(deviceId: string): Promise<AgentBackend | undefined> {
   const stored = await readJson<{ byDevice?: Record<string, unknown> }>(KEYS.workspaceBackends)
   const value = stored?.byDevice?.[deviceId]
-  return value === 'harness' || value === 'codex' ? value : undefined
+  return value === 'harness' || value === 'codex' || value === 'cursor' || value === 'antigravity' || value === 'pi' || value === 'opencode' || value === 'claude' ? value : undefined
 }
 
 let workspaceBackendsWrite = Promise.resolve()
 
-export function saveWorkspaceBackend(deviceId: string, backend: 'harness' | 'codex'): Promise<void> {
+export function saveWorkspaceBackend(deviceId: string, backend: AgentBackend): Promise<void> {
   workspaceBackendsWrite = workspaceBackendsWrite.catch(() => undefined).then(async () => {
     const stored = await readJson<{ byDevice?: Record<string, unknown> }>(KEYS.workspaceBackends)
     await writeJson(KEYS.workspaceBackends, {
@@ -325,19 +374,10 @@ export function getBuiltInPrompts(messages?: Messages): readonly CustomPrompt[] 
 
 export const BUILT_IN_PROMPTS: readonly CustomPrompt[] = Object.freeze(getBuiltInPrompts(zhCN))
 
-const factoryZhBuiltIns = getBuiltInPrompts(zhCN)
-const factoryEnBuiltIns = getBuiltInPrompts(enUS)
+const factoryBuiltIns = Object.values(messageCatalogs).flatMap(getBuiltInPrompts)
 
 function isFactoryDefaultBuiltIn(prompt: CustomPrompt): boolean {
-  const zh = factoryZhBuiltIns.find(item => item.id === prompt.id)
-  if (zh !== undefined && prompt.title === zh.title && prompt.text === zh.text) {
-    return true
-  }
-  const en = factoryEnBuiltIns.find(item => item.id === prompt.id)
-  if (en !== undefined && prompt.title === en.title && prompt.text === en.text) {
-    return true
-  }
-  return false
+  return factoryBuiltIns.some(item => item.id === prompt.id && item.title === prompt.title && item.text === prompt.text)
 }
 
 function isBuiltInPrompt(id: string): boolean {
@@ -391,4 +431,21 @@ export function saveCustomPrompts(items: readonly CustomPrompt[], removed: reado
   })
   customPromptsWrite = nextWrite.catch(() => undefined)
   return nextWrite
+}
+
+export async function loadCompactHistory(): Promise<boolean> {
+  const stored = await readJson<{ value: unknown }>(KEYS.compactHistory)
+  return stored?.value === true
+}
+export async function saveCompactHistory(value: boolean): Promise<void> {
+  await writeJson(KEYS.compactHistory, { value })
+}
+
+export async function loadTypographyDensity(): Promise<TypographyDensity> {
+  const stored = await readJson<{ value: unknown }>(KEYS.typographyDensity)
+  return isTypographyDensity(stored?.value) ? stored.value : 'compact'
+}
+
+export async function saveTypographyDensity(value: TypographyDensity): Promise<void> {
+  await writeJson(KEYS.typographyDensity, { value })
 }

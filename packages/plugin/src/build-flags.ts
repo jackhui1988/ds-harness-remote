@@ -16,4 +16,4 @@
  *
  * A Host build (Linux) must leave this false.
  */
-export const CLIENT_ONLY_BUILD = true
+export const CLIENT_ONLY_BUILD = false

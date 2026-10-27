@@ -1,3 +1,4 @@
+import { openRemoteTerminal } from './terminal-carrier-compat.js'
 import type {
   LegacyWireStreamOpen,
   LocalCarrierPeer,
@@ -10,15 +11,8 @@ import type {
 } from './typert-gateway-contract.js'
 
 type RemoteInvoke = (request: TypertGatewayRequest) => Promise<unknown>
-type CarrierDispatch = (endpoint: string, payload: unknown, signal: AbortSignal) => Promise<TypertRpcResult>
-/** Release dispatcher that may take the calling Peer as a fourth argument (dsh ≥0.2.1). */
-type CarrierDispatchWithPeer = (
-  endpoint: string,
-  payload: unknown,
-  signal: AbortSignal,
-  peer?: unknown,
-) => Promise<TypertRpcResult>
-type CarrierOpen = (endpoint: string, payload: unknown, signal: AbortSignal) => Promise<AsyncIterable<unknown>>
+type CarrierDispatch = (endpoint: string, payload: unknown, signal: AbortSignal, peer?: unknown) => Promise<TypertRpcResult>
+type CarrierOpen = (endpoint: string, payload: unknown, signal: AbortSignal, uplink?: AsyncIterable<unknown>, peer?: unknown) => Promise<AsyncIterable<unknown>>
 
 /**
  * dsh 0.1.7-rc.1 private carrier dispatcher:
@@ -82,31 +76,24 @@ export class TypertGatewaySwitch {
   }
 
   /** Original local dispatcher, used by the Host bridge without switch recursion. */
-  local(peer?: LocalCarrierPeer): LocalTypertGateway {
-    // dsh ≥0.2.1 requires the calling Peer: `assertPeerLive` reads `peer.signal`
-    // before dispatch, so an omitted argument turned every forwarded Host call
-    // into `gateway/internal`. Older releases ignore the extra argument.
-    const dispatch: CarrierDispatch = this.localDispatch === undefined
-      ? async (endpoint, payload, signal) => {
-        try {
-          const request = requestFromCarrier(endpoint, payload, signal)
-          return { ok: true, value: await this.localInvoke(request) }
-        } catch (error) {
-          return { ok: false, error: this.failure(error) }
-        }
+  local(peer?: unknown): LocalTypertGateway {
+    const invoke: RemoteInvoke = request => this.localInvoke({ ...request, ...(peer === undefined ? {} : { peer }) })
+    const dispatch: CarrierDispatch = this.localDispatch === undefined ? (async (endpoint, payload, signal) => {
+      try {
+        const request = requestFromCarrier(endpoint, payload, signal)
+        return { ok: true, value: await invoke(request) }
+      } catch (error) {
+        return { ok: false, error: this.failure(error) }
       }
-      : (endpoint, payload, signal) =>
-        (this.localDispatch as CarrierDispatchWithPeer)(endpoint, payload, signal, peer)
-    const openWithPeer = peer === undefined
-      ? this.localOpen
-      : createLocalOpen(this.gateway, this.runtime, peer)
-    const open: CarrierOpen = openWithPeer ?? (async (endpoint, payload, signal) => {
+    }) : (endpoint, payload, signal) => this.localDispatch!(endpoint, payload, signal, peer)
+    const open: CarrierOpen = this.localOpen === undefined ? (async (endpoint, payload, signal) => {
       if (this.localStream === undefined) throw new Error('The local Harness Gateway does not support Remote streams.')
-      return this.localStream(requestFromCarrier(endpoint, payload, signal))
-    })
+      return this.localStream({ ...requestFromCarrier(endpoint, payload, signal), ...(peer === undefined ? {} : { peer }) })
+    }) : (endpoint, payload, signal, uplink) => this.localOpen!(endpoint, payload, signal, uplink, peer)
     return {
-      invoke: this.localInvoke,
-      ...(this.localStream === undefined ? {} : { stream: this.localStream }),
+      invoke,
+      peer,
+      ...(this.localStream === undefined ? {} : { stream: (request: TypertGatewayRequest) => this.localStream!({ ...request, ...(peer === undefined ? {} : { peer }) }) }),
       dispatch,
       open,
       failure: error => this.failure(error),
@@ -130,18 +117,19 @@ export class TypertGatewaySwitch {
     if (this.originalStream !== undefined) {
       this.runtime.stream = request => this.remoteTarget === undefined || isLocalOnlyEndpoint(endpointOf(request))
         ? this.localStream!(request)
-        : this.remoteTarget.open(endpointOf(request), { args: request.args }, request.signal ?? new AbortController().signal)
+        : this.openRemote(endpointOf(request), { args: request.args }, request.signal ?? new AbortController().signal, request.uplink)
     }
     if (this.originalDispatch !== undefined) {
-      // DSH 0.2.1 hands dispatchRpc a fourth argument (the local Peer). Dropping it
-      // made the local gateway's assertPeerLive read `undefined.signal` and every
-      // local /api RPC (settings/describe included) failed with gateway/internal.
-      // Forward every argument on the local branch; the Remote branch owns its Peer.
-      this.runtime.dispatchRpc = (...args: unknown[]) => {
-        const [endpoint, payload, signal] = args as [string, unknown, AbortSignal]
+      this.runtime.dispatchRpc = (...args) => {
+        const [endpoint, payload, signal] = args
+        // The local Gateway owns the caller's Peer and its lifetime. Preserve
+        // every carrier argument; Peer objects never cross the Remote tunnel.
         return this.remoteTarget === undefined || isLocalOnlyEndpoint(endpoint)
-          ? this.localDispatch!(...args as [string, unknown, AbortSignal])
-          : this.remoteTarget.dispatch(endpoint, payload, signal)
+          ? this.localDispatch!(...args)
+          : this.remoteTarget.dispatch(endpoint, payload, signal).then(
+            result => workspaceConnectionResult(endpoint, result),
+            error => ({ ok: false, error: this.failure(error) }),
+          )
       }
     }
     if (this.originalOpen !== undefined) {
@@ -155,7 +143,7 @@ export class TypertGatewaySwitch {
             : (open as CarrierOpen).call(this.runtime, endpoint, callArgs[1], callArgs[2] as AbortSignal)
         }
         const signal = (rc1 ? callArgs[4] : callArgs[2]) as AbortSignal | undefined
-        return this.remoteTarget.open(endpoint, callArgs[1], signal ?? new AbortController().signal)
+        return this.openRemote(endpoint, callArgs[1], signal ?? new AbortController().signal, rc1 ? callArgs[2] as AsyncIterable<unknown> : undefined)
       }
     }
     this.installed = true
@@ -180,6 +168,22 @@ export class TypertGatewaySwitch {
     this.target = undefined
   }
 
+  /** Keep the selected authority after transport loss; only explicit exit returns local. */
+  disconnectRemote(): void {
+    if (this.remoteInvoke === undefined) return
+    const error = () => Object.assign(new Error('The Remote connection was lost. Reconnect to continue.'), {
+      isDSHRemoteError: true as const,
+      code: 'remote/disconnected',
+      details: {},
+    })
+    this.remoteTarget = {
+      invoke: async () => { throw error() },
+      dispatch: async () => ({ ok: false, error: { code: 'remote/disconnected', message: error().message, details: {} } }),
+      open: async () => { throw error() },
+    }
+    this.remoteInvoke = this.remoteTarget.invoke
+  }
+
   restore(): void {
     if (!this.installed) return
     this.selectLocal()
@@ -190,9 +194,15 @@ export class TypertGatewaySwitch {
     this.installed = false
   }
 
+  private openRemote(endpoint: string, payload: unknown, signal: AbortSignal, uplink?: AsyncIterable<unknown>): Promise<AsyncIterable<unknown>> {
+    return endpoint === 'terminal/attach'
+      ? openRemoteTerminal(this.remoteTarget!, payload, signal, uplink ?? endedUplink())
+      : this.remoteTarget!.open(endpoint, payload, signal)
+  }
+
   private selectInvoke(request: TypertGatewayRequest): Promise<unknown> {
     if (isLocalOnlyEndpoint(endpointOf(request))) return this.localInvoke(request)
-    if (this.remoteTarget !== undefined) return this.remoteTarget.invoke(request)
+    if (this.remoteTarget !== undefined) return this.remoteTarget.invoke(request).then(value => normalizeTerminalEnvironment(endpointOf(request), value))
     if (request.namespace !== 'commands' || !isRemoteCommandMethod(request.method) || this.remoteInvoke === undefined) {
       return this.localInvoke(request)
     }
@@ -208,6 +218,21 @@ export class TypertGatewaySwitch {
     const code = 'code' in source && typeof source.code === 'string' ? source.code : 'internal'
     const details = 'details' in source && isRecord(source.details) ? source.details : {}
     return { code, message: source.message, details }
+  }
+}
+
+/** The local Connection HTTP hop needs the same binary envelope as the native Gateway. */
+function workspaceConnectionResult(endpoint: string, result: TypertRpcResult): TypertRpcResult {
+  if (endpoint === 'terminal/environment' && result.ok) return { ...result, value: normalizeTerminalEnvironment(endpoint, result.value) }
+  if (endpoint !== 'workspaceFiles/readBytes' && endpoint !== 'officeToPdf/render') return result
+  if (!result.ok || !isRecord(result.value) || !(result.value.data instanceof Uint8Array)) return result
+  return {
+    ...result,
+    value: { ...result.value, data: null },
+    attachments: [
+      ...(result.attachments ?? []).filter(attachment => attachment.path.length !== 1 || attachment.path[0] !== 'data'),
+      { path: ['data'], bytes: result.value.data },
+    ],
   }
 }
 
@@ -254,8 +279,8 @@ function createLocalOpen(
   const open = runtime.openWireStream
   if (open !== undefined) {
     return usesRc1Arity(open)
-      ? (endpoint, payload, signal) => (open as Rc1OpenWireStream)
-        .call(runtime, endpoint, payload, endedUplink(), peer, signal, linkControl(signal))
+      ? (endpoint, payload, signal, uplink, peer) => (open as Rc1OpenWireStream)
+        .call(runtime, endpoint, payload, uplink ?? endedUplink(), peer, signal, linkControl(signal))
       : (endpoint, payload, signal) => (open as CarrierOpen).call(runtime, endpoint, payload, signal)
   }
   const wire = gateway.wireStream
@@ -263,7 +288,7 @@ function createLocalOpen(
   const wireOpen = wire.open
   if (usesRc1Arity(wireOpen)) {
     const rc1 = wireOpen as Rc1WireStreamOpen
-    return (endpoint, payload, signal) => rc1.call(wire, endpoint, payload, endedUplink(), peer, signal)
+    return (endpoint, payload, signal, uplink, peer) => rc1.call(wire, endpoint, payload, uplink ?? endedUplink(), peer, signal)
   }
   const legacy = wireOpen as LegacyWireStreamOpen
   return (endpoint, payload, signal) => legacy.call(wire, endpoint, payload, signal)
@@ -295,4 +320,10 @@ function isRemoteCommandMethod(method: string): method is typeof REMOTE_COMMAND_
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** RC.1 input flow control also applies to older Hosts and CodeX/ACP projections. */
+function normalizeTerminalEnvironment(endpoint: string, value: unknown): unknown {
+  if (endpoint !== 'terminal/environment' || !isRecord(value) || value.maxBufferedBytes !== undefined) return value
+  return { ...value, maxBufferedBytes: 256 * 1024 }
 }

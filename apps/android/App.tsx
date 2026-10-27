@@ -1,14 +1,17 @@
+import { hydrateBrowseMemory, useBrowseMemory, browseScope, saveHostMode } from './src/services/browse-memory'
+import { startBrowseTracking } from './src/services/browse-tracking'
 import { useEffect, useRef, useState } from 'react'
 import { AppState, BackHandler, Image, Linking, StyleSheet, Text, View } from 'react-native'
 import NetInfo from '@react-native-community/netinfo'
 import { useLocales } from 'expo-localization'
 import { StatusBar } from 'expo-status-bar'
-import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context'
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { ChatScreen } from './src/screens/chat-screen'
-import { ConnectionScreen, DeviceDetailScreen, DevicesScreen, SessionsScreen } from './src/screens/device-screens'
+import { ConnectionScreen, DeviceDetailScreen, DevicesScreen } from './src/screens/device-screens'
 import { AboutScreen, HomeActionsMenu, ServerSetupScreen, SettingsScreen } from './src/screens/setup-screens'
 import { WorkspacesScreen } from './src/screens/workspaces-screen'
-import { useAppStore } from './src/state/store'
+import { stopConnectionRecovery, useAppStore } from './src/state/store'
+import { ForegroundConnectionRecovery } from './src/services/connection-recovery'
 import type { WorkspaceShortcut } from './src/types'
 import {
   networkRouteForNativeType,
@@ -16,6 +19,7 @@ import {
   type NetworkRoute,
 } from './src/lib/network-route'
 import { Button, ErrorBanner } from './src/ui/components'
+import { useResponsiveLayout } from './src/ui/responsive'
 import { radius, spacing, type } from './src/ui/theme'
 import { ThemeProvider, useTheme, type ThemeColors } from './src/ui/theme-context'
 import { useThemedStyles } from './src/ui/use-themed-styles'
@@ -25,9 +29,8 @@ type Route =
   | { name: 'server' }
   | { name: 'devices' }
   | { name: 'device'; deviceId: string; source?: 'workspaces' }
-  | { name: 'connecting'; deviceId: string; focusWorkspaceKey?: string }
-  | { name: 'workspaces'; focusWorkspaceKey?: string }
-  | { name: 'sessions' }
+  | { name: 'connecting'; deviceId: string; focusWorkspaceKey?: string; sessionId?: string }
+  | { name: 'workspaces'; focusWorkspaceKey?: string; botConversationId?: string }
   | { name: 'chat' }
   | { name: 'settings' }
   | { name: 'about' }
@@ -57,7 +60,7 @@ function AppShell() {
   return (
     <>
       <ThemedStatusBar />
-      <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right', 'bottom']}>
+      <SafeAreaView style={styles.safeArea} edges={['left', 'right']}>
         <AppNavigator />
       </SafeAreaView>
     </>
@@ -66,14 +69,21 @@ function AppShell() {
 
 function ThemedStatusBar() {
   const { scheme } = useTheme()
-  return <StatusBar style={scheme === 'dark' ? 'light' : 'dark'} />
+  const statusBarVisible = useAppStore(state => state.statusBarVisible)
+  return <StatusBar hidden={!statusBarVisible} style={scheme === 'dark' ? 'light' : 'dark'} />
 }
 
 function AppNavigator() {
   const bootPhase = useAppStore(state => state.bootPhase)
+  const browseReady = useBrowseMemory(state => state.ready)
+  const [pendingConversation, setPendingConversation] = useState<{deviceId: string; sessionId: string}>()
+  const [linksReady, setLinksReady] = useState(false)
+  const autoRestored = useRef(false)
   const config = useAppStore(state => state.config)
   const devices = useAppStore(state => state.devices)
   const selectedDevice = useAppStore(state => state.selectedDevice)
+  const hostScope = browseScope({ config, selectedDevice })
+  const botMode = useBrowseMemory(state => state.hostModes[hostScope] === 'bot')
   const error = useAppStore(state => state.error)
   const bootstrap = useAppStore(state => state.bootstrap)
   const reconnect = useAppStore(state => state.reconnect)
@@ -83,12 +93,14 @@ function AppNavigator() {
   const clearError = useAppStore(state => state.clearError)
   const [routes, setRoutes] = useState<Route[]>([{ name: 'server' }])
   const [homeMenuOpen, setHomeMenuOpen] = useState(false)
+  const [serverEditorOpen, setServerEditorOpen] = useState(false)
   const didChooseInitialRoute = useRef(false)
   const backgrounded = useRef(false)
   const networkRoute = useRef<NetworkRoute | undefined>(undefined)
   const route = routes[routes.length - 1]!
   const routeRef = useRef(route)
   routeRef.current = route
+  const insets = useSafeAreaInsets()
   const { colors } = useTheme()
   const styles = useThemedStyles(createStyles)
 
@@ -150,7 +162,62 @@ function AppNavigator() {
       : { name: 'device', deviceId: device.deviceId })
   }
 
-  useEffect(() => { void bootstrap() }, [bootstrap])
+  useEffect(() => {void hydrateBrowseMemory(); void bootstrap()}, [bootstrap])
+  useEffect(() => {if (browseReady) return startBrowseTracking()}, [browseReady])
+
+  const openKnownSession = async (id: string) => {
+    const backend = id.startsWith('codex:') ? 'codex' : id.startsWith('cursor:') ? 'cursor' : id.startsWith('antigravity:') ? 'antigravity' : id.startsWith('pi:') ? 'pi' : id.startsWith('opencode:') ? 'opencode' : id.startsWith('claude:') ? 'claude' : 'harness'
+    const expectedScope = browseScope(useAppStore.getState())
+    await useAppStore.getState().refreshWorkspaces(backend)
+    if (browseScope(useAppStore.getState()) !== expectedScope || useAppStore.getState().connection.phase !== 'connected') return
+    const state = useAppStore.getState(), target = state.sessions.find(item => item.sessionId === id)
+    if (target === undefined) {goHomeWorkspaces(); useAppStore.setState({error: zhCN.comfort.conversationMissing}); return}
+    const pending = openSession(target)
+    if (useAppStore.getState().selectedSession?.sessionId === id) setRoutes([{name: 'workspaces'}, {name: 'chat'}])
+    const ok = await pending
+    if (ok && routeRef.current.name === 'connecting') setRoutes([{name: 'workspaces'}, {name: 'chat'}])
+  }
+  useEffect(() => {
+    const receive = (url: string) => {
+      try {
+        const link = new URL(url)
+        if (link.protocol !== 'dshremote:' || link.hostname !== 'conversation') return
+        const deviceId = link.searchParams.get('host'), sessionId = link.searchParams.get('session')
+        if (deviceId && sessionId) setPendingConversation({deviceId, sessionId})
+      } catch { /* Only known conversation links are accepted. */ }
+    }
+    const subscription = Linking.addEventListener('url', event => receive(event.url))
+    void Linking.getInitialURL().then(url => {if (url) receive(url)}).finally(() => setLinksReady(true))
+    return () => subscription.remove()
+  }, [])
+  useEffect(() => {
+    if (bootPhase !== 'ready' || !browseReady || !linksReady || !didChooseInitialRoute.current || reauthRequired || devices.length === 0) return
+    if (pendingConversation !== undefined) {
+      autoRestored.current = true
+      const target = pendingConversation
+      const device = devices.find(item => item.deviceId === target.deviceId && item.trusted)
+      setPendingConversation(undefined)
+      if (device === undefined) {useAppStore.setState({error: zhCN.comfort.unknownHost}); return}
+      if (selectedDevice?.deviceId === device.deviceId && useAppStore.getState().connection.phase === 'connected') void openKnownSession(target.sessionId)
+      else push({name: 'connecting', deviceId: device.deviceId, sessionId: target.sessionId})
+      return
+    }
+    if (autoRestored.current || !didChooseInitialRoute.current || route.name !== 'devices') return
+    autoRestored.current = true
+    const memory = useBrowseMemory.getState(), last = memory.last
+    if (routeRef.current.name !== 'devices') return
+    if (memory.resume && last) {
+      const device = devices.find(item => item.deviceId === last.deviceId && item.trusted && item.online)
+      if (device && browseScope({config, selectedDevice: device}) === last.scope) {
+        push({name: 'connecting', deviceId: device.deviceId, ...(memory.hostModes[last.scope] === 'bot' ? {} : {sessionId: last.sessionId})})
+        return
+      }
+    }
+    // Only skip device selection when there is exactly one trusted, online host.
+    // The one-shot guard also lets users return here or cancel without a loop.
+    const onlyDevice = devices.length === 1 ? devices[0] : undefined
+    if (onlyDevice?.trusted && onlyDevice.online) openDevice(onlyDevice)
+  }, [bootPhase, browseReady, linksReady, devices, pendingConversation, reauthRequired, route.name])
 
   // Zhihu OAuth deep link: dshremote://oauth?token=... completes the
   // account authorization started from the server setup screen.
@@ -191,7 +258,7 @@ function AppNavigator() {
       reset({ name: 'server' })
       return
     }
-    // Always land on the device list; connecting is an explicit user choice.
+    // Resolve sign-in first; the optional resume preference runs after this route.
     reset({ name: 'devices' })
   }, [bootPhase, config, reauthRequired])
 
@@ -210,6 +277,11 @@ function AppNavigator() {
       }
       // ConnectionScreen owns hardware back (and may swallow it while connecting).
       if (route.name === 'connecting') return false
+      const current = routeRef.current
+      if (current.name === 'workspaces' && botMode && current.botConversationId !== undefined) {
+        setRoutes(entries => entries.map((entry, index) => index === entries.length - 1 && entry.name === 'workspaces' ? { ...entry, botConversationId: undefined } : entry))
+        return true
+      }
       // The workspaces home steps back to the device list instead of exiting.
       if (routes.length <= 1) {
         if (route.name !== 'workspaces') return false
@@ -220,7 +292,24 @@ function AppNavigator() {
       return true
     })
     return () => subscription.remove()
-  }, [homeMenuOpen, route.name, routes.length])
+  }, [homeMenuOpen, route.name, routes.length, botMode])
+
+  useEffect(() => {
+    const recovery = new ForegroundConnectionRecovery(
+      useAppStore.getState,
+      options => useAppStore.getState().reconnect(options),
+      () => { void stopConnectionRecovery() },
+    )
+    const unsubscribe = useAppStore.subscribe(() => recovery.update())
+    // The native service retains RN timers across Activity pause. Keep bounded
+    // recovery enabled while asleep, using the already running service.
+    recovery.setActive(true)
+    return () => {
+      recovery.setActive(false)
+      unsubscribe()
+      void stopConnectionRecovery()
+    }
+  }, [])
 
   useEffect(() => NetInfo.addEventListener(state => {
     const nextRoute = networkRouteForNativeType(state.type)
@@ -229,11 +318,12 @@ function AppNavigator() {
     // states so a later real local/remote move is still detected.
     if (nextRoute !== 'unknown') networkRoute.current = nextRoute
     if (state.isConnected === false) {
+      console.info('[dsh-remote] Network reported unavailable')
       setOffline()
       return
     }
     const app = useAppStore.getState()
-    if (app.connection.phase === 'offline' && app.selectedDevice !== undefined) {
+    if (app.connection.phase === 'offline' && app.connection.retryable !== false && app.selectedDevice !== undefined) {
       void reconnect()
       return
     }
@@ -241,6 +331,7 @@ function AppNavigator() {
     // it an existing Relay channel remains selected even after Wi-Fi is ready.
     if (shouldReconnectForNetworkRoute(previousRoute, nextRoute)
       && app.connection.phase === 'connected' && app.selectedDevice !== undefined) {
+      console.info('[dsh-remote] Network route changed:', previousRoute, nextRoute)
       void reconnect()
     }
   }), [reconnect, setOffline])
@@ -253,30 +344,25 @@ function AppNavigator() {
       }
       if (state !== 'active' || !backgrounded.current) return
       backgrounded.current = false
-      const current = useAppStore.getState()
-      if (current.selectedDevice === undefined
-        || current.connection.phase === 'connecting'
-        || current.connection.phase === 'reconnecting') return
-      void (async () => {
-        await reconnect()
-      })()
+      // Keep healthy carriers, but verify an encrypted round trip before
+      // trusting a socket that merely remained locally "open" while asleep.
+      void useAppStore.getState().resumeConnection()
     })
     return () => subscription.remove()
   }, [reconnect])
 
-  if (bootPhase === 'loading') return <LoadingScreen />
+  if (bootPhase === 'loading' || !browseReady) return <LoadingScreen />
   if (bootPhase === 'error') return <BootError onRetry={() => void bootstrap()} message={error} />
 
   const deviceForRoute = route.name === 'device' || route.name === 'connecting'
     ? devices.find(device => device.deviceId === route.deviceId) ?? selectedDevice
     : undefined
   const devicesIsRoot = route.name === 'devices' && routes.length === 1
-  const homeMenuVisible = homeMenuOpen && (route.name === 'workspaces' || devicesIsRoot)
+  const homeMenuVisible = homeMenuOpen && (route.name === 'server' || route.name === 'workspaces' || devicesIsRoot)
 
   return (
     <View style={styles.flex}>
-      {error !== undefined && route.name !== 'connecting' && <ErrorBanner message={error} onDismiss={clearError} />}
-      {route.name === 'server' && <ServerSetupScreen onBack={routes.length > 1 ? pop : undefined} onComplete={() => reset({ name: 'devices' })} />}
+      {route.name === 'server' && <ServerSetupScreen serverExpanded={serverEditorOpen} setServerExpanded={setServerEditorOpen} onMore={openHomeMenu} onBack={routes.length > 1 ? pop : undefined} onComplete={() => reset({ name: 'devices' })} />}
       {route.name === 'devices' && (
         <DevicesScreen
           onDevice={openDevice}
@@ -293,7 +379,8 @@ function AppNavigator() {
             else reset({ name: 'devices' })
           }}
           onConnected={() => {
-            if (route.focusWorkspaceKey === undefined) goHomeWorkspaces()
+            if (route.sessionId !== undefined) void openKnownSession(route.sessionId)
+            else if (route.focusWorkspaceKey === undefined) goHomeWorkspaces()
             else void openShortcutSession(route.focusWorkspaceKey)
           }}
         />
@@ -307,20 +394,36 @@ function AppNavigator() {
       />}
       {route.name === 'device' && deviceForRoute === undefined && <MissingRoute onBack={() => reset({ name: 'devices' })} />}
       {route.name === 'workspaces' && <WorkspacesScreen
-        onBack={backFromWorkspaces}
-        onSession={() => push({ name: 'chat' })}
+        botMode={botMode}
         onMore={openHomeMenu}
+        botConversationId={route.botConversationId}
+        onBotMode={next => {
+          saveHostMode(hostScope, next ? 'bot' : 'agent')
+          setRoutes(current => current.map((entry, index) => index === current.length - 1 && entry.name === 'workspaces' ? { ...entry, botConversationId: undefined } : entry))
+        }}
+        onSelectBot={botConversationId => setRoutes(current => current.map((entry, index) => index === current.length - 1 && entry.name === 'workspaces' ? { ...entry, botConversationId } : entry))}
+        onBack={backFromWorkspaces}
+        onOpenDevices={() => reset({ name: 'devices' })}
+        onSession={() => push({ name: 'chat' })}
         focusWorkspaceKey={route.focusWorkspaceKey}
         onDeviceInfo={() => {
           if (selectedDevice !== undefined) push({ name: 'device', deviceId: selectedDevice.deviceId, source: 'workspaces' })
         }}
       />}
-      {route.name === 'sessions' && <SessionsScreen onBack={pop} onSession={() => push({ name: 'chat' })} />}
-      {route.name === 'chat' && <ChatScreen onBack={pop} onOpenWorkspaces={() => push({ name: 'workspaces' })} />}
+      {route.name === 'chat' && <ChatScreen onBack={pop} onOpenDevices={() => reset({ name: 'devices' })} onOpenWorkspaces={focusWorkspaceKey => push({ name: 'workspaces', focusWorkspaceKey })} />}
       {route.name === 'settings' && <SettingsScreen onBack={pop} onReset={() => reset({ name: 'server' })} />}
       {route.name === 'about' && <AboutScreen onBack={pop} />}
+      {error !== undefined && route.name !== 'connecting' && route.name !== 'chat' && (
+        <View pointerEvents="box-none" style={[styles.globalError, { top: insets.top }]}>
+          <ErrorBanner message={error} onDismiss={clearError} />
+        </View>
+      )}
       <HomeActionsMenu
         visible={homeMenuVisible}
+        onSwitchServer={route.name === 'server' ? () => {
+          setHomeMenuOpen(false)
+          setServerEditorOpen(true)
+        } : undefined}
         onClose={() => setHomeMenuOpen(false)}
         onDevices={route.name === 'workspaces'
           ? () => {
@@ -342,18 +445,24 @@ function AppNavigator() {
 }
 
 function LoadingScreen() {
+  const insets = useSafeAreaInsets()
   const { colors } = useTheme()
   const styles = useThemedStyles(createStyles)
+  // The splash-like boot view must fit in landscape phones (~360dp tall)
+  // without clipping; keep its portrait composition otherwise.
+  const { landscape } = useResponsiveLayout()
+  const padding = landscape ? spacing.lg : spacing.xxxl
   return (
-    <View style={styles.loadingScreen}>
+    <View style={[styles.loadingScreen, { paddingTop: padding + insets.top, paddingBottom: padding + insets.bottom }]}>
       <View style={styles.loadingBrand}>
         <Image
           source={require('./assets/android-icon-foreground-adaptive.png')}
-          style={styles.logo}
+          style={[styles.logo, landscape && { width: 72, height: 72 }]}
           resizeMode="contain"
           accessible={false}
         />
         <Text style={styles.loadingTitle}>DSH Remote</Text>
+        <Text style={styles.loadingCredit}>{zhCN.app.credit}</Text>
       </View>
       <View style={styles.loadingDetails}>
         <Text style={styles.loadingTagline}>{zhCN.app.loadingTagline}</Text>
@@ -367,10 +476,11 @@ function LoadingScreen() {
 }
 
 function BootError({ message, onRetry }: { message?: string; onRetry: () => void }) {
+  const insets = useSafeAreaInsets()
   const { colors } = useTheme()
   const styles = useThemedStyles(createStyles)
   return (
-    <View style={styles.center}>
+    <View style={[styles.center, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
       <Text style={styles.loadingTitle}>{zhCN.app.bootFailed}</Text>
       <Text style={styles.loadingBody}>{message ?? zhCN.app.secureStorageUnavailable}</Text>
       <View style={styles.retry}><Button label={zhCN.common.retry} onPress={onRetry} /></View>
@@ -379,10 +489,11 @@ function BootError({ message, onRetry }: { message?: string; onRetry: () => void
 }
 
 function MissingRoute({ onBack }: { onBack: () => void }) {
+  const insets = useSafeAreaInsets()
   const { colors } = useTheme()
   const styles = useThemedStyles(createStyles)
   return (
-    <View style={styles.center}>
+    <View style={[styles.center, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
       <Text style={styles.loadingTitle}>{zhCN.app.deviceUnavailable}</Text>
       <Text style={styles.loadingBody}>{zhCN.app.deviceNoLongerTrusted}</Text>
       <View style={styles.retry}><Button label={zhCN.app.backToDevices} onPress={onBack} /></View>
@@ -394,12 +505,14 @@ function createStyles(colors: ThemeColors) {
   return StyleSheet.create({
   safeArea: { flex: 1, backgroundColor: colors.background },
   flex: { flex: 1 },
+  globalError: { position: 'absolute', left: 0, right: 0, zIndex: 10 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: spacing.xl, backgroundColor: colors.background },
   loadingScreen: { flex: 1, width: '100%', maxWidth: 420, alignSelf: 'center', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: spacing.xl, paddingTop: spacing.xxxl, paddingBottom: spacing.xxxl, backgroundColor: colors.background },
   loadingBrand: { alignItems: 'center' },
   loadingDetails: { width: '100%', alignItems: 'center' },
   logo: { width: 144, height: 144, marginBottom: spacing.md },
   loadingTitle: { ...type.title, color: colors.ink, textAlign: 'center' },
+  loadingCredit: { ...type.caption, color: colors.muted, textAlign: 'center', marginTop: spacing.xs },
   loadingTagline: { ...type.smallStrong, color: colors.ink, textAlign: 'center', alignSelf: 'stretch' },
   loadingStatus: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: spacing.xs, alignSelf: 'stretch', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.separator, marginTop: spacing.xl, paddingTop: spacing.lg },
   loadingDot: { width: 8, height: 8, borderRadius: radius.pill, backgroundColor: colors.primary },

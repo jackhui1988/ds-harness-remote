@@ -73,11 +73,35 @@ function applyNativeEvent(
     if (turn === undefined) return current
     const reasonData = event.data.reason
     const kind = isRecord(reasonData) ? reasonData.kind : reasonData
-    const reason = kind === 'completed' ? 'completed'
+    const reason: 'completed' | 'stopped' | 'failed' = kind === 'completed' ? 'completed'
       : kind === 'aborted' || kind === 'interrupted' ? 'stopped'
         : 'failed'
-    return settleTurnItems(current, turn).map(item => item.turn === turn || (item.kind === 'message' && item.replyGroup === turn)
-      ? { ...item, turnEnd: { reason, time: event.time } } : item)
+    // Keep the Host's failure detail (auth errors, rate limits, …): a turn that
+    // fails before any output must still be visible with its reason (F14).
+    // Official shape: `error: { kind: 'error', error: LlmFailure }` and hook
+    // interruptions carry `reason: { reason }` — dig into both.
+    const detail = turnEndDetail(reasonData)
+    const settled: ChatItem[] = settleTurnItems(current, turn).map(item => item.turn === turn || (item.kind === 'message' && item.replyGroup === turn)
+      ? { ...item, turnEnd: { reason, time: event.time, ...(detail === undefined ? {} : { detail }) } } : item)
+    // User bubbles do not render turn-end state, and context is hidden. A turn
+    // with only those rows still needs a process row to carry the failure.
+    const owned = settled.some(item => (item.kind !== 'message' || (item.role === 'assistant' && !item.context))
+      && (item.turn === turn || (item.kind === 'message' && item.replyGroup === turn)))
+    // Only a real failure payload (kind 'failed'/'error') warrants the
+    // synthetic row: a bare/legacy turn/end without `reason` must not be
+    // rendered as a failure, and a stopped turn is user-initiated.
+    if (owned || reason !== 'failed' || !isRecord(reasonData)) return settled
+    const failureRow: ChatMessage = {
+      kind: 'message',
+      id: `turn-failure:${turn}`,
+      sessionId,
+      role: 'assistant',
+      text: '',
+      createdAt: event.time,
+      turn,
+      turnEnd: { reason, time: event.time, ...(detail === undefined ? {} : { detail }) },
+    }
+    return [...settled, failureRow]
   }
   if (event.type === 'turn/start') return reduceNativeEvent(current, event, sessionId, view)
   const contextEvent = event.type === 'system/message' || event.type === 'developer/message' || (event.type === 'user/message' && !isHumanUserMessage(event.data))
@@ -104,6 +128,19 @@ function applyNativeEvent(
       ...(item.kind === 'message' && usage !== undefined ? { usage } : {}),
     }
   })
+}
+
+/** Best-effort Host failure detail from the official turn/end reason shape. */
+function turnEndDetail(reasonData: unknown): string | undefined {
+  if (!isRecord(reasonData)) return stringValue(reasonData)
+  const error = reasonData.error
+  if (isRecord(error)) {
+    const nested = error.error
+    return stringValue(error.message ?? (isRecord(nested) ? nested.message ?? nested.error : nested) ?? error.reason)
+  }
+  const reason = reasonData.reason
+  return stringValue(reasonData.message ?? reasonData.detail
+    ?? (isRecord(reason) ? reason.reason ?? reason.message : reason))
 }
 
 function nativeUsage(data: UnknownRecord): ChatMessage['usage'] {
@@ -165,7 +202,7 @@ export function settleTurnItems(current: ChatItem[], turn?: string, exceptTurn?:
     // Without a result we cannot claim a tool succeeded.
     if (item.kind === 'tool' && item.state === 'running') return { ...item, state: 'failed' }
     if (item.kind === 'approval' && item.outcome === undefined) return { ...item, outcome: 'unavailable' }
-    if (item.kind === 'question' && item.outcome === undefined) return { ...item, outcome: 'cancelled' }
+    if (item.kind === 'question' && item.callId === undefined && item.outcome === undefined) return { ...item, outcome: 'cancelled' }
     return item
   })
 }
@@ -177,16 +214,15 @@ function addUserMessage(current: ChatItem[], data: UnknownRecord, sessionId: str
   if (!isHumanUserMessage(data)) return current
   const id = messageId(data)
   const text = messageText(data)
-  const persistedImages = messageImages(data)
+  const persistedImages = messageImages(data, sessionId)
   if (text.length === 0 && persistedImages.length === 0) return current
   const rpcId = messageRequestRpcId(data)
   const optimisticIndex = rpcId === undefined
     ? -1
     : current.findIndex(item => item.kind === 'message' && item.requestRpcId === rpcId)
   const optimistic = optimisticIndex < 0 ? undefined : current[optimisticIndex]
-  const images = optimistic?.kind === 'message' && optimistic.images !== undefined
-    ? optimistic.images
-    : persistedImages
+  const images = persistedImages.length > 0 ? persistedImages
+    : optimistic?.kind === 'message' ? optimistic.images ?? [] : []
   const message: ChatMessage = {
     kind: 'message', id, sessionId, role: 'user', text, createdAt: now(data),
     ...(rpcId === undefined ? {} : { requestRpcId: rpcId }),
@@ -210,6 +246,7 @@ function addAssistantMessage(current: ChatItem[], data: UnknownRecord, sessionId
   const id = messageId(data)
   const text = messageText(data)
   const reasoning = messageReasoning(data)
+  const images = messageImages(data, sessionId)
   const key = stepKey(event)
   const streamingIndex = current.findIndex(item =>
     item.kind === 'message' && item.streaming === true && item.id === `stream:${key}`)
@@ -221,7 +258,7 @@ function addAssistantMessage(current: ChatItem[], data: UnknownRecord, sessionId
     ? reasoning
     : streamed?.kind === 'message' ? streamed.reasoning : undefined
   const group = replyGroup(data) ?? (streamed?.kind === 'message' ? streamed.replyGroup : undefined)
-  if (!hasVisibleMessageText(finalText) && !hasVisibleMessageText(finalReasoning ?? '')) {
+  if (images.length === 0 && !hasVisibleMessageText(finalText) && !hasVisibleMessageText(finalReasoning ?? '')) {
     // Native assistant messages may contain only tool/content metadata. They
     // are not chat text and must not leave an empty avatar/"Remote" row.
     if (streamingIndex < 0) return current
@@ -229,6 +266,7 @@ function addAssistantMessage(current: ChatItem[], data: UnknownRecord, sessionId
   }
   const message: ChatMessage = {
     kind: 'message', id, sessionId, role: 'assistant', text: finalText, createdAt: now(data),
+    ...(images.length === 0 ? {} : { images }),
     ...(group === undefined ? {} : { replyGroup: group }),
     ...(finalReasoning === undefined ? {} : { reasoning: finalReasoning }),
   }
@@ -299,17 +337,24 @@ function applyToolCall(
   const detail = state === 'running'
     ? toolCallDetail(view, argumentsText)
     : toolResultDetail(view, data)
+  const images = state === 'finished' ? messageImages(data, sessionId) : []
   const failed = state === 'finished' && toolResultFailed(data)
+  const uiMeta = state === 'finished' && !failed && ['ui_render', 'ui_patch', 'ui_render_widget'].includes(stringValue(data.name) ?? stringValue(data.toolName) ?? (current.find(item => item.id === id && item.kind === 'tool') as ToolActivity | undefined)?.toolKey ?? '')
+    ? data.meta : undefined
   const next: ToolActivity = {
     kind: 'tool',
     id,
     sessionId,
     toolName: name,
+    ...(isRecord(data.remoteDetail) && typeof data.remoteDetail.threadId === 'string' && typeof data.remoteDetail.detailId === 'string'
+      ? {remoteDetail: {threadId: data.remoteDetail.threadId, detailId: data.remoteDetail.detailId}} : {}),
     ...(stringValue(data.name) ?? stringValue(data.toolName) ? { toolKey: stringValue(data.name) ?? stringValue(data.toolName) } : {}),
     ...(argumentsText.length > 0 ? { arguments: argumentsText } : {}),
     ...(summary === undefined ? {} : { summary }),
+    ...(uiMeta === undefined ? {} : { uiResultMeta: uiMeta }),
     ...(state === 'running' && detail !== undefined ? { callDetail: detail } : {}),
     ...(state === 'finished' && detail !== undefined ? { resultDetail: detail } : {}),
+    ...(images.length === 0 ? {} : { images }),
     state: failed ? 'failed' : state,
     createdAt: now(data),
   }
@@ -323,6 +368,10 @@ function applyToolCall(
         ...(summary === undefined ? {} : { summary }),
         ...(next.callDetail === undefined ? {} : { callDetail: next.callDetail }),
         ...(next.resultDetail === undefined ? {} : { resultDetail: next.resultDetail }),
+        ...(state === 'finished' ? {remoteDetail: next.remoteDetail} : {}),
+        // A new terminal result must not inherit an earlier success marker.
+        ...(state === 'finished' ? { uiResultMeta: next.uiResultMeta } : {}),
+        ...(state === 'finished' ? { images: next.images } : {}),
         state: next.state,
       }
     : item)
@@ -401,6 +450,7 @@ function toolResultContentText(data: UnknownRecord): string | undefined {
 function toolResultFailed(data: UnknownRecord): boolean {
   if (isRecord(data.error) || data.isError === true) return true
   const message = isRecord(data.message) ? data.message : {}
+  if (message.isError === true) return true
   const blocks = Array.isArray(message.content) ? message.content : []
   return blocks.some(block => isRecord(block) && block.type === 'tool-result' && block.isError === true)
 }
@@ -540,8 +590,11 @@ function addQuestion(current: ChatItem[], payload: UnknownRecord, frameRpcId: st
   const id = `question:${frameRpcId || questions[0]?.id || localId('question')}`
   const existing = current.find(item => item.id === id)
   const turn = requestTurn(current, payload)
-  const activity = {
-    kind: 'question' as const,
+  const activity: import('../types').QuestionActivity = {
+    kind: 'question',
+    ...(typeof payload.callId === 'string' ? { callId: payload.callId } : {}),
+    ...(payload.questionState === 'open' || payload.questionState === 'continued' ? { questionState: payload.questionState } : {}),
+    ...(typeof payload.deadline === 'number' ? { deadline: payload.deadline } : {}),
     id,
     sessionId,
     ...(turn === undefined ? {} : { turn }),
@@ -549,7 +602,7 @@ function addQuestion(current: ChatItem[], payload: UnknownRecord, frameRpcId: st
     questions,
     createdAt: Date.now(),
   }
-  return existing !== undefined ? current : [...current, activity]
+  return existing !== undefined ? current.map(item => item.id === id ? { ...activity, createdAt: item.createdAt, outcome: item.kind === 'question' ? item.outcome : undefined } : item) : [...current, activity]
 }
 
 /** Approval/question frames may omit their turn; use the active transcript owner. */
@@ -569,7 +622,7 @@ function resolveQuestion(current: ChatItem[], payload: UnknownRecord): ChatItem[
   const outcome = stringValue(payload.outcome)
   if (questionRpcId === undefined || outcome === undefined) return current
   return current.map(item => item.kind === 'question' && item.frameRpcId === questionRpcId
-    ? { ...item, outcome: outcome === 'answered' ? 'answered' as const : 'cancelled' as const }
+    ? { ...item, outcome: outcome === 'answered' ? 'answered' as const : outcome === 'queued' ? 'queued' as const : 'cancelled' as const }
     : item)
 }
 
@@ -594,19 +647,27 @@ function messageReasoning(data: UnknownRecord): string {
     : []).join('\n')
 }
 
-function messageImages(data: UnknownRecord): NonNullable<ChatMessage['images']> {
+function messageImages(data: UnknownRecord, sessionId: string): NonNullable<ChatMessage['images']> {
   const message = isRecord(data.message) ? data.message : data
   const content = Array.isArray(message.content) ? message.content : []
-  return content.flatMap(block => {
+  const blocks = content.flatMap(block => isRecord(block) && block.type === 'tool-result' && Array.isArray(block.content) ? block.content : [block])
+  return blocks.flatMap(block => {
     if (!isRecord(block) || block.type !== 'image') return []
     const attachment = isRecord(block.attachment) ? block.attachment : {}
     const attachmentId = stringValue(block.attachmentId) ?? stringValue(attachment.attachmentId)
     const uri = imageDataUri(block)
     if (uri === undefined && attachmentId === undefined) return []
     const name = stringValue(block.name) ?? stringValue(attachment.name)
+    const mediaType = stringValue(block.mediaType) ?? stringValue(attachment.mediaType)
+    const width = typeof block.width === 'number' ? block.width : typeof attachment.width === 'number' ? attachment.width : undefined
+    const height = typeof block.height === 'number' ? block.height : typeof attachment.height === 'number' ? attachment.height : undefined
     return [{
+      ...(attachmentId === undefined ? {} : { attachmentId, sessionId }),
       ...(uri === undefined ? {} : { uri }),
       ...(name === undefined ? {} : { name }),
+      ...(mediaType === undefined ? {} : { mediaType }),
+      ...(width === undefined ? {} : { width }),
+      ...(height === undefined ? {} : { height }),
     }]
   })
 }

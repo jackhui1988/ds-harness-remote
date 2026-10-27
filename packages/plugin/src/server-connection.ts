@@ -35,7 +35,7 @@ import {
   type RtcSelectedTransport,
   type RtcSignal,
 } from '@dsh-remote/webrtc'
-import type { ConnectionController } from './connection-controller.js'
+import type { ConnectionCloseDetail, ConnectionController } from './connection-controller.js'
 import type { ResolvedConfig } from './config.js'
 import type { HostIdentity, IdentityStore, TrustedPeer } from './identity-store.js'
 import type { SafeLogger } from './logging.js'
@@ -86,6 +86,7 @@ export class HostServerConnection {
   private rtcFactory?: RtcPeerConnectionFactory
   private negotiatedCapabilities: string[] = ['transport.relay']
   private controlFrameLimits: ControlFrameByteLimits = {}
+  private webRtcNegotiateTimeoutMs = DEFAULT_WEBRTC_NEGOTIATE_TIMEOUT_MS
 
   constructor(
     private readonly config: ResolvedConfig,
@@ -96,7 +97,7 @@ export class HostServerConnection {
     private readonly logger: SafeLogger,
     private readonly createWebSocket: WebSocketFactory = url => new WebSocket(url) as unknown as WebSocketLike,
     private readonly rtcFactoryProvider?: () => Promise<RtcPeerConnectionFactory | undefined>,
-    private readonly hostCapabilities: () => readonly string[] = () => ['harness.api.v1'],
+    private readonly hostCapabilities: () => readonly string[] = () => [],
     private readonly harnessVersion?: string,
   ) {}
 
@@ -164,6 +165,7 @@ export class HostServerConnection {
         await this.connectOnce()
         delayMs = this.config.reconnect.initialDelayMs
       } catch (error) {
+        if (this.stopped) return
         const code = errorCode(error)
         if (code === 'CREDENTIALS_REFRESHED') continue
         this.terminalError = code
@@ -243,6 +245,10 @@ export class HostServerConnection {
           this.lastActiveAt = Date.now()
           if (frame.type === 'hello.ack') {
             const payload = requireHelloAck(frame.payload)
+            this.webRtcNegotiateTimeoutMs = Math.max(
+              DEFAULT_WEBRTC_NEGOTIATE_TIMEOUT_MS,
+              payload.webrtcFallbackTimeoutMs ?? DEFAULT_WEBRTC_NEGOTIATE_TIMEOUT_MS,
+            )
             this.authRecoveryAttempted = false
             this.controlFrameLimits = {
               maxControlFrameBytes: payload.maxControlFrameBytes,
@@ -349,13 +355,19 @@ export class HostServerConnection {
         this.terminalError = payload.code
         this.socket?.close(4004, 'device revoked')
       } else if (payload.connectionId !== undefined) {
-        await this.dropTunnel(payload.connectionId, payload.code)
+        await this.dropTunnel(payload.connectionId, payload.code, {
+          closedBy: 'server',
+          retryable: payload.retryable,
+        })
         const fields = {
           code: payload.code,
           connectionId: shortId(payload.connectionId),
           retryable: payload.retryable,
         }
-        if (payload.retryable) this.logger.debug('server closed a remote connection', fields)
+        // Retryable closes also cover ordinary Client disconnects, so they stay
+        // at info. Debug hid the Server-side origin that shares the
+        // CONNECTION_FAILED fallback code with local channel failures.
+        if (payload.retryable) this.logger.info('server closed a remote connection', fields)
         else this.logger.warn('server closed a remote connection', fields)
       } else {
         this.terminalError = payload.code
@@ -561,13 +573,15 @@ export class HostServerConnection {
         code: errorCode(error),
       })
     }
+    // Authorization/credentials can finish after this connection was dropped.
+    if (this.stopped || this.tunnels.get(tunnel.connectionId) !== tunnel || tunnel.rtc !== undefined || tunnel.channel !== undefined) return
     if (!tunnel.preferredTransports.includes('turn')) iceServers = stunOnlyIceServers(iceServers)
     const rtc = new RtcDataChannelTransport({
       role: 'responder',
       factory: this.rtcFactory,
       iceServers,
       onSignal: signal => this.sendRtcSignal(tunnel, signal),
-      negotiateTimeoutMs: DEFAULT_WEBRTC_NEGOTIATE_TIMEOUT_MS,
+      negotiateTimeoutMs: this.webRtcNegotiateTimeoutMs,
       label: `host<-${tunnel.peer.deviceId}`,
       onDiagnostic: event => {
         if (event.type !== 'local-candidate-filtered' && event.type !== 'candidate-pair-filtered') return
@@ -795,7 +809,11 @@ export class HostServerConnection {
     await this.connections.close()
   }
 
-  private async dropTunnel(connectionId: string, code?: string): Promise<void> {
+  private async dropTunnel(
+    connectionId: string,
+    code?: string,
+    detail?: ConnectionCloseDetail,
+  ): Promise<void> {
     const tunnel = this.tunnels.get(connectionId)
     if (tunnel === undefined) return
     this.tunnels.delete(connectionId)
@@ -809,7 +827,9 @@ export class HostServerConnection {
     }
     if (tunnel.channel !== undefined) {
       try {
-        const closed = await this.connections.closeConnection(connectionId, code)
+        const closed = detail === undefined
+          ? await this.connections.closeConnection(connectionId, code)
+          : await this.connections.closeConnection(connectionId, code, detail)
         if (!closed) await tunnel.channel.close(code)
       } catch (error) {
         await tunnel.channel.close(code).catch(() => undefined)
@@ -853,6 +873,8 @@ class ServerNoiseChannel implements AuthenticatedPeerChannel {
   private readonly incoming = new SecureMessageCodec()
   private readonly outgoing = new SecureMessageCodec()
   private closed = false
+  /** Noise + SecureMessageCodec counters are not re-entrant; serialize sends. */
+  private sendTail: Promise<void> = Promise.resolve()
 
   constructor(
     private readonly tunnel: PendingTunnel,
@@ -871,6 +893,12 @@ class ServerNoiseChannel implements AuthenticatedPeerChannel {
   }
 
   async send(message: RemoteMessage): Promise<void> {
+    const run = this.sendTail.then(() => this.sendNow(message))
+    this.sendTail = run.catch(() => undefined)
+    return run
+  }
+
+  private async sendNow(message: RemoteMessage): Promise<void> {
     if (this.closed) throw new Error('secure channel is closed')
     const encoded = encodeMessage(message)
     try {

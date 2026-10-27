@@ -68,8 +68,15 @@ jobs:
       - name: Run tests
         run: pnpm -r test
 
+      # Android prebuild recompiles shared packages. Serialize workspace builds
+      # so Plugin bundling cannot read dist files while tsc rewrites them.
       - name: Build workspace
-        run: NODE_ENV=production pnpm -r build
+        run: NODE_ENV=production pnpm --workspace-concurrency=1 -r build
+
+      - name: Verify production Plugin bundles
+        run: |
+          git diff --exit-code -- packages/plugin/dist/index.js packages/plugin/dist/client.github.js
+          node scripts/verify-dsh-plugin.mjs
 
       - name: Pack npm plugin
         run: |
@@ -87,7 +94,7 @@ jobs:
           mkdir -p release-assets/browser-extension
           cd apps/browser
           zip -qr "$GITHUB_WORKSPACE/release-assets/dsh-remote-browser-${GITHUB_REF_NAME}.zip" \
-            manifest.json popup.html styles.css media dist
+            manifest.json popup.html styles.css media _locales dist
 
       - name: Update release checksums
         run: |
@@ -189,8 +196,29 @@ jobs:
       - name: Build workspace packages
         run: pnpm --filter './packages/**' -r build
 
+      - name: Check out Intelligent UI renderer source
+        uses: actions/checkout@v6
+        with:
+          repository: dreamfarer-space/deepseek-harness-intelligent-ui
+          # Pinned upstream PR #24 merge commit; update only after auditing the new artifact.
+          ref: bfb6b35f7ee94291629796d2b5eb577d20d8fa29
+          path: .deps/deepseek-harness-intelligent-ui
+
+      - name: Verify pinned Intelligent UI renderer
+        run: |
+          test "$(git -C .deps/deepseek-harness-intelligent-ui rev-parse HEAD)" = "bfb6b35f7ee94291629796d2b5eb577d20d8fa29" || { echo '::error::Unexpected renderer source commit'; exit 1; }
+          test "$(git -C .deps/deepseek-harness-intelligent-ui hash-object renderer/renderer.js)" = "b8cb5e17bf7e77f3c9ed374edc0f994f358beeac" || { echo '::error::Unexpected renderer file content'; exit 1; }
+
       - name: Bundle local Android renderers
+        env:
+          DSH_INTELLIGENT_UI_RENDERER_BUNDLE: ${{ github.workspace }}/.deps/deepseek-harness-intelligent-ui/renderer/renderer.js
+          DSH_REQUIRE_INTELLIGENT_UI: 'true'
         run: pnpm --dir apps/android run build:renderers
+
+      - name: Verify bundled Android renderers
+        env:
+          DSH_REQUIRE_INTELLIGENT_UI: 'true'
+        run: node apps/android/scripts/verify-intelligent-ui-renderer.mjs
 
       - name: Generate Android project
         run: pnpm --dir apps/android exec expo prebuild --platform android --no-install

@@ -98,8 +98,12 @@ export async function readCodexSession(
   client: CodexRemoteClient,
   threadId: string,
   permissionPreset = CODEX_PERMISSION_DEFAULT,
+  signal?: AbortSignal,
 ): Promise<CodexSessionRead> {
-  const result = record(await client.request('thread/read', { threadId, includeTurns: false }))
+  const params = { threadId, includeTurns: false }
+  const result = record(await (signal === undefined
+    ? client.request('thread/read', params)
+    : client.request('thread/read', params, signal)))
   const thread = record(result.thread)
   const display = projectCodexThread(thread)
   if (display === undefined || display.nativeId !== threadId) throw new Error(strings.runtime.codexInvalidResponse)
@@ -111,12 +115,16 @@ export async function readCodexHistoryPage(
   threadId: string,
   beforeSeq?: number,
   maxMessages = 60,
+  signal?: AbortSignal,
 ): Promise<SessionHistoryPage> {
-  const page = record(await client.request('dsh/sessionHistory', {
+  const params = {
     threadId,
     ...(beforeSeq === undefined ? {} : { beforeSeq }),
     maxMessages,
-  }))
+  }
+  const page = record(await (signal === undefined
+    ? client.request('dsh/sessionHistory', params)
+    : client.request('dsh/sessionHistory', params, signal)))
   const header = record(page.header)
   if (header.id !== `codex:${threadId}` || !Array.isArray(page.records) || typeof page.hasMore !== 'boolean') {
     throw new Error(strings.runtime.codexInvalidResponse)
@@ -286,8 +294,12 @@ export function codexThreadId(session: RemoteSession): string {
 
 export function codexItemsToChat(items: DisplayHistoryItem[]): ChatItem[] {
   const output: ChatItem[] = []
-  items.forEach((item, index) => {
-    const createdAt = item.createdAt ?? index
+  items.forEach(item => {
+    // Missing upstream time stays unknown until a live row is first received.
+    // Array positions are ordering hints, never wall-clock timestamps.
+    const createdAt = typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) && item.createdAt > 0
+      ? item.createdAt : 0
+    const nativeTime = createdAt > 0 ? { nativeTime: createdAt } : {}
     if (item.kind === 'message' && item.role !== undefined) {
       output.push({
         kind: 'message',
@@ -300,6 +312,7 @@ export function codexItemsToChat(items: DisplayHistoryItem[]): ChatItem[] {
         ...(item.images === undefined || item.images.length === 0 ? {} : { images: item.images }),
         ...(item.role === 'assistant' && item.status === 'running' ? { streaming: true as const } : {}),
         createdAt,
+        ...nativeTime,
       })
       return
     }
@@ -311,13 +324,14 @@ export function codexItemsToChat(items: DisplayHistoryItem[]): ChatItem[] {
         reasoning: item.text ?? '',
         ...(item.status === 'running' ? { streaming: true as const, streamingPhase: 'reasoning' as const } : {}),
         createdAt,
+        ...nativeTime,
       })
       return
     }
     if (item.kind === 'error') {
       output.push({
         kind: 'message', id: item.id, sessionId: item.sessionId, role: 'assistant',
-        text: item.text ?? strings.chat.codexError, createdAt,
+        text: item.text ?? strings.chat.codexError, createdAt, ...nativeTime,
       })
       return
     }
@@ -332,6 +346,7 @@ export function codexItemsToChat(items: DisplayHistoryItem[]): ChatItem[] {
         ...(typeof item.details?.reason === 'string' ? { reason: item.details.reason } : {}),
         ...(item.status === 'running' ? {} : { outcome: 'unavailable' as const }),
         createdAt,
+        ...nativeTime,
       })
       return
     }
@@ -354,6 +369,7 @@ export function codexItemsToChat(items: DisplayHistoryItem[]): ChatItem[] {
         ? 'failed'
         : item.status === 'running' ? 'running' : 'finished',
       createdAt,
+      ...nativeTime,
     })
   })
   return output
@@ -366,19 +382,40 @@ export function mergeCodexLive(current: ChatItem[], live: ChatItem[]): ChatItem[
     let item = rawItem
     if (item.kind === 'message' && item.role === 'user') {
       const messageText = item.text
-      const optimistic = next.findIndex(value => value.kind === 'message'
+      // Text is the only echo correlation codex offers; prefer the same-text
+      // candidate whose image presence matches so queued same-text sends do
+      // not swap attachments, then fall back to FIFO order.
+      const incomingHasImages = item.images !== undefined
+      const textMatches = next.flatMap((value, index) => value.kind === 'message'
         && value.role === 'user'
         && value.id.startsWith('local:')
-        && value.text === messageText)
+        && value.text === messageText
+        // A failed/canceled row is user-owned retry material; a later echo must
+        // not consume it (it belongs to a different send).
+        && value.sendState !== 'failed' && value.sendState !== 'canceled' ? [index] : [])
+      const optimistic = textMatches.find(index => {
+        const value = next[index]!
+        return value.kind === 'message' && value.role === 'user' && (value.images !== undefined) === incomingHasImages
+      }) ?? textMatches[0] ?? -1
       if (optimistic >= 0) {
         const local = next[optimistic]
         if (local?.kind === 'message' && local.images !== undefined) item = { ...item, images: local.images }
+        if (local !== undefined && item.createdAt <= 0) item = { ...item, createdAt: local.createdAt }
         next.splice(optimistic, 1)
       }
     }
     const index = next.findIndex(value => value.id === item.id)
-    if (index < 0) next.push(item)
-    else next[index] = preserveLocalOutcome(next[index]!, item)
+    if (index < 0) next.push(item.createdAt > 0 ? item : { ...item, createdAt: Date.now() })
+    else {
+      const previous = next[index]!
+      // Re-projecting the live timeline must retain both the first receipt time
+      // and any authoritative time already supplied by the history baseline.
+      next[index] = preserveLocalOutcome(previous, {
+        ...item,
+        createdAt: item.createdAt > 0 ? item.createdAt : previous.createdAt,
+        ...(item.nativeTime !== undefined || previous.nativeTime === undefined ? {} : { nativeTime: previous.nativeTime }),
+      })
+    }
   }
   return next
 }
@@ -432,7 +469,9 @@ function parseCodexProject(value: unknown, fallbackPosition: number): CodexProje
 }
 
 async function loadThreads(client: CodexRemoteClient): Promise<Record<string, unknown>[]> {
-  const threads: Record<string, unknown>[] = []
+  // Native catalogs can list several rollout snapshots of the same thread,
+  // including across page boundaries. Project only its newest complete row.
+  const threads = new Map<string, Record<string, unknown>>()
   let cursor: string | undefined
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const result = record(await client.request('thread/list', {
@@ -445,12 +484,15 @@ async function loadThreads(client: CodexRemoteClient): Promise<Record<string, un
     if (!Array.isArray(result.data)) throw new Error(strings.runtime.codexInvalidResponse)
     for (const value of result.data) {
       const thread = record(value)
-      if (string(thread.id) !== undefined) threads.push(thread)
+      const id = string(thread.id)
+      if (id === undefined) continue
+      const previous = threads.get(id)
+      if (previous === undefined || timestamp(thread.updatedAt) > timestamp(previous.updatedAt)) threads.set(id, thread)
     }
     cursor = string(result.nextCursor)
     if (cursor === undefined) break
   }
-  return threads
+  return [...threads.values()]
 }
 
 function projectWorkspace(project: CodexProject): WorkspaceView {

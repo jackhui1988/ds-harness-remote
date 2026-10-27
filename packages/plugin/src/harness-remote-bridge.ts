@@ -1,3 +1,6 @@
+import { compactHistory } from './compact-history.js'
+import { randomUUID } from 'node:crypto'
+import { TerminalCarrierCompat, usesDuplexTerminal } from './terminal-carrier-compat.js'
 import type {
   HarnessApiTransferChunkParams,
   HarnessApiTransferCommitResult,
@@ -10,17 +13,20 @@ import type {
   HarnessRemoteStreamOpenParams,
 } from '@dsh-remote/protocol'
 import {
+  createEvent,
+  encodeMessage,
   HARNESS_API_TRANSFER_CHUNK_BYTES,
   MAX_ACTIVE_TRANSFERS_PER_DIRECTION,
   MAX_ALPHA_STREAMS_PER_CONNECTION,
   MAX_HARNESS_API_TRANSFER_BYTES,
+  MAX_SECURE_MESSAGE_BYTES,
   TRANSFER_IDLE_MS,
 } from '@dsh-remote/protocol'
 import { z } from 'zod'
 import { TerminalPolicy, TERMINAL_CALLS, TERMINAL_STREAMS } from './terminal-policy.js'
 import { harnessSessionGeneration } from './harness-version.js'
 import type { SafeLogger } from './logging.js'
-import { listRemoteDirectory } from './remote-directory-browser.js'
+import { ensureHostWorkspaceDirectory, listRemoteDirectory } from './remote-directory-browser.js'
 import { RpcError } from './rpc-router.js'
 import type { LocalTypertGateway, TypertRpcResult } from './typert-gateway-contract.js'
 import { CodexWorkspaceBridge } from './codex-workspace-bridge.js'
@@ -47,6 +53,7 @@ interface OutgoingTransfer {
   totalChunks: number
   nextIndex: number
   touchedAt: number
+  finish?: (error?: Error) => void
 }
 
 const endpointSchema = z.string().min(1).max(128).regex(/^(?:\$events(?:\/result)?|[A-Za-z0-9_$.-]+\/[A-Za-z0-9_$.-]+)$/)
@@ -55,6 +62,7 @@ const streamOpenSchema = z.object({
   streamId: z.string().min(1).max(128),
   endpoint: endpointSchema,
   payload: z.unknown(),
+  transferFrames: z.boolean().optional(),
 }).strict()
 const streamCloseSchema = z.object({ streamId: z.string().min(1).max(128) }).strict()
 const commandExecuteArgsSchema = z.object({
@@ -118,6 +126,8 @@ export const HARNESS_REMOTE_ALLOWLIST = [
   'goals/edit',
   'goals/pause',
   'goals/resume',
+  'job/list',
+  'job/follow',
   'llm/discoverModels',
   'llm/listConfigurableProviders',
   'llm/listProviders',
@@ -125,7 +135,16 @@ export const HARNESS_REMOTE_ALLOWLIST = [
   'messageFeedback/list',
   'messageFeedback/put',
   'pluginInventory/list',
+  'pluginManager/listBundles',
+  'pluginManager/listPlugins',
+  'pluginManager/setBundleEnabled',
+  'pluginManager/setPluginEnabled',
   'permissionPresets/catalog',
+  'schedule/list',
+  'schedule/catalog',
+  'schedule/history',
+  'schedule/update',
+  'schedule/delete',
   'session/attachment',
   'session/cancel',
   'session/canOpenWorkspacePath',
@@ -137,6 +156,7 @@ export const HARNESS_REMOTE_ALLOWLIST = [
   'session/modelCatalog',
   'session/page',
   'session/prompt',
+  'remoteAccess/follow',
   'session/projections',
   'session/initializeDefaultModel',
   'session/workspacePathApplications',
@@ -153,6 +173,10 @@ export const HARNESS_REMOTE_ALLOWLIST = [
   'subagents/interruptByParent',
   'subagents/list',
   'subagents/prompt',
+  'userQuestions/answer',
+  'userQuestions/attachWait',
+  'claudeCodeMods/watchBand',
+  'claudeCodeMods/pressBand',
   'workspaceFiles/list',
   'workspaceFiles/stat',
   'workspaceFiles/read',
@@ -179,9 +203,12 @@ const allowedEndpoints = new Set<string>(HARNESS_REMOTE_ALLOWLIST)
 
 /** Host-side adapter from the encrypted peer channel to the official alpha Gateway carrier. */
 export class HarnessRemoteBridge {
+  compactHistoryEnabled = false
   private readonly streams = new Map<string, ActiveRemoteStream>()
   private readonly incomingTransfers = new Map<string, IncomingTransfer>()
   private readonly outgoingTransfers = new Map<string, OutgoingTransfer>()
+
+  private readonly terminalCarrier: TerminalCarrierCompat | undefined
 
   constructor(
     private readonly gateway: LocalTypertGateway,
@@ -190,7 +217,9 @@ export class HarnessRemoteBridge {
     private readonly harnessVersion?: string,
     private readonly terminal = new TerminalPolicy(() => false, "", new Map()),
     private readonly codexWorkspace?: CodexWorkspaceBridge,
-  ) {}
+  ) {
+    this.terminalCarrier = usesDuplexTerminal(harnessVersion) ? new TerminalCarrierCompat(gateway) : undefined
+  }
 
   async call(input: unknown): Promise<TypertRpcResult> {
     const params = callSchema.parse(input) as HarnessRemoteCallParams
@@ -202,15 +231,16 @@ export class HarnessRemoteBridge {
         throw new RpcError('PERMISSION_DENIED', 'Remote access settings can only be changed locally on the Host.')
       }
     }
+    await this.checkPluginManagement(params.endpoint, params.payload)
     const reservation = params.endpoint.startsWith('terminal/') ? this.terminal.check(params.endpoint, params.payload) : undefined
     let codexResult: TypertRpcResult | undefined
     if (this.codexWorkspace !== undefined) {
       try {
         codexResult = await this.codexWorkspace.call(params.endpoint, params.payload, AbortSignal.timeout(60_000))
       } catch (error) {
-        // A failed allocation must release the device ownership it reserved.
+        // Release failed allocations only after their process cleanup succeeds.
         if (reservation !== undefined) {
-          this.terminal.result(params.endpoint, params.payload, { ok: false, error: { code: 'FAILED', message: '', details: {} } }, reservation)
+          this.terminal.result(params.endpoint, params.payload, { ok: false, error: { code: error instanceof RpcError ? error.code : 'FAILED', message: '', details: {} } }, reservation)
         }
         throw error
       }
@@ -219,21 +249,36 @@ export class HarnessRemoteBridge {
     if (params.endpoint === 'session/canOpenWorkspacePath') {
       return { ok: true, value: true }
     }
+    if (params.endpoint === 'workspace/create') {
+      const request = requestArgs(params.payload)
+      const folder = typeof request.path === 'string' ? request.path : ''
+      await ensureHostWorkspaceDirectory(folder)
+    }
     const startedAt = performance.now()
     const signal = AbortSignal.timeout(60_000)
     try {
       const nativePayload = normalizeWorkspaceRequestPayload(params.endpoint, params.payload, this.harnessVersion)
       const nativeResult = params.endpoint === 'commands/execute'
         ? await dispatchCommandForHost(this.gateway, params.payload, signal, this.harnessVersion)
-        : await this.gateway.dispatch(params.endpoint, nativePayload, signal)
+        : this.terminalCarrier !== undefined && (params.endpoint === 'terminal/write' || params.endpoint === 'terminal/resize')
+          ? await this.terminalCarrier.call(params.endpoint, nativePayload, signal)
+          : await this.gateway.dispatch(params.endpoint, nativePayload, signal)
       const result = params.endpoint === 'directoryPicker/list' && needsDirectoryFallback(nativeResult)
         ? await this.directoryList(params.payload, signal)
-        : nativeResult
+        : filterRemotePluginInventory(params.endpoint, nativeResult)
       this.logger?.debug('harness remote call ok', {
         endpoint: params.endpoint,
         durationMs: Math.round(performance.now() - startedAt),
       })
-      return reservation === undefined ? result : this.terminal.result(params.endpoint, params.payload, result, reservation)
+      // The native 0.2.x workspace APIs return binary payloads as Uint8Array.
+      // Remote calls cross a JSON-only encrypted frame, so keep the wire
+      // contract stable by converting only the two bounded preview responses
+      // to canonical base64. (Codex/ACP workspace bridges already return the
+      // wire shape and are left unchanged.)
+      const wireResult = normalizeWorkspaceBinaryResult(params.endpoint,
+        this.compactHistoryEnabled && ['session/page', 'session/history', 'subagent/history'].includes(params.endpoint)
+          ? compactHistory(result) : result)
+      return reservation === undefined ? wireResult : this.terminal.result(params.endpoint, params.payload, wireResult, reservation)
     } catch (error) {
       if (reservation !== undefined) this.terminal.result(params.endpoint, params.payload, { ok: false, error: { code: 'FAILED', message: '', details: {} } }, reservation)
       if (params.endpoint === 'directoryPicker/list') {
@@ -347,6 +392,7 @@ export class HarnessRemoteBridge {
     if (transfer === undefined) throw new RpcError('TRANSFER_NOT_FOUND', 'The Harness Remote response transfer is not active.')
     if (params.index !== transfer.nextIndex || params.index >= transfer.totalChunks) {
       this.outgoingTransfers.delete(params.transferId)
+      transfer.finish?.(new Error('Invalid Harness Remote stream transfer order'))
       throw new RpcError('INVALID_MESSAGE', 'Harness Remote response chunks must be read exactly once and in order.')
     }
     const start = params.index * HARNESS_API_TRANSFER_CHUNK_BYTES
@@ -362,6 +408,8 @@ export class HarnessRemoteBridge {
 
   closeTransfer(input: unknown): { closed: boolean; transferId: string } {
     const params = transferIdSchema.parse(input)
+    const transfer = this.outgoingTransfers.get(params.transferId)
+    transfer?.finish?.(transfer.nextIndex === transfer.totalChunks ? undefined : new Error('Incomplete Harness Remote stream transfer'))
     const closed = this.incomingTransfers.delete(params.transferId) || this.outgoingTransfers.delete(params.transferId)
     return { closed, transferId: params.transferId }
   }
@@ -369,6 +417,7 @@ export class HarnessRemoteBridge {
   async openStream(input: unknown): Promise<{ opened: true; streamId: string }> {
     const params = streamOpenSchema.parse(input) as HarnessRemoteStreamOpenParams
     this.assertAllowed(params.endpoint)
+    if (params.endpoint.startsWith('pluginManager/')) throw new RpcError('METHOD_NOT_ALLOWED', 'Plugin management endpoints are not streams.')
     if (params.endpoint.startsWith('settings/')) throw new RpcError('METHOD_NOT_ALLOWED', 'Settings endpoints are not streams.')
     if (TERMINAL_CALLS.has(params.endpoint)) throw new RpcError('METHOD_NOT_ALLOWED', 'This terminal endpoint is not a stream.')
     if (TERMINAL_STREAMS.has(params.endpoint)) this.terminal.check(params.endpoint, params.payload)
@@ -381,14 +430,16 @@ export class HarnessRemoteBridge {
     let source: AsyncIterable<unknown>
     try {
       source = (this.codexWorkspace === undefined ? undefined : await this.codexWorkspace.open(params.endpoint, params.payload, controller.signal))
-        ?? await this.gateway.open(params.endpoint, normalizeWorkspaceChangesPayload(params.endpoint, params.payload, this.harnessVersion), controller.signal)
+        ?? await (params.endpoint === 'terminal/follow' && this.terminalCarrier !== undefined
+          ? this.terminalCarrier.open(params.payload, controller.signal)
+          : this.gateway.open(params.endpoint, normalizeWorkspaceChangesPayload(params.endpoint, params.payload, this.harnessVersion), controller.signal))
       controller.signal.throwIfAborted()
     } catch (error) {
       this.streams.delete(params.streamId)
       controller.abort()
       throw error
     }
-    void this.pump(params.streamId, source, controller.signal)
+    void this.pump(params.streamId, source, controller.signal, params.endpoint === 'session/follow', params.transferFrames)
     return { opened: true, streamId: params.streamId }
   }
 
@@ -408,7 +459,32 @@ export class HarnessRemoteBridge {
     this.incomingTransfers.clear()
     this.outgoingTransfers.clear()
     for (const [, stream] of streams) stream.controller.abort(reason)
-    await this.codexWorkspace?.closeAll()
+    await Promise.all([this.gateway.dispose?.(), this.codexWorkspace?.closeAll()])
+  }
+
+  private async checkPluginManagement(endpoint: string, payload: unknown): Promise<void> {
+    if (endpoint !== 'pluginManager/setPluginEnabled' && endpoint !== 'pluginManager/setBundleEnabled') return
+    const plugin = endpoint === 'pluginManager/setPluginEnabled'
+    const key = plugin ? 'id' : 'name'
+    // Validate the actual Typert argument envelope; never authorize a nested alias
+    // while forwarding different top-level arguments to the official Gateway.
+    const parsed = z.object({ args: z.object({
+      [key]: z.string().min(1).max(4096),
+      enabled: z.boolean(),
+    }).strict() }).strict().safeParse(payload)
+    if (!parsed.success) throw new RpcError('INVALID_MESSAGE', 'Invalid plugin enablement request.')
+    const args = parsed.data.args
+    const result = await this.gateway.dispatch(plugin ? 'pluginManager/listPlugins' : 'pluginManager/listBundles', { args: {} }, AbortSignal.timeout(60_000))
+    if (!result.ok || !Array.isArray(result.value)) throw new RpcError('PERMISSION_DENIED', 'Cannot verify the Host plugin inventory.')
+    const row = result.value.find(value => isRecord(value) && value[plugin ? 'entryId' : 'name'] === args[key])
+    if (!isRecord(row) || row.readOnlyReason !== undefined) throw new RpcError('PERMISSION_DENIED', 'The Host plugin cannot be changed remotely.')
+    const remoteModule = (value: unknown): boolean => typeof value === 'string'
+      && /^(?:ds-harness-remote|dsh-remote)(?:\/|$)/.test(value)
+    if (remoteModule(plugin ? row.moduleName : row.name)
+      || (!plugin && (!Array.isArray(row.rows) || row.rows.some(value => !isRecord(value) || remoteModule(value.moduleName))
+        || (Array.isArray(row.overrides) && row.overrides.some(value => remoteModule(value) || value === 'ds-harness-remote-tui'))))) {
+      throw new RpcError('PERMISSION_DENIED', 'The Remote plugin can only be enabled or disabled locally on the Host.')
+    }
   }
 
   private assertAllowed(endpoint: string): void {
@@ -420,17 +496,23 @@ export class HarnessRemoteBridge {
     }
   }
 
-  private async pump(streamId: string, source: AsyncIterable<unknown>, signal: AbortSignal): Promise<void> {
+  private async pump(streamId: string, source: AsyncIterable<unknown>, signal: AbortSignal, historyFollow = false, transferFrames = false): Promise<void> {
     let reason: HarnessRemoteStreamClosedData['reason'] = 'completed'
     let failure: HarnessRemoteStreamClosedData['failure']
     try {
       for await (const value of source) {
         if (signal.aborted) break
-        await this.publish('harness.remote.frame', {
+        const frame: HarnessRemoteFrameData = {
           streamId,
           hasValue: true,
-          ...(value === undefined ? {} : { value }),
-        })
+          ...(value === undefined ? {} : { value: historyFollow && this.compactHistoryEnabled && isCompactSnapshot(value) ? compactHistory(value) : value }),
+        }
+        if (encodeMessage(createEvent('harness.remote.frame', frame)).byteLength > MAX_SECURE_MESSAGE_BYTES) {
+          if (!transferFrames) throw new Error('Oversized Harness Remote frame')
+          await this.transferStreamFrame(frame, signal)
+        } else {
+          await this.publish('harness.remote.frame', frame)
+        }
       }
       if (signal.aborted) reason = 'cancelled'
     } catch (error) {
@@ -446,10 +528,47 @@ export class HarnessRemoteBridge {
     }
   }
 
+  /** Keep the source paused until the Client reads and releases this exact item. */
+  private async transferStreamFrame(frame: HarnessRemoteFrameData, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    this.pruneTransfers()
+    const bytes = new TextEncoder().encode(JSON.stringify(frame))
+    if (bytes.byteLength > MAX_HARNESS_API_TRANSFER_BYTES) throw new Error('Harness Remote stream item exceeds the bounded transfer limit')
+    if (this.outgoingTransfers.size >= MAX_ACTIVE_TRANSFERS) throw new Error('Too many Harness Remote response transfers are active')
+    const transferId = randomUUID()
+    const totalChunks = Math.ceil(bytes.byteLength / HARNESS_API_TRANSFER_CHUNK_BYTES)
+    let finish!: (error?: Error) => void
+    const completed = new Promise<void>((resolve, reject) => { finish = error => error === undefined ? resolve() : reject(error) })
+    // Attach a rejection handler before publishing; cancellation may race the write.
+    void completed.catch(() => undefined)
+    const transfer: OutgoingTransfer = { bytes, totalChunks, nextIndex: 0, touchedAt: Date.now(), finish }
+    this.outgoingTransfers.set(transferId, transfer)
+    const onAbort = () => finish(new Error('Harness Remote stream transfer cancelled'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    const timer = setInterval(() => {
+      if (Date.now() - transfer.touchedAt >= TRANSFER_IDLE_MS) finish(new Error('Harness Remote stream transfer timed out'))
+    }, 1000)
+    timer.unref()
+    try {
+      await this.publish('harness.remote.frame', {
+        streamId: frame.streamId, hasValue: true,
+        transfer: { kind: 'chunked', transferId, totalBytes: bytes.byteLength, totalChunks },
+      })
+      await completed
+    } finally {
+      clearInterval(timer)
+      signal.removeEventListener('abort', onAbort)
+      this.outgoingTransfers.delete(transferId)
+    }
+  }
+
   private pruneTransfers(): void {
     const cutoff = Date.now() - TRANSFER_IDLE_MS
     for (const [id, transfer] of this.incomingTransfers) if (transfer.touchedAt < cutoff) this.incomingTransfers.delete(id)
-    for (const [id, transfer] of this.outgoingTransfers) if (transfer.touchedAt < cutoff) this.outgoingTransfers.delete(id)
+    for (const [id, transfer] of this.outgoingTransfers) if (transfer.touchedAt < cutoff) {
+      this.outgoingTransfers.delete(id)
+      transfer.finish?.(new Error('Harness Remote stream transfer timed out'))
+    }
   }
 }
 
@@ -537,6 +656,40 @@ function decodeCanonicalBase64(value: string): Uint8Array {
   return bytes
 }
 
+function normalizeWorkspaceBinaryResult(endpoint: string, result: TypertRpcResult): TypertRpcResult {
+  if (result.ok !== true || (endpoint !== 'workspaceFiles/readBytes' && endpoint !== 'officeToPdf/render')) return result
+  if (!isJsonRecord(result.value)) return result
+  const directBytes = isBinary(result.value.data) ? result.value.data : undefined
+  const attachmentBytes = directBytes === undefined ? attachmentAt(result, ['data']) : undefined
+  if (directBytes === undefined && attachmentBytes === undefined) return result
+  const bytes = directBytes ?? attachmentBytes!
+  return {
+    ok: true,
+    value: {
+      ...result.value,
+      data: Buffer.from(bytes).toString('base64'),
+    },
+  }
+}
+
+function attachmentAt(result: TypertRpcResult, path: readonly string[]): Uint8Array | undefined {
+  const attachments = (result as TypertRpcResult & { attachments?: unknown }).attachments
+  if (!Array.isArray(attachments)) return undefined
+  const attachment = attachments.find(item => {
+    if (!isJsonRecord(item) || !Array.isArray(item.path) || item.path.length !== path.length) return false
+    return item.path.every((part, index) => part === path[index])
+  })
+  return isJsonRecord(attachment) && isBinary(attachment.bytes) ? attachment.bytes : undefined
+}
+
+function isBinary(value: unknown): value is Uint8Array {
+  return value instanceof Uint8Array
+}
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
 function concatChunks(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
   const result = new Uint8Array(totalBytes)
   let offset = 0
@@ -560,6 +713,28 @@ function needsDirectoryFallback(result: TypertRpcResult): boolean {
     || message.includes('directory-picker-unavailable')
 }
 
+/** Hide this transport's own controls only in the remote inventory projection. */
+function filterRemotePluginInventory(endpoint: string, result: TypertRpcResult): TypertRpcResult {
+  if (!result.ok) return result
+  const isRemote = (value: unknown): boolean => typeof value === 'string'
+    && /^(?:ds-harness-remote|dsh-remote)(?:\/|$)/.test(value)
+  const filterEntries = (entries: unknown[]): unknown[] => entries.filter(entry =>
+    !isRecord(entry) || !isRemote(entry.moduleName))
+  if (endpoint === 'pluginManager/listPlugins' && Array.isArray(result.value)) {
+    return { ...result, value: filterEntries(result.value) }
+  }
+  if (endpoint === 'pluginManager/listBundles' && Array.isArray(result.value)) {
+    return { ...result, value: result.value
+      .filter(bundle => !isRecord(bundle) || !isRemote(bundle.name))
+      .map(bundle => isRecord(bundle) && Array.isArray(bundle.rows)
+        ? { ...bundle, rows: filterEntries(bundle.rows) } : bundle) }
+  }
+  if (endpoint === 'pluginInventory/list' && isRecord(result.value) && Array.isArray(result.value.entries)) {
+    return { ...result, value: { ...result.value, entries: filterEntries(result.value.entries) } }
+  }
+  return result
+}
+
 function requestArgs(payload: unknown): Record<string, unknown> {
   const root = record(payload)
   const args = isRecord(root.args) ? root.args : root
@@ -572,4 +747,8 @@ function record(value: unknown): Record<string, unknown> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isCompactSnapshot(value: unknown): boolean {
+  return value !== null && typeof value === 'object' && (value as { type?: unknown }).type === 'snapshot'
 }

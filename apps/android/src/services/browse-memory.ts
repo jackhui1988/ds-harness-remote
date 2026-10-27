@@ -1,0 +1,131 @@
+import { strings } from '../locales/i18n'
+import { create } from 'zustand'
+const filesystem = () => import('expo-file-system/legacy')
+import { encryptFrame, decryptFrame, fromBase64Url, toBase64Url } from '@dsh-remote/crypto'
+import type { PromptImage, RemoteDevice, RemoteSession, ServerConfig, WorkspaceView } from '../types'
+
+export type ReadingPosition = { key?: string; offset: number; atBottom: boolean }
+export type BrowseEntry = {
+  draft?: string; images?: PromptImage[]; position?: ReadingPosition; starred?: boolean
+  seenAt?: number; visitedAt?: number; session?: RemoteSession
+}
+type Snapshot = {
+  entries: Record<string, BrowseEntry>
+  catalogs: Record<string, { workspaces: WorkspaceView[]; sessions: RemoteSession[] }>
+  hostModes: Record<string, 'agent' | 'bot'>
+  resume: boolean; notifications: boolean
+  last?: { scope: string; deviceId: string; sessionId: string }
+}
+type Memory = Snapshot & { ready: boolean; error?: string }
+const empty = (): Snapshot => ({ entries: {}, catalogs: {}, hostModes: {}, resume: false, notifications: true })
+export const useBrowseMemory = create<Memory>(() => ({ ...empty(), ready: false }))
+export const browseScope = (state: {config?: ServerConfig; selectedDevice?: RemoteDevice}): string => JSON.stringify([
+  state.config?.baseUrl, state.config?.account, state.selectedDevice?.deviceId, state.selectedDevice?.identityKey,
+])
+export const browseKey = (scope: string, id: string): string => JSON.stringify([scope, id])
+let key: Uint8Array | undefined
+let timer: ReturnType<typeof setTimeout> | undefined
+let writes = Promise.resolve()
+let epoch = 0
+const file = (fs: typeof import('expo-file-system/legacy')) => `${fs.documentDirectory}remote-browse.enc`
+const keyName = 'dshremote.browse-key.v1'
+const aad = 'dsh-remote-private-browse-v1'
+
+function safeSession(session: RemoteSession): RemoteSession {
+  return { sessionId: session.sessionId, nativeId: session.nativeId, backend: session.backend,
+    title: session.title, cwd: session.cwd, updatedAt: session.updatedAt, blank: session.blank,
+    parentSessionId: session.parentSessionId, running: false,
+    projections: {values: {remoteStatusKnown: false, codexStatus: 'unknown'}} }
+}
+function restoreCatalog(catalog: Snapshot['catalogs'][string]): Snapshot['catalogs'][string] {
+  // Earlier clients may have cached repeated native catalog rows. Keep drafts/stars
+  // keyed by the same ID while restoring one preview per backend and thread.
+  const sessions = new Map<string, RemoteSession>()
+  for (const session of catalog.sessions) {
+    const id = JSON.stringify([session.backend ?? 'harness', session.sessionId])
+    const previous = sessions.get(id)
+    if (previous === undefined || session.updatedAt > previous.updatedAt) sessions.set(id, safeSession(session))
+  }
+  return {sessions: [...sessions.values()], workspaces: catalog.workspaces.map(workspace => ({
+    ...workspace, sessionIds: [...new Set(workspace.sessionIds)],
+  }))}
+}
+/** Persist browsing preferences only, never message bodies or image bytes. */
+function savedEntry(value: BrowseEntry): BrowseEntry {
+  return { draft: value.draft, position: value.position, starred: value.starred,
+    seenAt: value.seenAt, visitedAt: value.visitedAt,
+    session: value.session === undefined ? undefined : safeSession(value.session) }
+}
+function snapshot(): Snapshot {
+  const state = useBrowseMemory.getState()
+  const entries = Object.fromEntries(Object.entries(state.entries).map(([id, value]) => [id, savedEntry(value)]))
+  return {entries, catalogs: state.catalogs, hostModes: state.hostModes, resume: state.resume, notifications: state.notifications, last: state.last}
+}
+export function flushBrowseMemory(): Promise<void> {
+  if (timer !== undefined) {clearTimeout(timer); timer = undefined}
+  if (!useBrowseMemory.getState().ready || key === undefined) return writes
+  const data = snapshot(), captured = epoch, secret = key
+  writes = writes.catch(() => undefined).then(async () => {
+    if (captured !== epoch) return
+    const encoded = new TextEncoder().encode(JSON.stringify(data))
+    const encrypted = JSON.stringify(encryptFrame(secret, encoded, aad))
+    const FileSystem = await filesystem()
+    await FileSystem.writeAsStringAsync(`${file(FileSystem)}.tmp`, encrypted)
+    await FileSystem.moveAsync({from: `${file(FileSystem)}.tmp`, to: file(FileSystem)})
+  }).catch(() => {useBrowseMemory.setState({error: strings.comfort.cacheSaveFailed})})
+  return writes
+}
+function schedule() {
+  if (timer !== undefined) clearTimeout(timer)
+  timer = setTimeout(() => {void flushBrowseMemory()}, 600)
+}
+export async function hydrateBrowseMemory(): Promise<void> {
+  if (useBrowseMemory.getState().ready) return
+  try {
+    const SecureStore = await import('expo-secure-store')
+    const Crypto = await import('expo-crypto')
+    const FileSystem = await filesystem()
+    const savedKey = await SecureStore.getItemAsync(keyName)
+    if (savedKey === null) {
+      key = Crypto.getRandomBytes(32)
+      await SecureStore.setItemAsync(keyName, toBase64Url(key), {keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY})
+    } else key = fromBase64Url(savedKey)
+    const info = await FileSystem.getInfoAsync(file(FileSystem))
+    if (info.exists) {
+      const encrypted = JSON.parse(await FileSystem.readAsStringAsync(file(FileSystem)))
+      const data = JSON.parse(new TextDecoder().decode(decryptFrame(key, encrypted, aad))) as Snapshot
+      const catalogs = Object.fromEntries(Object.entries(data.catalogs).map(([scope, catalog]) => [scope, restoreCatalog(catalog)]))
+      const entries = Object.fromEntries(Object.entries(data.entries).map(([id, value]) => [id, savedEntry(value)]))
+      useBrowseMemory.setState({...empty(), ...data, entries, catalogs, ready: true})
+      // Remove legacy text previews from disk without losing drafts or preferences.
+      if (Object.values(data.entries).some(value => Object.hasOwn(value, 'messages'))) await flushBrowseMemory()
+    } else useBrowseMemory.setState({ready: true})
+  } catch {useBrowseMemory.setState({ready: true, error: strings.comfort.cacheRestoreFailed})}
+}
+export function updateBrowseEntry(scope: string, id: string, patch: Partial<BrowseEntry>): void {
+  const entryKey = browseKey(scope, id)
+  useBrowseMemory.setState(state => ({entries: {...state.entries, [entryKey]: {...state.entries[entryKey], ...patch}}}))
+  schedule()
+}
+export function saveBrowseCatalog(scope: string, workspaces: WorkspaceView[], sessions: RemoteSession[]): void {
+  const catalog = {workspaces, sessions: sessions.map(safeSession)}
+  if (JSON.stringify(useBrowseMemory.getState().catalogs[scope]) === JSON.stringify(catalog)) return
+  useBrowseMemory.setState(state => ({catalogs: {...state.catalogs, [scope]: catalog}}))
+  schedule()
+}
+export function browsePreference(patch: Partial<Pick<Snapshot, 'resume' | 'notifications' | 'last'>>): void {
+  useBrowseMemory.setState(patch); schedule()
+}
+export async function clearBrowseMemory(): Promise<void> {
+  ++epoch
+  if (timer !== undefined) {clearTimeout(timer); timer = undefined}
+  await writes
+  useBrowseMemory.setState({...empty(), error: undefined})
+  await flushBrowseMemory()
+}
+
+/** Local display preference, isolated by server, account, device and pinned identity. */
+export function saveHostMode(scope: string, mode: 'agent' | 'bot'): void {
+  useBrowseMemory.setState(state => ({hostModes: {...state.hostModes, [scope]: mode}}))
+  void flushBrowseMemory()
+}

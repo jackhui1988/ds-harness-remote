@@ -5,7 +5,7 @@ import {
 } from '@dsh-remote/protocol'
 import type { Credentials, DeviceIdentity, RemoteHost } from './types.js'
 
-const CLIENT_VERSION = '0.3.29'
+const CLIENT_VERSION = '0.5.20'
 
 export class ServerApi {
   readonly baseUrl: string

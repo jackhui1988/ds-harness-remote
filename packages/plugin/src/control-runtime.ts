@@ -1,6 +1,6 @@
 import { hostname } from 'node:os'
 import { execFileSync } from 'node:child_process'
-import type { RpcResult } from '@deepseek-ai/dsh-host-apiproxy/api'
+import type { ControlResult } from './control-result.js'
 import { resolveConfig, type Config, type ConfigInput, type ResolvedConfig } from './config.js'
 import {
   ClientModeError,
@@ -14,6 +14,8 @@ import { ClientServerApi, HostServerApi } from './server-api.js'
 import { ServerCredentialStore } from './server-credentials.js'
 import { registerControlRoute, type HostWebServerLike } from './control-route.js'
 import { ControlStatusStream } from './control-stream.js'
+import { codexBinaryCandidates } from './codex/domain.js'
+import { cursorBinaryCandidates } from './acp/gateway.js'
 
 export interface PluginSettingsView {
   config: Config
@@ -48,12 +50,19 @@ export interface PluginSettingsBinding {
 
 /** Loopback-only control plane shared by Local/Remote switching and plugin setup. */
 export class PluginControlRuntime {
+  private logoutFlight?: Promise<PluginSettingsView>
+  private serverSwitchFlight?: Promise<PluginSettingsView>
+
   constructor(
-    private readonly config: ResolvedConfig,
+    private config: ResolvedConfig,
     private readonly identityDirectory: string,
     private readonly settings: PluginSettingsBinding | undefined,
-    private readonly client: ClientModeRuntime | undefined,
-    private readonly host: HostAuthorizationControl | undefined,
+    private client: ClientModeRuntime | undefined,
+    private host: HostAuthorizationControl | undefined,
+    private readonly switchServer?: (config: ResolvedConfig) => Promise<{
+      client: ClientModeRuntime | undefined
+      host: HostAuthorizationControl
+    }>,
   ) {}
 
   register(connection: HostConnectionHandle, webServer?: HostWebServerLike): () => Promise<void> {
@@ -77,14 +86,17 @@ export class PluginControlRuntime {
     return result.value
   }
 
-  private async handle(endpoint: string, payload: unknown, signal: AbortSignal): Promise<RpcResult<unknown>> {
+  private async handle(endpoint: string, payload: unknown, signal: AbortSignal): Promise<ControlResult<unknown>> {
     try {
+      // A request arriving during replacement must use the new Server runtime.
+      if (endpoint !== 'settings.server.set') await this.serverSwitchFlight
       if (endpoint === 'settings.development.set') return ok(await this.setDevelopment(payload))
       if (endpoint === 'settings.get') return ok(await this.settingsView())
       if (endpoint === 'settings.configure') return ok(await this.configure(payload))
       if (endpoint === 'settings.server.set') return ok(await this.setServer(payload))
       if (endpoint === 'settings.role.set') return ok(await this.setRole(payload))
       if (endpoint === 'settings.codex.set') return ok(await this.setCodex(payload))
+      if (endpoint === 'settings.cursor.set') return ok(await this.setCursor(payload))
       if (endpoint === 'settings.acp.set') return ok(await this.setAcp(payload))
       if (endpoint === 'settings.acp.add') return ok(await this.addAcp(payload))
       if (endpoint === 'settings.acp.remove') return ok(await this.removeAcp(payload))
@@ -152,7 +164,7 @@ export class PluginControlRuntime {
     const identities = new IdentityStore({
       directory: serverStorageDirectory(this.identityDirectory, next.serverUrl!, value.role),
     })
-    const identity = await identities.loadOrCreate(hostname())
+    let identity = await identities.loadOrCreate(hostname())
     const api = value.role === 'host'
       ? new HostServerApi(next.serverUrl!, new ServerCredentialStore(identities.directory))
       : new ClientServerApi(next.serverUrl!, new ServerCredentialStore(identities.directory))
@@ -163,7 +175,10 @@ export class PluginControlRuntime {
       if (typeof value.email !== 'string' || typeof value.password !== 'string') {
         throw new ClientModeError('INVALID_MESSAGE', 'Email and password are required for account authorization.')
       }
-      authorization = await api.authorizeWithAccount(identity, value.email, value.password)
+      authorization = await api.authorizeWithAccount(identity, value.email, value.password, async () => {
+        identity = await identities.reset(hostname())
+        return identity
+      })
     }
     if (value.role === 'client' && resolveConfig(this.settings.get()).hostControl?.enabled !== false) {
       await this.client?.authorizeHostByDefault()
@@ -178,6 +193,20 @@ export class PluginControlRuntime {
   }
 
   private async setServer(payload: unknown): Promise<PluginSettingsView> {
+    if (this.serverSwitchFlight !== undefined) {
+      throw new ClientModeError('SERVER_SWITCH_BUSY', 'A Server switch is already in progress.')
+    }
+    const flight = this.applyServer(payload)
+    this.serverSwitchFlight = flight
+    try {
+      return await flight
+    } finally {
+      if (this.serverSwitchFlight === flight) this.serverSwitchFlight = undefined
+    }
+  }
+
+  private async applyServer(payload: unknown): Promise<PluginSettingsView> {
+    await this.logoutFlight
     if (this.settings === undefined) {
       throw new ClientModeError('SETTINGS_UNAVAILABLE', 'DSH user settings are unavailable in this profile.')
     }
@@ -188,6 +217,15 @@ export class PluginControlRuntime {
     const current = editableConfig(resolveConfig(this.settings.get()))
     const next = resolveConfig({ ...current, serverUrl: value.serverUrl })
     await this.settings.replace(editableConfig(next))
+    if (this.switchServer !== undefined) {
+      if (next.serverUrl !== this.config.serverUrl) {
+        const runtimes = await this.switchServer(next)
+        this.client = runtimes.client
+        this.host = runtimes.host
+      }
+      this.config = next
+      return { ...await this.settingsView(), applies: 'live' }
+    }
     return this.settingsView()
   }
 
@@ -237,13 +275,29 @@ export class PluginControlRuntime {
     if (typeof enabled !== 'boolean') {
       throw new ClientModeError('INVALID_MESSAGE', 'Codex Remote enabled must be a boolean.')
     }
+    return this.setAcp({ backend: 'codex', enabled })
+  }
+
+  private async setCursor(payload: unknown): Promise<PluginSettingsView> {
+    if (this.settings === undefined) {
+      throw new ClientModeError('SETTINGS_UNAVAILABLE', 'DSH user settings are unavailable in this profile.')
+    }
+    const enabled = record(payload).enabled
+    if (typeof enabled !== 'boolean') {
+      throw new ClientModeError('INVALID_MESSAGE', 'Cursor Remote enabled must be a boolean.')
+    }
     const current = editableConfig(resolveConfig(this.settings.get()))
     const next = resolveConfig({
       ...current,
-      codex: { ...current.codex, enabled },
+      cursor: { ...current.cursor, enabled },
+      acp: {
+        enabled: enabled || current.acp?.enabled === true,
+        backends: current.acp?.backends?.map(item => item.id === 'cursor' ? { ...item, enabled } : item),
+      },
     })
     await this.settings.replace(editableConfig(next))
-    return this.settingsView()
+    await this.host?.setAgentBackends?.(resolveConfig(this.settings.get()))
+    return { ...await this.settingsView(), applies: 'live' }
   }
 
   private async setAcp(payload: unknown): Promise<PluginSettingsView> {
@@ -253,9 +307,16 @@ export class PluginControlRuntime {
     const enabled = value.enabled
     if (typeof backend !== 'string' || typeof enabled !== 'boolean') throw new ClientModeError('INVALID_MESSAGE', 'ACP backend and enabled are required.')
     const current = resolveConfig(this.settings.get())
-    const backends = current.acp?.backends.map(item => item.id === backend ? { ...item, enabled } : item) ?? []
-    await this.settings.replace({ ...editableConfig(current), acp: { enabled: current.acp?.enabled ?? true, backends } })
-    return this.settingsView()
+    if (!current.acp?.backends.some(item => item.id === backend)) throw new ClientModeError('INVALID_MESSAGE', 'Unknown ACP backend.')
+    const backends = current.acp.backends.map(item => item.id === backend ? { ...item, enabled } : item)
+    await this.settings.replace({
+      ...editableConfig(current),
+      ...(backend === 'cursor' ? { cursor: { ...current.cursor, enabled } } : {}),
+      ...(backend === 'codex' ? { codex: { ...current.codex, enabled } } : {}),
+      acp: { enabled: enabled || current.acp.enabled, backends },
+    })
+    await this.host?.setAgentBackends?.(resolveConfig(this.settings.get()))
+    return { ...await this.settingsView(), applies: 'live' }
   }
 
   private async addAcp(payload: unknown): Promise<PluginSettingsView> {
@@ -265,23 +326,25 @@ export class PluginControlRuntime {
       throw new ClientModeError('INVALID_MESSAGE', 'ACP name, command, and arguments are required.')
     }
     const current = resolveConfig(this.settings.get())
+    if (value.id === 'kimi') throw new ClientModeError('INVALID_MESSAGE', 'Kimi is not implemented.')
     if (current.acp?.backends.some(item => item.id === value.id)) throw new ClientModeError('INVALID_MESSAGE', 'ACP backend already exists.')
     const backends = [...(current.acp?.backends ?? []), { id: value.id, command: value.command, args: value.args, enabled: false }]
     const next = resolveConfig({ ...editableConfig(current), acp: { enabled: current.acp?.enabled ?? true, backends } })
     await this.settings.replace(editableConfig(next))
-    return this.settingsView()
+    await this.host?.setAgentBackends?.(resolveConfig(this.settings.get()))
+    return { ...await this.settingsView(), applies: 'live' }
   }
 
   private async removeAcp(payload: unknown): Promise<PluginSettingsView> {
     if (this.settings === undefined) throw new ClientModeError('SETTINGS_UNAVAILABLE', 'DSH user settings are unavailable in this profile.')
     const id = record(payload).id
-    if (typeof id !== 'string' || ['codex', 'cursor', 'kimi'].includes(id)) throw new ClientModeError('INVALID_MESSAGE', 'Only custom ACP backends can be removed.')
+    if (typeof id !== 'string' || ['codex', 'cursor', 'antigravity', 'pi', 'claude', 'opencode'].includes(id)) throw new ClientModeError('INVALID_MESSAGE', 'Only custom ACP backends can be removed.')
     const current = resolveConfig(this.settings.get())
     const backends = (current.acp?.backends ?? []).filter(item => item.id !== id)
     await this.settings.replace(editableConfig({ ...current, acp: { enabled: current.acp?.enabled ?? true, backends } }))
-    return this.settingsView()
+    await this.host?.setAgentBackends?.(resolveConfig(this.settings.get()))
+    return { ...await this.settingsView(), applies: 'live' }
   }
-
   private async authorizeOwnedRole(
     serverUrl: string,
     sourceRole: 'host' | 'client',
@@ -304,20 +367,31 @@ export class PluginControlRuntime {
     await targetApi.authorizeOwnedRole(targetIdentity, sourceCredentials.accessToken, sourceCredentials.account)
   }
 
-  private async logout(): Promise<PluginSettingsView> {
-    if (this.settings === undefined) {
-      throw new ClientModeError('SETTINGS_UNAVAILABLE', 'DSH user settings are unavailable in this profile.')
-    }
-    const config = resolveConfig(this.settings.get())
+  private logout(): Promise<PluginSettingsView> {
+    if (this.logoutFlight !== undefined) return this.logoutFlight
+    const task = this.clearAuthorization()
+    this.logoutFlight = task
+    void task.finally(() => {
+      if (this.logoutFlight === task) this.logoutFlight = undefined
+    }).catch(() => undefined)
+    return task
+  }
+
+  private async clearAuthorization(): Promise<PluginSettingsView> {
+    const config = this.settings === undefined ? this.config : resolveConfig(this.settings.get())
     if (config.serverUrl !== undefined) {
-      await Promise.all([
+      const runtimes = await Promise.allSettled([
         this.client?.clearClientAuthorization(),
         this.host?.clearHostAuthorization(),
       ])
-      await Promise.all((['host', 'client'] as const).map(async role => {
+      const stores = await Promise.allSettled((['host', 'client'] as const).map(async role => {
         const directory = serverStorageDirectory(this.identityDirectory, config.serverUrl!, role)
         await new ServerCredentialStore(directory).clear()
       }))
+      // A failed revocation must not skip the other role or leave its local
+      // credential behind. Report failure only after every cleanup settles.
+      const failure = [...runtimes, ...stores].find(result => result.status === 'rejected')
+      if (failure?.status === 'rejected') throw failure.reason
     }
     return this.settingsView()
   }
@@ -333,7 +407,7 @@ export class PluginControlRuntime {
       writable: this.settings !== undefined,
       applies: 'restart',
       associations,
-      acpAvailability: Object.fromEntries((config.acp?.backends ?? []).map(item => [item.id, commandAvailable(item.command ?? '')])),
+      acpAvailability: Object.fromEntries((config.acp?.backends ?? []).map(item => [item.id, backendCommandAvailable(item.id, item.command ?? '')])),
       ...(association === undefined ? {} : { association }),
     }
   }
@@ -374,6 +448,12 @@ export class PluginControlRuntime {
   }
 }
 
+function backendCommandAvailable(backend: string, command: string): boolean {
+  const candidates = backend === 'codex' ? codexBinaryCandidates(command)
+    : backend === 'cursor' || backend === 'antigravity' || backend === 'opencode' ? cursorBinaryCandidates(command) : [command]
+  return candidates.some(commandAvailable)
+}
+
 function commandAvailable(command: string): boolean {
   try { execFileSync(process.platform === 'win32' ? 'where' : 'which', [command], { stdio: 'ignore' }); return true } catch { return false }
 }
@@ -399,6 +479,10 @@ function editableConfig(config: ResolvedConfig): Config {
       enabled: config.codex.enabled,
       binary: config.codex.binary,
     },
+    cursor: {
+      enabled: config.cursor.enabled,
+      binary: config.cursor.binary,
+    },
     ...(config.acp === undefined ? {} : { acp: { enabled: config.acp.enabled, backends: config.acp.backends } }),
   }
 }
@@ -412,9 +496,9 @@ function record(value: unknown): Record<string, unknown> {
   return value
 }
 
-function ok(value: unknown): RpcResult<unknown> { return { ok: true, value } }
+function ok(value: unknown): ControlResult<unknown> { return { ok: true, value } }
 
-function fail(error: unknown): RpcResult<unknown> {
+function fail(error: unknown): ControlResult<unknown> {
   const source = error instanceof Error ? error : undefined
   const remoteCode = source !== undefined && 'code' in source && typeof source.code === 'string'
     ? source.code

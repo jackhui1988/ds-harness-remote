@@ -3,12 +3,12 @@ import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from 'react-nat
 import { WebView } from 'react-native-webview'
 import { CirclePlus } from 'lucide-react-native'
 import { requireSessionTools } from '../state/store'
-import { createNativeRpcId } from '../services/api-proxy'
+import { createNativeRpcId } from '../services/rpc-id'
 import { TerminalAttachment } from '../services/terminal-attachment'
 import type { TerminalInfo } from '../services/session-tools'
 import { terminalHtml } from '../generated/terminal-html'
 import { strings as t } from '../locales/i18n'
-import { Button, IconButton, TopBar } from '../ui/components'
+import { BlurHeaderFrame, Button, IconButton, TopBar } from '../ui/components'
 import { useTheme } from '../ui/theme-context'
 import { spacing, type } from '../ui/theme'
 import { sessionToolsError } from './session-tools-error'
@@ -47,7 +47,7 @@ export function TerminalPanel({ sessionId, onClose }: { sessionId: string; onClo
   useEffect(() => {
     let cancelled = false
     setBusy(true); setError(undefined)
-    void Promise.resolve().then(() => requireSessionTools().listTerminals(sessionId))
+    void Promise.resolve().then(() => requireSessionTools(sessionId).listTerminals(sessionId))
       .then(async result => {
         if (cancelled) return
         setItems(result)
@@ -66,7 +66,7 @@ export function TerminalPanel({ sessionId, onClose }: { sessionId: string; onClo
     let cancelled = false
     setError(undefined)
     const run = async () => {
-      const tools = requireSessionTools()
+      const tools = requireSessionTools(sessionId)
       const environment = await tools.terminalEnvironment(sessionId)
       if (cancelled) return
       limits.current = environment
@@ -112,7 +112,7 @@ export function TerminalPanel({ sessionId, onClose }: { sessionId: string; onClo
     creating.current = true
     setBusy(true); setPending(true); setError(undefined)
     try {
-      const tools = requireSessionTools()
+      const tools = requireSessionTools(sessionId)
       const env = await tools.terminalEnvironment(sessionId)
       const result = await tools.createTerminal(sessionId, createNativeRpcId(), Math.min(dimensions.current.cols, env.maxCols), Math.min(dimensions.current.rows, env.maxRows))
       // Drop the previous terminal's state so the overlay reports the new
@@ -133,7 +133,7 @@ export function TerminalPanel({ sessionId, onClose }: { sessionId: string; onClo
     setItems(remaining)
     setActive(remaining[0]?.id)
     setInfo(undefined)
-    void requireSessionTools().closeTerminal(sessionId, id).catch(e => { if (mounted.current) setError(sessionToolsError(e)) })
+    void requireSessionTools(sessionId).closeTerminal(sessionId, id).catch(e => { if (mounted.current) setError(sessionToolsError(e)) })
     // Nothing left to attach to, so leave the panel instead of showing a dead one.
     if (remaining.length === 0) { setWritable(false); onClose(); return }
     // Another terminal takes over with the previous writability on purpose: its
@@ -149,12 +149,11 @@ export function TerminalPanel({ sessionId, onClose }: { sessionId: string; onClo
     else if (!writable) status = info.state === 'running' ? t.tools.controlDenied : t.tools.exited
   }
   const statusBusy = pending || (error === undefined && active !== undefined && info === undefined)
-  return <View style={styles.container}>
-    <TopBar
-      title={t.tools.terminal}
-      onBack={onClose}
-      action={<IconButton label={t.tools.newTerminal} icon={CirclePlus} tint={colors.primary} onPress={() => void create()} disabled={busy || !ready} />}
-    />
+  return <BlurHeaderFrame inset header={<TopBar
+    title={t.tools.terminal}
+    onBack={onClose}
+    action={<IconButton label={t.tools.newTerminal} icon={CirclePlus} tint={colors.primary} onPress={() => void create()} disabled={busy || !ready} />}
+  />}>
     <ScrollView horizontal keyboardShouldPersistTaps="always" style={styles.controls} contentContainerStyle={styles.row}>
       {items.map(item => <Button key={item.id} label={terminalLabel(item)} variant={active === item.id ? 'primary' : 'quiet'} onPress={() => setActive(item.id)} disabled={busy} />)}
       {active && <Button label={t.tools.closeTerminal} variant="danger" disabled={busy} onPress={close} />}
@@ -189,7 +188,7 @@ export function TerminalPanel({ sessionId, onClose }: { sessionId: string; onClo
       <Button label={t.tools.keyboard} variant="secondary" disabled={!writable} onPress={() => send({ type: 'focus' })} />
       {([[t.tools.interrupt, '\x03'], [t.tools.tab, '\t'], [t.tools.escape, '\x1b'], [t.tools.up, '\x1b[A'], [t.tools.down, '\x1b[B'], [t.tools.left, '\x1b[D'], [t.tools.right, '\x1b[C'], [t.tools.backspace, '\x7f'], [t.tools.enter, '\r']] as const).map(([label, data]) => <Button key={label} label={label} variant="secondary" disabled={!writable} onPress={() => input(data)} />)}
     </ScrollView>
-  </View>
+  </BlurHeaderFrame>
 }
 /** A tab labelled with its working directory says nothing on a phone-width strip; the shell name does. */
 function terminalLabel(item: TerminalInfo): string {

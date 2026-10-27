@@ -80,37 +80,65 @@ Authorization: Bearer <accountToken>
 
 ### 3.2 OAuth 与扫码登录
 
-先检查当前 Server 是否启用对应 OAuth：
+客户端先匿名获取当前 Server 可用的 OAuth 列表：
 
 ```http
-GET /api/v1/auth/oauth/status
-GET /api/v1/auth/oauth/github/status
+GET /api/v1/auth/oauth/providers
 ```
 
-返回 `{ "configured": true }` 后，Web 登录可分别打开：
+响应使用 `Cache-Control: no-store`，只包含已配置完整凭据的提供商，不返回密钥、token 或账号信息：
 
-```text
-{serverUrl}/api/v1/auth/oauth/start?return_to=/app
-{serverUrl}/api/v1/auth/oauth/github/start?return_to=/app
+```json
+{
+  "items": [
+    {
+      "id": "google",
+      "displayName": "Google",
+      "startUrl": "/api/v1/auth/oauth/google/start",
+      "qrStartUrl": "/api/v1/auth/oauth/qr/start?provider=google"
+    }
+  ]
+}
 ```
 
-当前 Server 完成 Web 授权后会回到同源 `/app?token=<accountToken>`。Android Client 可使用固定 App scheme `dshremote://oauth` 作为 `return_to`，Server 会回跳 `dshremote://oauth?token=<accountToken>`；除此之外的外部 URL 或自定义 scheme 必须被规范化为 `/app`，避免开放重定向。
+`id` 是服务端定义的字符串，不是客户端枚举；按返回顺序展示 `displayName`。
+入口 URL 是相对于所选 Server base URL 的 `/api/v1/auth/` 路径。
+客户端必须拒绝外域、协议相对地址、控制字符和路径越界；不得根据已知提供商拼接入口。
+新字段应允许向前兼容。空 `items` 表示暂无可用 OAuth，应保留邮箱密码登录。
+`qrStartUrl` 缺省或为 `null` 表示不支持扫码，桌面插件只显示支持扫码的条目。
 
-桌面插件使用一次性扫码会话，`provider` 可为 `zhihu` 或 `github`；省略时为兼容旧客户端默认使用 `zhihu`：
+Web 登录打开 `startUrl` 并添加 `return_to=/app`。授权后回到同源
+`/app?token=<accountToken>`。Android 可使用固定 App scheme `dshremote://oauth`；其他
+外部 URL 或自定义 scheme 会被规范化为 `/app`，避免开放重定向。
 
-```http
-POST /api/v1/auth/oauth/qr/start?provider=github
-```
-
-Server 返回 `{ "qrId", "scanUrl", "expiresIn", "provider" }`。插件只把同源 `scanUrl` 编码成二维码，并轮询：
+桌面插件向所选条目的 `qrStartUrl` 发起 `POST`，Server 返回
+`{ "qrId", "scanUrl", "expiresIn", "provider" }`。插件只把同源 `scanUrl` 编码成二维码，并轮询：
 
 ```http
 GET /api/v1/auth/oauth/qr/{qrId}
 ```
 
-结果依次为 `pending`、`complete`（含一次性 `token`）或 `expired`。手机在 `scanUrl` 完成 GitHub/知乎 OAuth 后只看到完成页；Web token 不进入二维码、手机回调 URL 或日志，并且只能由发起插件领取一次。插件领取后立即用该 token 注册本机 device，再丢弃 web token。
+结果为 `pending`、`complete`（含一次性 `token`）或 `expired`。手机授权后只显示完成页；
+Web token 不进入二维码、手机回调 URL 或日志，并且只能由发起插件领取一次。
+插件领取后立即用该 token 注册本机 device，再丢弃 web token。
 
-账号 token 当前没有 refresh 接口；过期后需要重新登录。已经注册并持有有效 device refresh token 的 Host 后台运行不依赖账号 token。
+旧的 `/oauth/status`、`/oauth/github/status`、`/oauth/google/status` 和各提供商
+`start`/`callback` 接口继续兼容；`POST /oauth/qr/start` 省略 `provider` 时仍默认知乎。
+未知 provider 返回 422，已支持但未配置的 provider 返回 503。
+插件仅在列表接口返回 404 时回退查询旧的知乎/GitHub状态接口；网络故障、服务端错误和
+无效列表必须显示错误与重试入口，不能假装可用。
+
+插件 Remote 登录页在进入授权页面和 Server 切换时重新获取列表，按语言偏好优先选择
+已启用的知乎或 GitHub，其余条目保留服务端顺序，未启用的偏好不会阻挡其他提供商。
+命令行使用 `ds-harness-remote login list`，dsh-TUI 使用 `/remote login list` 查看可用条目，
+随后通过 `login <id>` 登录。未指定 ID 时优先选择可用的知乎，否则选择首个扫码提供商。
+
+新增 OAuth 需要在 Server 实现授权、回调与账号绑定，并在 `app/api/auth.py` 的
+`OAUTH_PROVIDERS` 注册展示名称、入口、配置检查和扫码分发函数。部署服务端后，已接入列表
+协议的插件会自动展示；新增提供商无需再次修改、构建或发布插件。现有旧插件需先更新一次。
+
+账号 token 当前没有 refresh 接口；过期后需要重新登录。持有有效 device refresh token
+的已注册 Host 后台运行不依赖账号 token。
 
 ## 4. 生成本机设备身份
 
@@ -300,6 +328,10 @@ Plugin 使用凭据文件旁的 `server-credentials.json.refresh-lock` 目录锁
 
 建议在 access token 到期前 60 秒刷新。收到 `TOKEN_EXPIRED` 可刷新后重试一次；收到 `AUTH_INVALID` 或 `DEVICE_REVOKED` 应停止自动重试，清理设备凭证并提示用户重新登录/接入。
 
+用户随后在 Remote 登录界面使用账号密码重新授权时，Plugin 会把这次显式登录视为新的授权边界：若原
+`deviceId` 已被 Server 移除，则先轮换本机 identity、重建 Host 控制连接，再用刚取得的账号 token
+注册新设备。这样不需要先进入设置页执行一次完整退出；后台连接仍保持 fail-closed，不会自行抢占或恢复被移除的设备。
+
 ## 7. 建立 WebSocket
 
 连接：
@@ -328,8 +360,7 @@ wss://dsh.r2049.cn/ws/v1/connect
 }
 ```
 
-Host 在启动时优先调用本机 rc.2 `ApiProxy.host.describe` 读取 `version`；alpha 不提供
-ApiProxy，或旧 Harness 返回已知占位值/不提供该方法时，从当前运行入口定位 `@deepseek-ai/dsh`
+Host 在启动时从当前运行入口定位 `@deepseek-ai/dsh`
 运行包读取版本：CLI/dsh-TUI 入口位于该包根目录之下，沿入口祖先链查找；0.2.0 Desktop 由
 `app.asar` 内的 `@deepseek-ai/dsh-desktop-host` 入口拉起、Harness 包是其兄弟目录，则按入口的
 模块作用域解析 `@deepseek-ai/dsh/package.json`。读取成功时，Host 在设备注册
@@ -386,7 +417,7 @@ Client 发起 `connect.request` 且 Host 在线时，Host WebSocket 收到：
 
 `clientIdentityKey` 是本次端到端安全握手的远端静态公钥。插件必须把它绑定到该 `connectionId`，握手期间或连接建立后都不得被替换。Client 同样通过 `GET /api/v1/devices/{hostDeviceId}` 获取并固定 Host 的 `identityKey`。Server 只路由密文，不能替代端到端密钥校验。
 
-Host 必须按 `connectionId` 同时维护来自不同 `clientDeviceId` 的安全通道和对应 Harness bridge（rc.2 ApiProxy 或 v0.1.2 Typert Remote）；
+Host 必须按 `connectionId` 同时维护来自不同 `clientDeviceId` 的安全通道和对应 Harness bridge（Typert Remote）；
 手机 Web 与电脑 Web 等不同设备可以同时在线。每个连接独立计算 pending RPC 和 stream 上限，
 其 stream frame 只返回原连接。同一 `clientDeviceId` 重连时只替换该设备的旧连接，不影响其他
 Client。
@@ -411,6 +442,22 @@ Authorization: Bearer <accountToken>
 
 该接口用于插件登录后的设备恢复/展示，不替代本机私钥。若 Server 返回某个 Host，
 但本机没有对应私钥，插件不能冒充或自动认领该设备，应创建新的 device identity。
+
+完整 hosted Server 的网页管理和 Android 使用以下接口修改账号拥有的 Host 名称：
+
+```http
+PATCH /api/v1/account/devices/{deviceId}
+Authorization: Bearer <accountToken-or-authorized-client-device-token>
+Content-Type: application/json
+
+{"name":"书房电脑"}
+```
+
+请求名称去除首尾空白，长度为 1–128 个字符；成功响应包含服务端保存的 `name`。
+Host 在线或离线均可修改名称，设备 ID、身份密钥和 membership 保持原值。
+Android 使用已授权的 Client device token，不保存账号 token 或重新注册 Host；
+服务端仍负责检查账号设备归属。此接口尚未在本仓库的最小自部署 Server 中实现，
+不支持的 Server 会返回错误，Android 保留编辑内容供重试。
 
 ## 10. 最小状态机
 

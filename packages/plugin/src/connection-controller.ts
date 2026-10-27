@@ -16,6 +16,7 @@ interface ActiveConnection {
 }
 
 export interface PeerConnectionContext {
+  transportMode?: () => AuthenticatedPeerChannel['mode']
   connectionId: string
   peerDeviceId: string
 }
@@ -23,6 +24,16 @@ export interface PeerConnectionContext {
 export interface ConnectedPeer {
   deviceId: string
   mode?: 'LAN' | 'P2P' | 'TURN' | 'Relay'
+}
+
+/**
+ * Who closed the logical peer connection. `CONNECTION_FAILED` exists as both
+ * a Server-issued code and a Host fallback, so the disconnect log must name the
+ * source or operators cannot tell the two paths apart.
+ */
+export interface ConnectionCloseDetail {
+  closedBy: 'server' | 'host'
+  retryable?: boolean
 }
 
 export type RpcRouterFactory = (
@@ -78,7 +89,7 @@ export class ConnectionController {
     await Promise.all(replaced.map(connection => this.disconnect(connection, 'CONNECTION_REPLACED')))
 
     const router = this.createRouter(
-      { connectionId, peerDeviceId: channel.peerDeviceId },
+      { connectionId, peerDeviceId: channel.peerDeviceId, transportMode: () => channel.mode },
       message => this.sendTo(connectionId, channel, message),
     )
     const connection: ActiveConnection = {
@@ -142,10 +153,10 @@ export class ConnectionController {
     await Promise.all(revoked.map(connection => this.disconnect(connection, 'DEVICE_REVOKED')))
   }
 
-  async closeConnection(connectionId: string, code?: string): Promise<boolean> {
+  async closeConnection(connectionId: string, code?: string, detail?: ConnectionCloseDetail): Promise<boolean> {
     const connection = this.active.get(connectionId)
     if (connection === undefined) return false
-    await this.disconnect(connection, code)
+    await this.disconnect(connection, code, detail)
     return true
   }
 
@@ -180,12 +191,16 @@ export class ConnectionController {
 
   private async sendTo(connectionId: string, channel: AuthenticatedPeerChannel, message: RemoteMessage): Promise<void> {
     const connection = this.active.get(connectionId)
-    if (connection === undefined || connection.channel !== channel) return
+    if (connection === undefined || connection.channel !== channel) {
+      throw new Error('peer channel is not active')
+    }
     await this.sendConnection(connection, message)
   }
 
   private async sendConnection(connection: ActiveConnection, message: RemoteMessage): Promise<void> {
-    if (!this.isActive(connection)) return
+    if (!this.isActive(connection)) {
+      throw new Error('peer channel is not active')
+    }
     try {
       await connection.channel.send(message)
     } catch (error) {
@@ -195,10 +210,15 @@ export class ConnectionController {
         reason: diagnosticReason(error),
       })
       await this.disconnect(connection)
+      throw error instanceof Error ? error : new Error('peer send failed', { cause: error })
     }
   }
 
-  private async disconnect(connection: ActiveConnection, code?: string): Promise<void> {
+  private async disconnect(
+    connection: ActiveConnection,
+    code?: string,
+    detail?: ConnectionCloseDetail,
+  ): Promise<void> {
     if (!this.isActive(connection)) return
     this.active.delete(connection.channel.security.connectionId)
     connection.unsubscribe()
@@ -211,6 +231,8 @@ export class ConnectionController {
       peerDeviceId: shortId(connection.channel.peerDeviceId),
       connectionId: shortId(connection.channel.security.connectionId),
       code: code ?? 'closed',
+      closedBy: detail?.closedBy ?? 'host',
+      ...(detail?.retryable === undefined ? {} : { retryable: detail.retryable }),
     })
   }
 

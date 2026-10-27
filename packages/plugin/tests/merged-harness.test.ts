@@ -32,13 +32,13 @@ interface Call { endpoint: string; payload: unknown }
 function fakeLocal(log: Call[]): LocalTypertGateway {
   return {
     supportsCarrier: true,
-    failure: (e) => ({ code: 'x', message: String(e), details: {} }),
+    failure: (e: unknown) => ({ code: 'x', message: String(e), details: {} }),
     invoke: async () => { throw new Error('unused') },
-    dispatch: async (endpoint, payload) => {
+    dispatch: async (endpoint: string, payload: unknown) => {
       log.push({ endpoint, payload })
       return { ok: true, value: { items: [{ id: 'local-item' }] } } as TypertRpcResult
     },
-    open: async (endpoint, payload) => {
+    open: async (endpoint: string, payload: unknown) => {
       log.push({ endpoint, payload })
       return (async function* () { /* empty */ })()
     },
@@ -48,7 +48,7 @@ function fakeLocal(log: Call[]): LocalTypertGateway {
 function fakeRemote(log: Call[], respond: (endpoint: string, payload: unknown) => TypertRpcResult): RemoteTypertGatewayTarget {
   return {
     invoke: async () => { throw new Error('unused') },
-    dispatch: async (endpoint, payload) => {
+    dispatch: async (endpoint: string, payload: unknown) => {
       log.push({ endpoint, payload })
       return respond(endpoint, payload)
     },
@@ -206,7 +206,7 @@ describe('merged workspace/follow stream', () => {
     const seen: Array<{ side: string; payload: any }> = []
     const local: LocalTypertGateway = {
       supportsCarrier: true,
-      failure: (e) => ({ code: 'x', message: String(e), details: {} }),
+      failure: (e: unknown) => ({ code: 'x', message: String(e), details: {} }),
       invoke: async () => { throw new Error('unused') },
       dispatch: async () => ({ ok: true, value: {} }) as TypertRpcResult,
       open: async (_endpoint: string, payload: unknown) => {

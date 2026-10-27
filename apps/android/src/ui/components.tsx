@@ -1,4 +1,4 @@
-import type { ComponentType, ReactNode, RefObject } from 'react'
+import { createContext, useContext, useId, useRef, useState, type ComponentType, type ReactNode, type RefObject } from 'react'
 import {
   ActivityIndicator,
   Pressable,
@@ -7,30 +7,42 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  type StyleProp,
   type TextInputProps,
   View,
+  type ViewStyle,
 } from 'react-native'
+import { BlurTargetView, BlurView } from 'expo-blur'
+import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg'
 import { AlertCircle, ArrowLeft, ChevronRight, CircleCheck, RefreshCw, WifiOff, type LucideIcon } from 'lucide-react-native'
 import { radius, spacing, type } from './theme'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useTheme, type ThemeColors } from './theme-context'
 import { useThemedStyles } from './use-themed-styles'
 import { strings as zhCN } from '../locales/i18n'
 
-export function Screen({ children, scroll = true, refreshing = false, onRefresh, scrollRef }: {
+export function Screen({ children, scroll = true, refreshing = false, onRefresh, scrollRef, fill = false }: {
   children: ReactNode
   scroll?: boolean
+  fill?: boolean
   refreshing?: boolean
   onRefresh?: () => void
   scrollRef?: RefObject<ScrollView | null>
 }) {
   const { colors } = useTheme()
+  const insets = useSafeAreaInsets()
   const styles = useThemedStyles(createStyles)
-  if (!scroll) return <View style={styles.screen}>{children}</View>
+  const inset = useHeaderInset()
+  if (!scroll) return <View style={[styles.screen, { paddingTop: inset, paddingBottom: insets.bottom }]}>{children}</View>
   return (
     <ScrollView
       ref={scrollRef}
       style={styles.screen}
-      contentContainerStyle={styles.screenContent}
+      contentContainerStyle={[
+        styles.screenContent,
+        fill && { flexGrow: 1 },
+        { paddingTop: inset, paddingBottom: styles.screenContent.paddingBottom + insets.bottom },
+      ]}
       keyboardShouldPersistTaps="handled"
       showsVerticalScrollIndicator={false}
       refreshControl={onRefresh === undefined
@@ -39,6 +51,7 @@ export function Screen({ children, scroll = true, refreshing = false, onRefresh,
           <RefreshControl
             refreshing={refreshing}
             onRefresh={onRefresh}
+            progressViewOffset={inset}
             colors={[colors.primary]}
             progressBackgroundColor={colors.surface}
             tintColor={colors.primary}
@@ -50,30 +63,135 @@ export function Screen({ children, scroll = true, refreshing = false, onRefresh,
   )
 }
 
-export function TopBar({ title, subtitle, onSubtitlePress, onTitlePress, onBack, action, titleLines = 1 }: {
+const HeaderBlurTargetContext = createContext<RefObject<View | null> | undefined>(undefined)
+const HeaderInsetContext = createContext(0)
+
+/** Height of the overlaid header that scrollable content must pad its top by; 0 outside a `BlurHeaderFrame`. */
+export function useHeaderInset(): number {
+  return useContext(HeaderInsetContext)
+}
+
+/**
+ * Overlays `header` (normally a `TopBar`) on `children`, which scroll beneath
+ * it and show through frosted. Scrollable children pad their content by
+ * `useHeaderInset()` (or the render-prop argument); with `inset`, fixed
+ * content is pushed below the header instead.
+ */
+export function BlurHeaderFrame({ header, children, inset = false }: {
+  header: ReactNode
+  children: ReactNode | ((headerHeight: number) => ReactNode)
+  inset?: boolean
+}) {
+  const insets = useSafeAreaInsets()
+  const styles = useThemedStyles(createStyles)
+  const blurTarget = useRef<View>(null)
+  // Seeded with the single-line TopBar minimum until the header measures.
+  const [height, setHeight] = useState(56 + insets.top)
+  const contentInset = inset ? 0 : height
+  return (
+    <View style={styles.screen}>
+      <BlurTargetView ref={blurTarget} style={styles.frameContent}>
+        {/* The blur records the target's inner native view, so the opaque background must live inside it. */}
+        <View style={[styles.screen, inset && { paddingTop: height }]}>
+          <HeaderInsetContext.Provider value={contentInset}>
+            {typeof children === 'function' ? children(contentInset) : children}
+          </HeaderInsetContext.Provider>
+        </View>
+      </BlurTargetView>
+      <View style={styles.frameHeader} onLayout={event => setHeight(event.nativeEvent.layout.height)}>
+        <HeaderBlurTargetContext.Provider value={blurTarget}>{header}</HeaderBlurTargetContext.Provider>
+      </View>
+    </View>
+  )
+}
+
+/** Background-colored overlay whose opacity runs from `from` (top) to `to` (bottom). */
+function VerticalFade({ from, to, style }: { from: number; to: number; style: StyleProp<ViewStyle> }) {
+  const { colors } = useTheme()
+  const id = `fade${useId().replace(/[^a-zA-Z0-9]/g, '')}`
+  return (
+    <Svg style={style} pointerEvents="none">
+      <Defs>
+        <LinearGradient id={id} x1="0" y1="0" x2="0" y2="1">
+          <Stop offset="0" stopColor={colors.background} stopOpacity={from} />
+          <Stop offset="1" stopColor={colors.background} stopOpacity={to} />
+        </LinearGradient>
+      </Defs>
+      <Rect width="100%" height="100%" fill={`url(#${id})`} />
+    </Svg>
+  )
+}
+
+export function TopBar({
+  title,
+  subtitle,
+  onSubtitlePress,
+  onTitlePress,
+  onBack,
+  backIcon,
+  backLabel,
+  action,
+  titleLines = 1,
+  titleAccessory,
+  centered = false,
+}: {
   title: string
+  titleAccessory?: ReactNode
+  centered?: boolean | number
   subtitle?: string
   onSubtitlePress?: () => void
   onTitlePress?: () => void
   onBack?: () => void
+  backIcon?: ComponentType<{ size?: number; color?: string; fill?: string; strokeWidth?: number }>
+  backLabel?: string
   action?: ReactNode
   /** Set above 1 when the title carries structured text that may not fit one line. */
   titleLines?: number
 }) {
-  const { colors } = useTheme()
+  const insets = useSafeAreaInsets()
+  const { colors, scheme } = useTheme()
+  // Inside a BlurHeaderFrame the bar frosts the content beneath it instead of painting a surface.
+  const blurTarget = useContext(HeaderBlurTargetContext)
   const styles = useThemedStyles(createStyles)
   const hasSubtitle = subtitle !== undefined && subtitle.length > 0
   const tallerBar = hasSubtitle || titleLines > 1
   return (
-    <View style={[styles.topBar, tallerBar && styles.topBarWithSubtitle]}>
-      <View style={styles.topBarSide}>
+    <View
+      style={[
+        styles.topBar,
+        { paddingTop: insets.top + spacing.xs, minHeight: 56 + insets.top },
+        tallerBar && styles.topBarWithSubtitle,
+        blurTarget !== undefined && styles.topBarBlurred,
+      ]}
+    >
+      {blurTarget !== undefined && (
+        <BlurView
+          blurTarget={blurTarget}
+          blurMethod="dimezisBlurViewSdk31Plus"
+          intensity={50}
+          tint={scheme === 'dark' ? 'dark' : 'light'}
+          style={[StyleSheet.absoluteFill, { overflow: 'hidden' }]}
+          pointerEvents="none"
+        />
+      )}
+      {/* Frosted translucent backdrop (~60% opacity) matching modern iOS/assistant styling */}
+      {blurTarget !== undefined && (
+        <View
+          style={[
+            StyleSheet.absoluteFill,
+            { backgroundColor: scheme === 'dark' ? 'rgba(20, 20, 24, 0.65)' : 'rgba(255, 255, 255, 0.60)' }
+          ]}
+          pointerEvents="none"
+        />
+      )}
+      <View style={[styles.topBarSide, !!centered && { width: typeof centered === 'number' ? centered : 48 }]}>
         {onBack !== undefined && (
-          <IconButton label={zhCN.common.back} icon={ArrowLeft} onPress={onBack} hitSlop={12} />
+          <IconButton label={backLabel ?? zhCN.common.back} icon={backIcon ?? ArrowLeft} onPress={onBack} hitSlop={8} />
         )}
       </View>
       <View style={styles.topBarTitles}>
         {onTitlePress === undefined
-          ? <Text style={styles.topBarTitle} numberOfLines={titleLines}>{title}</Text>
+          ? <Text style={styles.topBarTitle} numberOfLines={titleLines} ellipsizeMode="tail">{title}</Text>
           : (
             <Pressable
               accessibilityRole="button"
@@ -82,12 +200,13 @@ export function TopBar({ title, subtitle, onSubtitlePress, onTitlePress, onBack,
               hitSlop={4}
               style={({ pressed }) => [styles.topBarTitleRow, pressed && styles.iconButtonPressed]}
             >
-              <Text style={styles.topBarTitle} numberOfLines={titleLines}>{title}</Text>
+              <Text style={[styles.topBarTitle, titleAccessory === undefined && styles.topBarTitleLink, { flexShrink: 1 }]} numberOfLines={titleLines} ellipsizeMode="tail">{title}</Text>
+              {titleAccessory}
             </Pressable>
           )}
         {hasSubtitle && (
           onSubtitlePress === undefined
-            ? <Text style={styles.topBarSubtitle} numberOfLines={1}>{subtitle}</Text>
+            ? <Text style={styles.topBarSubtitle} numberOfLines={1} ellipsizeMode="tail">{subtitle}</Text>
             : (
               <Pressable
                 accessibilityRole="button"
@@ -96,13 +215,17 @@ export function TopBar({ title, subtitle, onSubtitlePress, onTitlePress, onBack,
                 hitSlop={4}
                 style={({ pressed }) => [styles.topBarSubtitleRow, pressed && styles.iconButtonPressed]}
               >
-                <Text style={styles.topBarSubtitle} numberOfLines={1}>{subtitle}</Text>
+                <Text style={styles.topBarSubtitle} numberOfLines={1} ellipsizeMode="tail">{subtitle}</Text>
                 <ChevronRight size={14} color={colors.subtle} />
               </Pressable>
             )
         )}
       </View>
-      <View style={[styles.topBarSide, styles.topBarTrailing]}>{action}</View>
+      <View style={[styles.topBarSide, styles.topBarTrailing, !!centered && { width: typeof centered === 'number' ? centered : 48 }]}>
+        {action !== undefined && action !== null && (
+          <View style={styles.topBarActions}>{action}</View>
+        )}
+      </View>
     </View>
   )
 }
@@ -223,15 +346,15 @@ export function ErrorBanner({ message, onDismiss, onRetry }: { message: string; 
     <View accessibilityRole="alert" style={styles.errorBanner}>
       <AlertCircle size={20} color={colors.danger} />
       <Text style={styles.errorBannerText}>{message}</Text>
-      {onRetry !== undefined && <Pressable accessibilityRole="button" onPress={onRetry}><Text style={styles.errorAction}>{zhCN.common.retry}</Text></Pressable>}
-      {onDismiss !== undefined && <Pressable accessibilityRole="button" onPress={onDismiss}><Text style={styles.errorAction}>{zhCN.common.close}</Text></Pressable>}
+      {onRetry !== undefined && <Pressable accessibilityRole="button" accessibilityLabel={zhCN.common.retry} style={styles.errorButton} onPress={onRetry}><Text style={styles.errorAction}>{zhCN.common.retry}</Text></Pressable>}
+      {onDismiss !== undefined && <Pressable accessibilityRole="button" accessibilityLabel={zhCN.common.close} style={styles.errorButton} onPress={onDismiss}><Text style={styles.errorAction}>{zhCN.common.close}</Text></Pressable>}
     </View>
   )
 }
 
 export function EmptyState({ icon: Icon = WifiOff, title, body, action }: {
   icon?: LucideIcon
-  title: string
+  title: ReactNode
   body: string
   action?: ReactNode
 }) {
@@ -348,13 +471,26 @@ function createStyles(colors: ThemeColors) {
     screen: { flex: 1, backgroundColor: colors.background },
     screenContent: { paddingHorizontal: spacing.lg, paddingBottom: spacing.xxxl },
     topBar: { minHeight: 60, paddingHorizontal: spacing.sm, paddingVertical: spacing.xs, flexDirection: 'row', alignItems: 'center', borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator, backgroundColor: colors.surface },
+    frameContent: { flex: 1 },
+    frameFade: { position: 'absolute', top: '100%', left: 0, right: 0, height: spacing.lg },
+    frameHeader: { position: 'absolute', top: 0, left: 0, right: 0, zIndex: 10 },
+    topBarBlurred: { backgroundColor: 'transparent', borderBottomWidth: 0 },
     topBarWithSubtitle: { minHeight: 68, paddingVertical: spacing.sm },
-    topBarSide: { minWidth: 52, flexDirection: 'row', alignItems: 'center' },
+    topBarSide: { minWidth: 48, flexDirection: 'row', alignItems: 'center' },
     topBarTrailing: { justifyContent: 'flex-end' },
-    topBarTitles: { flex: 1, minWidth: 0, alignItems: 'center', justifyContent: 'center', gap: 1 },
-    topBarTitle: { ...type.heading, textAlign: 'center', color: colors.ink },
-    topBarTitleRow: { maxWidth: '100%', flexDirection: 'row', alignItems: 'center', paddingHorizontal: spacing.xs, borderRadius: radius.pill },
-    topBarSubtitleRow: { maxWidth: '100%', flexDirection: 'row', alignItems: 'center', gap: 1, paddingHorizontal: spacing.xs, borderRadius: radius.pill },
+    topBarActions: { flexDirection: 'row', alignItems: 'center' },
+    topBarTitles: { flex: 1, minWidth: 0, alignItems: 'center', justifyContent: 'center', paddingHorizontal: spacing.xs, gap: 1 },
+    topBarTitle: {
+      ...type.heading,
+      fontSize: 16,
+      lineHeight: 22,
+      textAlign: 'center',
+      color: colors.ink,
+      fontWeight: '700',
+    },
+    topBarTitleLink: { flexShrink: 1 },
+    topBarTitleRow: { alignSelf: 'stretch', minHeight: 48, maxWidth: '100%', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingHorizontal: spacing.xs, borderRadius: radius.pill },
+    topBarSubtitleRow: { maxWidth: '100%', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 1, paddingHorizontal: spacing.xs, borderRadius: radius.pill },
     topBarSubtitle: { ...type.caption, color: colors.muted, textAlign: 'center', flexShrink: 1 },
     iconButton: { width: 48, height: 48, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center' },
     iconButtonDense: { width: 40, height: 40 },
@@ -374,8 +510,9 @@ function createStyles(colors: ThemeColors) {
     badge: { height: 28, paddingHorizontal: 10, borderRadius: radius.pill, flexDirection: 'row', alignItems: 'center', gap: 6 },
     badgeDot: { width: 7, height: 7, borderRadius: radius.pill },
     badgeText: { ...type.caption },
-    errorBanner: { marginHorizontal: spacing.lg, marginTop: spacing.sm, borderRadius: radius.md, padding: spacing.sm, backgroundColor: colors.dangerSoft, flexDirection: 'row', alignItems: 'flex-start', gap: spacing.xs },
-    errorBannerText: { ...type.small, color: colors.ink, flex: 1 },
+    errorBanner: { marginHorizontal: spacing.lg, marginTop: spacing.sm, borderRadius: radius.md, padding: spacing.sm, backgroundColor: colors.dangerSoft, flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
+    errorBannerText: { ...type.small, color: colors.ink, flex: 1, minWidth: 0 },
+    errorButton: { minWidth: 44, minHeight: 44, flexShrink: 0, alignItems: 'center', justifyContent: 'center', paddingHorizontal: spacing.xs },
     errorAction: { ...type.smallStrong, color: colors.danger, paddingVertical: 2 },
     emptyState: { paddingVertical: 56, alignItems: 'center', paddingHorizontal: spacing.xl },
     emptyIcon: { width: 52, height: 52, borderRadius: radius.lg, backgroundColor: colors.primarySoft, alignItems: 'center', justifyContent: 'center', marginBottom: spacing.md },
@@ -395,7 +532,7 @@ function createStyles(colors: ThemeColors) {
     sectionTitleRow: { marginTop: spacing.xxl, marginBottom: spacing.xs, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
     sectionTitle: { ...type.smallStrong, color: colors.muted },
     keyValue: { paddingVertical: spacing.sm, flexDirection: 'row', gap: spacing.md, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator },
-    keyLabel: { ...type.small, color: colors.muted, width: 116 },
+    keyLabel: { ...type.small, color: colors.muted, maxWidth: '40%' },
     keyValueText: { ...type.smallStrong, color: colors.ink, flex: 1, textAlign: 'right' },
     keyValueLinkTarget: { flex: 1 },
     keyValueLink: { color: colors.primary },

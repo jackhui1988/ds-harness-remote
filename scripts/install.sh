@@ -1,197 +1,251 @@
 #!/usr/bin/env bash
+set +x
+set +a
 set -euo pipefail
-
-# Usage: install.sh
-
-NODE_VERSION="${NODE_VERSION:-22.14.0}"
-DSH_VERSION="${DSH_VERSION:-latest}"
-REMOTE_VERSION="${REMOTE_VERSION:-latest}"
-DSH_PROFILE="${DSH_PROFILE:-web}"
-NODE_HOME="${DSH_NODE_HOME:-${HOME}/.local/share/dsh-node/node-v${NODE_VERSION}}"
-NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"
-SERVICE_NAME="${DSH_SERVICE_NAME:-dsh-remote}"
-SERVICE_COMMAND="${DSH_SERVICE_COMMAND:-}"
-# Remote control is enabled by the bundled Host profile. Keep the terminal
-# opt-out available, but enable it for automated installations by default.
-DSH_REMOTE_TERMINAL_ENABLED="${DSH_REMOTE_TERMINAL_ENABLED:-true}"
-export DSH_REMOTE_TERMINAL_ENABLED
-INITIAL_PATH="$PATH"
-PATH_BLOCK_BEGIN='# >>> dsh-remote installer >>>'
-PATH_BLOCK_END='# <<< dsh-remote installer <<<'
-
-say() { printf '[dsh-install] %s\n' "$*"; }
-die() { printf '[dsh-install] error: %s\n' "$*" >&2; exit 1; }
-
-install_node() {
-  command -v curl >/dev/null 2>&1 || die 'curl is required to install Node.js automatically.'
-  local os arch archive url tmp extract_dir
-  case "$(uname -s)" in
-    Darwin) os=darwin ;;
-    Linux) os=linux ;;
-    *) die 'This script supports Linux and macOS. Use scripts/install.ps1 on Windows.' ;;
-  esac
-  case "$(uname -m)" in
-    x86_64|amd64) arch=x64 ;;
-    aarch64|arm64) arch=arm64 ;;
-    *) die "Unsupported CPU architecture: $(uname -m)" ;;
-  esac
-  archive="node-v${NODE_VERSION}-${os}-${arch}.tar.gz"
-  url="https://npmmirror.com/mirrors/node/v${NODE_VERSION}/${archive}"
-  tmp="$(mktemp -d)"
-  say "Node.js not found; downloading ${NODE_VERSION} from npmmirror.com"
-  curl --fail --location --retry 3 --output "$tmp/$archive" "$url"
-  mkdir -p "$(dirname "$NODE_HOME")"
-  tar -xzf "$tmp/$archive" -C "$(dirname "$NODE_HOME")"
-  extract_dir="$(dirname "$NODE_HOME")/node-v${NODE_VERSION}-${os}-${arch}"
-  if [[ "$extract_dir" != "$NODE_HOME" ]]; then
-    rm -rf "$NODE_HOME"
-    mv "$extract_dir" "$NODE_HOME"
+# Keep the one-use code out of every install/download subprocess environment.
+registration_token=${DSH_REMOTE_REGISTRATION_TOKEN-}
+export -n registration_token
+explicit_token=${DSH_REMOTE_REGISTRATION_TOKEN+x}
+unset DSH_REMOTE_REGISTRATION_TOKEN
+say() { printf '[dsh-plugin] %s\n' "$*"; }
+fail() { say "$*" >&2; exit 1; }
+if (( $# )); then
+  [[ -z "$explicit_token" ]] || fail 'Supply the registration Token only once.'
+  if [[ "$1" = --token ]]; then
+    [[ $# = 2 ]] || fail 'Usage: install.sh [--token TOKEN | TOKEN]'
+    registration_token=$2
+  else
+    [[ $# = 1 && "$1" != -* ]] || fail 'Usage: install.sh [--token TOKEN | TOKEN]'
+    registration_token=$1
   fi
-  export PATH="$NODE_HOME/bin:$PATH"
-  rm -rf "$tmp"
-  say "Node.js installed at $NODE_HOME"
-}
-
-# The global bin directory is often outside the user's default PATH (nvm, or
-# the Node.js this script just downloaded), and the export below only affects
-# this process. Persist it so `dsh` and `ds-harness-remote` survive the install
-# for later shells too.
-persist_path() {
-  local bin_dir="$1" rc
-  local rcs=("${HOME}/.profile")
-  case "${SHELL:-}" in
-    */zsh) rcs+=("${HOME}/.zshrc") ;;
-    */bash) rcs+=("${HOME}/.bashrc") ;;
-  esac
-  for rc in "${rcs[@]}"; do
-    touch "$rc"
-    if grep -qF "$PATH_BLOCK_BEGIN" "$rc"; then
-      say "PATH entry already present in $rc"
-      continue
-    fi
-    {
-      printf '\n%s\n' "$PATH_BLOCK_BEGIN"
-      printf 'export PATH="%s:$PATH"\n' "$bin_dir"
-      printf '%s\n' "$PATH_BLOCK_END"
-    } >>"$rc"
-    say "Added ${bin_dir} to PATH in $rc"
+  explicit_token=1
+fi
+[[ -z "$explicit_token" || -n "${registration_token//[[:space:]]/}" ]] || fail 'An explicit registration Token cannot be empty.'
+os=$(uname -s)
+[[ "$os" = Linux || "$os" = Darwin ]] || fail 'Only Linux and macOS are supported.'
+if [[ "$os" = Linux ]]; then
+  [[ $EUID = 0 ]] || fail 'Linux installation requires root (including with autostart disabled).'
+fi
+DSH_INSTALL_ROOT=${DSH_INSTALL_ROOT:-/opt/dsh-remote}
+DSH_SYSTEMD_DIR=${DSH_SYSTEMD_DIR:-/etc/systemd/system}
+[[ "$DSH_INSTALL_ROOT" = /* && "$DSH_SYSTEMD_DIR" = /* ]] || fail 'Installation and systemd directories must be absolute.'
+autostart=0
+if [[ "$os" = Linux ]]; then
+  autostart=${DSH_REMOTE_AUTOSTART:-1}
+  [[ "$autostart" = 0 || "$autostart" = 1 ]] || fail 'DSH_REMOTE_AUTOSTART must be 0 or 1.'
+  [[ "${DSH_SERVICE_USER:-root}" = root ]] || fail 'Only DSH_SERVICE_USER=root is supported; nonroot ownership must be configured manually.'
+  if [[ "$autostart" = 1 ]]; then
+    command -v systemctl >/dev/null || fail 'systemctl is required; containers may set DSH_REMOTE_AUTOSTART=0.'
+    systemctl show-environment >/dev/null 2>&1 || fail 'A running systemd system manager is required; containers may set DSH_REMOTE_AUTOSTART=0.'
+    say 'WARNING: the managed service runs as root. Remote Host tools and terminals have root privileges. Web binds only to 127.0.0.1.'
+  fi
+fi
+DSH_COMMAND=${DSH_COMMAND:-}
+DSH_PROFILE=${DSH_PROFILE:-}
+desktop_command=''
+if [[ "$os" = Darwin ]]; then
+  for candidate in "$HOME/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'; do
+    if [[ -x "$candidate" ]]; then desktop_command=$candidate; break; fi
   done
-}
-
-if ! command -v node >/dev/null 2>&1; then install_node; fi
-command -v npm >/dev/null 2>&1 || die 'npm was not found next to Node.js.'
-
-export PATH="$(npm prefix --global)/bin:$PATH"
-if ! command -v pnpm >/dev/null 2>&1; then
-  say 'Installing pnpm (required by the DSH plugin manager)'
-  # pnpm >= 11 is what DSH profiles are written for: their pnpm-workspace.yaml
-  # carries pnpm 11 settings and their packageManager pins pnpm@11. Installing
-  # pnpm 9 here would also shadow that pin with an older lockfile format.
-  npm --registry "$NPM_REGISTRY" install --global pnpm@11.21.0
 fi
-pnpm --version
-export npm_config_registry="$NPM_REGISTRY"
-
-say "Installing @deepseek-ai/dsh (${DSH_VERSION})"
-npm --registry "$NPM_REGISTRY" install --global "@deepseek-ai/dsh@${DSH_VERSION}"
-say "Installing ds-harness-remote CLI (${REMOTE_VERSION})"
-npm --registry "$NPM_REGISTRY" install --global "ds-harness-remote@${REMOTE_VERSION}"
-REMOTE_PACKAGE_DIR="$(npm root --global)/ds-harness-remote"
-[[ -f "$REMOTE_PACKAGE_DIR/package.json" ]] || die "Global ds-harness-remote package was not found at $REMOTE_PACKAGE_DIR"
-
-NPM_GLOBAL_BIN="$(npm prefix --global)/bin"
-if [[ ":$INITIAL_PATH:" != *":${NPM_GLOBAL_BIN}:"* ]]; then
-  persist_path "$NPM_GLOBAL_BIN"
+if [[ -n "$DSH_COMMAND" ]]; then
+  DSH_COMMAND=$(command -v "$DSH_COMMAND") || fail 'DSH_COMMAND was not found.'
+elif [[ -n "$desktop_command" ]]; then
+  DSH_COMMAND=$desktop_command
+elif command -v dsh >/dev/null 2>&1; then
+  DSH_COMMAND=$(command -v dsh)
+elif [[ "$os" = Linux && -x "$DSH_INSTALL_ROOT/bin/dsh" ]]; then
+  DSH_COMMAND=$DSH_INSTALL_ROOT/bin/dsh
+elif [[ "$os" = Linux ]]; then
+  for prerequisite in curl tar sha256sum; do command -v "$prerequisite" >/dev/null || fail "Required command missing: $prerequisite"; done
+  case "$(uname -m)" in
+    x86_64) arch=x64; sha=535eeb608ca1e0b71d49a0e36991d449d5f935fbb04eca61677519b010cd673a ;;
+    aarch64|arm64) arch=arm64; sha=0c96aa074abd109e0b5da8d10202a9bbcea9bcf9ddb587b20944f71b8f21f8c8 ;;
+    *) fail 'Private Node bootstrap supports Linux x64 and arm64 only.' ;;
+  esac
+  version=${DSH_VERSION:-latest}
+  [[ "$version" != -* && "$version" != *[[:space:]]* ]] || fail 'Invalid DSH_VERSION.'
+  [[ ! -L "$DSH_INSTALL_ROOT" && ! -L "$DSH_INSTALL_ROOT/bin" ]] || fail 'Refusing symlinked runtime directories.'
+  mkdir -p "$DSH_INSTALL_ROOT/bin"
+  chmod 755 "$DSH_INSTALL_ROOT" "$DSH_INSTALL_ROOT/bin"
+  runtime=$(mktemp -d "$DSH_INSTALL_ROOT/runtime.XXXXXXXX")
+  say 'Installing private Node.js 22.23.0, Harness and pnpm (system runtime is unchanged).'
+  archive=$runtime/node.tar.gz
+  curl --fail --location --proto '=https' --tlsv1.2 --output "$archive" "https://nodejs.org/dist/v22.23.0/node-v22.23.0-linux-${arch}.tar.gz"
+  printf '%s  %s\n' "$sha" "$archive" | sha256sum --check --status || fail 'Node archive checksum mismatch.'
+  mkdir "$runtime/node"
+  tar -xzf "$archive" --strip-components=1 -C "$runtime/node"
+  PATH="$runtime/node/bin:$PATH" "$runtime/node/bin/npm" install --prefix "$runtime/harness" --engine-strict "@deepseek-ai/dsh@$version" pnpm@9.15.4
+  DSH_COMMAND=$DSH_INSTALL_ROOT/bin/dsh
+  [[ ! -e "$DSH_COMMAND" && ! -L "$DSH_COMMAND" ]] || fail 'Refusing to replace an existing runtime wrapper.'
+  { printf '#!/usr/bin/env bash\n# dsh-remote managed private runtime\n'; printf 'export PATH=%q:"$PATH"\n' "$runtime/node/bin:$runtime/harness/node_modules/.bin"; printf 'exec %q "$@"\n' "$runtime/harness/node_modules/.bin/dsh"; } > "$DSH_COMMAND"
+  chmod 755 "$DSH_COMMAND"
+else
+  fail "No existing dsh command found. Install via Desktop Extensions / Plugin management (https://github.com/liguobao/ds-harness-remote), or enable Desktop's official dsh launcher."
 fi
-
-# -w is required: a DSH profile is itself a pnpm workspace, and pnpm < 11
-# refuses to add a dependency to a workspace root without it
-# (ERR_PNPM_ADDING_TO_ROOT), which aborts the install before the service step.
-say "Adding ds-harness-remote@${REMOTE_VERSION} to the ${DSH_PROFILE} profile"
-dsh plugin --profile "$DSH_PROFILE" add -w "$REMOTE_PACKAGE_DIR"
-
-say 'Plugins installed. Configuring the Host service.'
-
-executable="${SERVICE_COMMAND:-}"
-  if [[ -z "$executable" ]]; then
-    executable="$(command -v dsh || true)"
-  fi
-  [[ -n "$executable" ]] || die 'Cannot find dsh. Set DSH_SERVICE_COMMAND to its executable.'
-  # A service has no interactive terminal and must use the installed profile.
-  runner_dir="$HOME/.local/share/dsh-remote"
-  mkdir -p "$runner_dir"
-  runner="$runner_dir/start-host.sh"
-  {
-    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
-    printf 'export PATH=%q\n' "$PATH"
-    printf 'export DSH_REMOTE_TERMINAL_ENABLED=%q\n' "$DSH_REMOTE_TERMINAL_ENABLED"
-    printf 'cd %q\n' "$HOME"
-    printf 'exec %q --profile %q\n' "$executable" "$DSH_PROFILE"
-  } > "$runner"
-  chmod 700 "$runner"
-  case "$(uname -s)" in
-    Linux)
-      command -v systemctl >/dev/null 2>&1 || die 'systemctl is required to install the system service.'
-      if [[ "${EUID}" -eq 0 ]]; then
-        sudo_prefix=""
-      else
-        command -v sudo >/dev/null 2>&1 || die 'sudo is required to install the system service. Re-run as root.'
-        sudo_prefix="sudo"
-      fi
-      run_user="$(id -un)"
-      unit_path="/etc/systemd/system/${SERVICE_NAME}.service"
-      ${sudo_prefix} tee "$unit_path" >/dev/null <<EOF
-[Unit]
-Description=DSH Remote Host
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=${run_user}
-ExecStart=/bin/bash "${runner}"
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-      ${sudo_prefix} systemctl daemon-reload
-      ${sudo_prefix} systemctl enable --now "${SERVICE_NAME}.service"
-      say "Installed and started systemd system service ${SERVICE_NAME} (running as ${run_user})."
-      ;;
-    Darwin)
-      plist_dir="${HOME}/Library/LaunchAgents"
-      plist_path="$plist_dir/${SERVICE_NAME}.plist"
-      mkdir -p "$plist_dir"
-      escaped_command="${runner//&/&amp;}"
-      escaped_command="${escaped_command//</&lt;}"
-      escaped_command="${escaped_command//>/&gt;}"
-      cat >"$plist_path" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>${SERVICE_NAME}</string>
-<key>ProgramArguments</key><array><string>/bin/bash</string><string>${escaped_command}</string></array>
-<key>RunAtLoad</key><true/>
-<key>KeepAlive</key><true/>
-</dict></plist>
-EOF
-      launchctl bootout "gui/$(id -u)" "$plist_path" >/dev/null 2>&1 || true
-      launchctl bootstrap "gui/$(id -u)" "$plist_path"
-      say "Installed and started launchd user agent ${SERVICE_NAME}."
-      ;;
-    *) die 'Service installation supports Linux systemd and macOS launchd.' ;;
-esac
-
-printf '\n'
-say 'The ds-harness-remote CLI is ready to use. Examples:'
-printf '  ds-harness-remote login zhihu     # sign in with a Zhihu QR code (default)\n'
-printf '  ds-harness-remote login github    # sign in with GitHub\n'
-printf '  ds-harness-remote status          # show login and Host status\n'
-printf '  ds-harness-remote logout          # sign out this device\n'
-say 'Inside dsh-TUI the equivalents are /remote login, /remote status, /remote logout.'
-
-case "$(uname -s)" in
-  Linux) say "After CLI login/logout, run: sudo systemctl restart ${SERVICE_NAME}.service" ;;
-  Darwin) say "After CLI login/logout, run: launchctl kickstart -k gui/$(id -u)/${SERVICE_NAME}" ;;
-esac
+# plugin exec changes cwd; service ExecStart must also use an absolute executable.
+if [[ "$DSH_COMMAND" != /* ]]; then DSH_COMMAND="$(pwd -P)/$DSH_COMMAND"; fi
+[[ -f "$DSH_COMMAND" && -x "$DSH_COMMAND" ]] || fail 'DSH_COMMAND must resolve to an executable file.'
+if [[ -z "$DSH_PROFILE" ]]; then
+  case "$DSH_COMMAND" in
+    */runtime/cli/bin/dsh) DSH_PROFILE=desktop ;;
+    *) if [[ -n "$desktop_command" ]] && cmp -s "$DSH_COMMAND" "$desktop_command"; then DSH_PROFILE=desktop; else DSH_PROFILE=web; fi ;;
+  esac
+fi
+[[ "$DSH_PROFILE" =~ ^[A-Za-z0-9_-]+$ ]] || fail 'Invalid DSH_PROFILE.'
+REMOTE_VERSION=${REMOTE_VERSION:-latest}
+[[ "$REMOTE_VERSION" != -* && "$REMOTE_VERSION" != *[[:space:]]* ]] || fail 'Invalid REMOTE_VERSION.'
+# This helper runs in the actual profile package directory with its own Node.
+# !!js is represented as inert data, never evaluated.
+# Avoid command-substitution heredoc parsing bugs in macOS Bash 3.2. read
+# preserves the helper literally and returns nonzero at EOF (there is no NUL).
+IFS= read -r -d '' helper <<'NODE' || :
+const fs = require('node:fs');
+const path = require('node:path');
+const { createRequire } = require('node:module');
+const { pathToFileURL } = require('node:url');
+const { execFileSync } = require('node:child_process');
+function abort(message) { const error = new Error(message); error.installerSafe = true; throw error; }
+(async () => {
+  const [command, profile, mode, autostart, systemdDir] = process.argv.slice(1);
+  const req = createRequire(path.join(process.cwd(), 'package.json'));
+  const home = fs.realpathSync(path.resolve(process.cwd(), '../..'));
+  if (path.basename(process.cwd()) !== profile || path.basename(path.dirname(process.cwd())) !== 'profiles') abort('Unexpected profile working directory');
+  process.env.DSH_HOME = home;
+  const unit = `dsh-remote-${profile}.service`;
+  const unitPath = path.join(systemdDir, unit);
+  const marker = `# dsh-remote managed home=${JSON.stringify(home)}`;
+  function checkOwner() {
+    let st; try { st = fs.lstatSync(unitPath); } catch(e) { if(e.code !== 'ENOENT') throw e; }
+    if (st && (!st.isFile() || st.isSymbolicLink() || !fs.readFileSync(unitPath, 'utf8').split('\n').includes(marker))) abort('Refusing unmanaged, symlinked or other-home systemd unit; inspect it, stop/disable it and migrate manually, or set DSH_REMOTE_AUTOSTART=0');
+    const fragment = execFileSync('systemctl', ['show', unit, '--property=FragmentPath', '--value'], {encoding:'utf8'}).trim();
+    if (fragment && (!st || fragment !== unitPath)) abort('Refusing another systemd unit with this name');
+  }
+  if (autostart === '1') checkOwner();
+  if (mode === 'owner') return;
+  const pkgPath = req.resolve('ds-harness-remote/package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  const entry = pkg.exports?.['.']?.import || pkg.main;
+  if (typeof entry !== 'string') abort('Remote package has no import entry');
+  const remote = await import(pathToFileURL(path.resolve(path.dirname(pkgPath), entry)).href);
+  const pluginReq = createRequire(pkgPath);
+  const cordisReq = createRequire(pluginReq.resolve('@deepseek-ai/cordis/package.json'));
+  const includeReq = createRequire(cordisReq.resolve('@deepseek-ai/cordis-plugin-include/package.json'));
+  const yaml = includeReq('js-yaml');
+  class Expression { constructor(source) { this.source = source; } }
+  const schema = yaml.DEFAULT_SCHEMA.extend([new yaml.Type('tag:yaml.org,2002:js', {kind:'scalar', construct: source => new Expression(source)})]);
+  const dump = execFileSync(command, ['--profile', profile, '--dump-config'], {encoding:'utf8', stdio:['ignore','pipe','pipe']});
+  const tree = yaml.load(dump, {schema});
+  const entries = [];
+  function walk(nodes, uncertain=false, disabled=false) {
+    if (!Array.isArray(nodes)) abort('Unexpected composed configuration');
+    for (const node of nodes) {
+      if (!node || typeof node !== 'object') abort('Invalid profile entry');
+      const unknown = uncertain || (node.disabled !== undefined && typeof node.disabled !== 'boolean');
+      const off = disabled || node.disabled === true;
+      entries.push({node, uncertain:unknown, ancestorUncertain:uncertain, off});
+      if(node.children) walk(node.children, unknown, off);
+      if(Array.isArray(node.config)) walk(node.config, unknown, off);
+    }
+  }
+  walk(tree);
+  function normalizeExpression(source) {
+    if (typeof source !== 'string') return '';
+    // Ignore formatting whitespace, but never whitespace inside quoted literals.
+    return source.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\s+/g, part => /^\s/.test(part) ? '' : part);
+  }
+  const stock = "[...ctx.loader.entries()].some(entry => (entry.options.id === 'dsh-tui' || entry.options.name === '@deepseek-harness-tui/dsh-tui') && !entry.disabled )".replace(/\s/g,'');
+  const remotes = entries.filter(e => e.node.name === 'ds-harness-remote' && !e.off);
+  let candidates = remotes.filter(e => !e.uncertain);
+  let complementaryPair = false;
+  if (!candidates.length && remotes.length === 2) {
+    const ordinary = remotes.find(e => e.node.id === 'ds-harness-remote');
+    const tui = remotes.find(e => e.node.id === 'ds-harness-remote-tui');
+    if (ordinary && tui && !ordinary.ancestorUncertain && !tui.ancestorUncertain && ordinary.node.disabled instanceof Expression && tui.node.disabled instanceof Expression && normalizeExpression(ordinary.node.disabled.source) === stock && normalizeExpression(tui.node.disabled.source) === '!'+stock && JSON.stringify(ordinary.node.config) === JSON.stringify(tui.node.config)) { candidates = [ordinary]; complementaryPair = true; }
+  }
+  if (candidates.length !== 1 || (!complementaryPair && remotes.length !== 1)) abort('Remote configuration is missing, ambiguous or dynamically enabled');
+  const input = candidates[0].node.config || {};
+  function staticValue(value) { if(value instanceof Expression) abort('Dynamic Remote configuration is unsupported'); if(value && typeof value === 'object') Object.values(value).forEach(staticValue); }
+  staticValue(input);
+  const config = remote.resolveConfig(input);
+  if (!config.enabled || config.role !== 'host' || !config.serverUrl || !config.hostControl?.enabled) abort('Remote must enable Host, serverUrl and hostControl');
+  if (autostart === '1') {
+    const required = ['@deepseek-ai/dsh-web-app/startup','@deepseek-ai/dsh-host-webserver','@deepseek-ai/dsh-web-app'];
+    for (const name of required) if(entries.filter(e => e.node.name === name && !e.off && !e.uncertain).length !== 1) abort('Autostart requires statically active official Web startup, webserver and app');
+    if(entries.some(e => !e.off && (e.uncertain && required.includes(e.node.name) || /(?:^|\/)(?:dsh-tui|dsh-headless|dsh-sdk)(?:$|\/)|(?:tui|headless|sdk).*startup/.test(e.node.name || '')))) abort('Mixed or uncertain startup is unsupported');
+  }
+  if (mode === 'preflight') return;
+  if (mode === 'register') {
+    const token = fs.readFileSync(0, 'utf8').trim();
+    const directory = remote.serverStorageDirectory(new remote.IdentityStore().directory, config.serverUrl, 'host');
+    const identity = await new remote.IdentityStore({directory}).loadOrCreate(config.deviceName);
+    const store = new remote.ServerCredentialStore(directory);
+    if(typeof store.withRefreshLock !== 'function') abort('Remote version lacks credential locking');
+    await store.withRefreshLock(async () => {
+      let credentialsExist = false;
+      try { fs.lstatSync(store.path); credentialsExist = true; } catch(error) { if(error.code !== 'ENOENT') throw error; }
+      if (credentialsExist) {
+        if(token) abort('Host credentials already exist; stop Harness and sign out before registering again');
+        if(!await store.load(config.serverUrl, identity.deviceId)) abort('Existing credentials do not match this Host identity');
+        process.stdout.write('Existing Host credentials preserved.\n'); return;
+      }
+      if(!token) { process.stdout.write('No Token supplied; sign in using Remote before expecting Host connectivity.\n'); return; }
+      await new remote.HostServerApi(config.serverUrl, store).authorizeHostWithCode(identity, token);
+      process.stdout.write('Host registration completed.\n');
+    });
+    return;
+  }
+  if (mode !== 'service') abort('Invalid helper mode');
+  checkOwner();
+  function quote(value, exec=false) {
+    if(typeof value !== 'string' || /[\x00-\x1f\x7f]/.test(value)) abort('Unsafe service value');
+    return '"'+value.replace(/\\/g,'\\\\').replace(/"/g,'\\"').replace(/%/g,'%%').replace(/\$/g, exec ? '$$$$' : '$')+'"';
+  }
+  const env = {HOME:process.env.HOME, DSH_HOME:home, PATH:process.env.PATH, DSH_REMOTE_SERVER:config.serverUrl, DSH_REMOTE_DEVICE_NAME:config.deviceName};
+  for (const key of ['DSH_REMOTE_TERMINAL_ENABLED', 'DSH_REMOTE_CURSOR_BINARY', 'DSH_REMOTE_ACP_BINARY']) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  // WorkingDirectory is a single raw path, not an ExecStart-style quoted word.
+  // Reject paths the unit parser would trim or treat as line continuation.
+  if(home.trim() !== home || /[\\\x00-\x1f\x7f]/.test(home)) abort('Unsupported service working directory');
+  const workingDirectory = home.replace(/%/g, '%%');
+  const contents = [marker,'[Unit]','Description=DeepSeek Harness Remote Host','After=network-online.target','Wants=network-online.target','[Service]','Type=simple','User=root',`WorkingDirectory=${workingDirectory}`,...Object.entries(env).map(([key,value])=>`Environment=${quote(key+'='+value)}`),`ExecStart=${[command,'--profile',profile,'--no-open','--host','127.0.0.1'].map(x=>quote(x,true)).join(' ')}`,'Restart=on-failure','RestartSec=5','StandardOutput=null','StandardError=null','[Install]','WantedBy=multi-user.target',''].join('\n');
+  fs.mkdirSync(systemdDir, {recursive:true});
+  // Refuse a link swap or concurrent fresh creation; never truncate before verifying.
+  let previous;
+  try { previous = fs.lstatSync(unitPath); } catch(error) { if(error.code !== 'ENOENT') throw error; }
+  const flags = fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW | (previous ? 0 : fs.constants.O_CREAT | fs.constants.O_EXCL);
+  const fd = fs.openSync(unitPath, flags, 0o644);
+  try {
+    const current = fs.fstatSync(fd);
+    if(!current.isFile() || previous && (previous.dev !== current.dev || previous.ino !== current.ino)) abort('Service file changed during installation');
+    if(previous) checkOwner();
+    fs.ftruncateSync(fd, 0);
+    fs.writeFileSync(fd, contents);
+    fs.fchmodSync(fd, 0o644);
+  } finally { fs.closeSync(fd); }
+  execFileSync('systemctl',['daemon-reload'],{stdio:'inherit'});
+  execFileSync('systemctl',['enable',unit],{stdio:'inherit'});
+  execFileSync('systemctl',['restart',unit],{stdio:'inherit'});
+  execFileSync('systemctl',['is-active','--quiet',unit],{stdio:'inherit'});
+  process.stdout.write(`Managed service ${unit} is active; Host online status has not been verified.\n`);
+})().catch(error => {
+  const message = error?.installerSafe ? error.message : 'Profile setup or registration failed; check dependencies, configuration and Token validity. No secret or server response is printed.';
+  process.stderr.write('[dsh-plugin] ' + message + '\n'); process.exitCode=1;
+});
+NODE
+run_helper() { "$DSH_COMMAND" plugin --profile "$DSH_PROFILE" exec node -e "$helper" "$DSH_COMMAND" "$DSH_PROFILE" "$1" "$autostart" "$DSH_SYSTEMD_DIR"; }
+# Check service ownership before changing packages, then capabilities before redemption.
+if [[ "$autostart" = 1 ]]; then run_helper owner; fi
+say "Installing ds-harness-remote@${REMOTE_VERSION} into profile ${DSH_PROFILE} using ${DSH_COMMAND}"
+"$DSH_COMMAND" plugin --profile "$DSH_PROFILE" add -w "ds-harness-remote@${REMOTE_VERSION}"
+if [[ -n "$explicit_token" || "$autostart" = 1 ]]; then
+  run_helper preflight
+  printf '%s' "$registration_token" | run_helper register
+fi
+unset registration_token
+if [[ "$autostart" = 1 ]]; then
+  run_helper service
+else
+  say 'Remote plugin installed. No service was changed; restart the selected Harness instance and use Remote to sign in if needed.'
+fi

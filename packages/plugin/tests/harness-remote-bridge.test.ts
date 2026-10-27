@@ -1,14 +1,56 @@
+import { runScenarios, scenarioName } from '../../../scripts/test-scenarios.mjs'
 import { describe, expect, it, vi } from 'vitest'
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, parse } from 'node:path'
 import { HarnessRemoteBridge } from '../src/harness-remote-bridge.js'
 import { CodexWorkspaceBridge, type RemoteTerminalProcess, type RemoteTerminalSpawner } from '../src/codex-workspace-bridge.js'
 import { TerminalPolicy } from '../src/terminal-policy.js'
 import { RpcError } from '../src/rpc-router.js'
 import type { LocalTypertGateway } from '../src/typert-gateway-contract.js'
+import { MAX_SECURE_MESSAGE_BYTES } from '@dsh-remote/protocol'
 
 describe('HarnessRemoteBridge', () => {
+  it('forwards official plugin configuration and enablement with native outcomes', async () => {
+    await runScenarios([
+      { endpoint: 'pluginManager/listPlugins', args: {} },
+      { endpoint: 'pluginManager/listBundles', args: {} },
+      { endpoint: 'pluginManager/setPluginEnabled', args: { id: 'search-entry', enabled: false } },
+      { endpoint: 'pluginManager/setBundleEnabled', args: { name: 'search-bundle', enabled: true } },
+      { endpoint: 'settings/update', args: { ns: 'web-search', patch: { provider: 'example' } } },
+    ].map(({ endpoint, args }) => ({ name: endpoint, run: async () => {
+      const outcome = { ok: true as const, value: { status: 'restart-required' } }
+      const dispatch = vi.fn(async (method: string) => method === endpoint ? outcome : {
+        ok: true as const, value: [{ entryId: 'search-entry', moduleName: 'search', name: 'search-bundle', rows: [] }],
+      })
+      const bridge = new HarnessRemoteBridge(gateway({ dispatch }), vi.fn())
+      await expect(bridge.call({ endpoint, payload: { args } })).resolves.toEqual(outcome)
+      expect(dispatch).toHaveBeenLastCalledWith(endpoint, { args }, expect.any(AbortSignal))
+    } })))
+  })
+
+  it('rejects plugin-management bypasses before native mutation', async () => {
+    await runScenarios([
+      { name: 'Remote entry', endpoint: 'pluginManager/setPluginEnabled', args: { id: 'remote', enabled: false }, rows: [{ entryId: 'remote', moduleName: 'ds-harness-remote' }] },
+      { name: 'Remote bundle', endpoint: 'pluginManager/setBundleEnabled', args: { name: 'ds-harness-remote', enabled: false }, rows: [{ name: 'ds-harness-remote', rows: [] }] },
+      { name: 'bundle contains Remote', endpoint: 'pluginManager/setBundleEnabled', args: { name: 'bundle', enabled: true }, rows: [{ name: 'bundle', rows: [{ moduleName: 'ds-harness-remote/client' }] }] },
+      { name: 'protected entry', endpoint: 'pluginManager/setPluginEnabled', args: { id: 'core', enabled: false }, rows: [{ entryId: 'core', moduleName: 'core', readOnlyReason: 'management-required' }] },
+      { name: 'unknown entry', endpoint: 'pluginManager/setPluginEnabled', args: { id: 'missing', enabled: true }, rows: [] },
+      { name: 'invalid boolean', endpoint: 'pluginManager/setPluginEnabled', args: { id: 'entry', enabled: 'false' }, rows: [] },
+      { name: 'nested alias', endpoint: 'pluginManager/setPluginEnabled', args: { request: { id: 'entry', enabled: true } }, rows: [] },
+      { name: 'install', endpoint: 'pluginManager/installBundle', args: { spec: 'package' }, rows: [] },
+      { name: 'remove', endpoint: 'pluginManager/removeBundle', args: { name: 'package' }, rows: [] },
+    ].map(({ name, endpoint, args, rows }) => ({ name, run: async () => {
+      const dispatch = vi.fn(async (_method: string) => ({ ok: true as const, value: rows }))
+      const open = vi.fn()
+      const bridge = new HarnessRemoteBridge(gateway({ dispatch, open }), vi.fn())
+      await expect(bridge.call({ endpoint, payload: { args } })).rejects.toBeInstanceOf(Error)
+      expect(dispatch.mock.calls.every(([method]) => String(method).startsWith('pluginManager/list'))).toBe(true)
+      await expect(bridge.openStream({ streamId: 'plugins', endpoint, payload: { args } })).rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
+      expect(open).not.toHaveBeenCalled()
+    } })))
+  })
+
   it('forwards only the fixed alpha Gateway endpoint allowlist', async () => {
     const dispatch = vi.fn(async () => ({ ok: true as const, value: [{ id: 'session-1' }] }))
     const bridge = new HarnessRemoteBridge(gateway({ dispatch }), vi.fn(async () => undefined))
@@ -33,10 +75,125 @@ describe('HarnessRemoteBridge', () => {
     expect(dispatch).toHaveBeenCalledWith('permissionPresets/catalog', { args: {} }, expect.any(AbortSignal))
     await expect(bridge.call({ endpoint: 'permissionPresets/select', payload: { args: {} } })).rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
     expect(dispatch).toHaveBeenCalledTimes(2)
-    for (const endpoint of ['session/projections', 'session/initializeDefaultModel', 'workspace/pinSession', 'workspace/unpinSession']) {
+    for (const endpoint of ['session/projections', 'session/initializeDefaultModel', 'workspace/pinSession', 'workspace/unpinSession', 'userQuestions/answer', 'claudeCodeMods/pressBand', 'schedule/list', 'schedule/catalog']) {
       const payload = { args: { request: { sessionId: 'session-1' } } }
       await expect(bridge.call({ endpoint, payload })).resolves.toMatchObject({ ok: true })
       expect(dispatch).toHaveBeenLastCalledWith(endpoint, payload, expect.any(AbortSignal))
+    }
+    for (const endpoint of ['schedule/create', 'schedule/arbitrary', 'schedule/updateAll']) {
+      await expect(bridge.call({ endpoint, payload: { args: {} } })).rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
+    }
+  })
+
+  it('preserves official schedule management requests, conflicts and missing-task results', async () => {
+    await runScenarios([
+      { endpoint: 'schedule/history', request: { sessionId: 'session-1', id: 'task-1', limit: 20, before: 'message-1' }, value: { id: 'task-1', records: [], earlierRecordsUnavailable: false, earlierRecordsPruned: false, retention: { days: 30, records: 100 } } },
+      { endpoint: 'schedule/update', request: { sessionId: 'session-1', id: 'task-1', expected: { id: 'task-1', kind: 'at', title: 'Old', prompt: 'Check build', scheduledAt: '2026-10-23T00:00:00.000Z' }, title: 'New' }, value: { id: 'task-1', updated: false, code: 'schedule_conflict' } },
+      { endpoint: 'schedule/delete', request: { sessionId: 'session-1', id: 'task-1' }, value: { id: 'task-1', deleted: false, code: 'schedule_not_found' } },
+    ].map(({ endpoint, request, value }) => ({
+      name: endpoint,
+      run: async () => {
+        const result = { ok: true as const, value }
+        const dispatch = vi.fn(async () => result)
+        const bridge = new HarnessRemoteBridge(gateway({ dispatch }), vi.fn(async () => undefined))
+        const payload = { args: { request } }
+        await expect(bridge.call({ endpoint, payload })).resolves.toEqual(result)
+        expect(dispatch).toHaveBeenCalledTimes(1)
+        expect(dispatch).toHaveBeenCalledWith(endpoint, payload, expect.any(AbortSignal))
+      },
+    })))
+  })
+
+  it('forwards the background-job roster and observation streams', async () => {
+    await runScenarios(['job/list', 'job/follow'].map(endpoint => ({
+      name: endpoint,
+      run: async () => {
+        const open = vi.fn(async () => (async function* () { yield { type: 'rows', jobs: [] } })())
+        const publish = vi.fn(async () => undefined)
+        const bridge = new HarnessRemoteBridge(gateway({ open }), publish)
+        const payload = { args: { request: { sessionId: 'session-1' } } }
+        await bridge.openStream({ streamId: 'jobs1', endpoint, payload })
+        expect(open).toHaveBeenCalledWith(endpoint, payload, expect.any(AbortSignal))
+        await vi.waitFor(() => expect(publish).toHaveBeenCalledWith('harness.remote.stream.closed', { streamId: 'jobs1', reason: 'completed' }))
+        await expect(bridge.call({ endpoint: endpoint.split('/')[0] + '/arbitrary', payload })).rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
+      },
+    })))
+  })
+
+  it('forwards only fixed v0.2.1 question and Mods streams', async () => {
+    await runScenarios(['userQuestions/attachWait', 'claudeCodeMods/watchBand'].map(endpoint => ({
+      name: endpoint,
+      run: async () => {
+        const open = vi.fn(async () => (async function* () { yield { remainingMs: 1000 } })())
+        const publish = vi.fn(async () => undefined)
+        const bridge = new HarnessRemoteBridge(gateway({ open }), publish)
+        const payload = { args: { agentId: 's1', callId: 'c1' } }
+        await bridge.openStream({ streamId: 'claim1', endpoint, payload })
+        expect(open).toHaveBeenCalledWith(endpoint, payload, expect.any(AbortSignal))
+        await vi.waitFor(() => expect(publish).toHaveBeenCalledWith('harness.remote.stream.closed', { streamId: 'claim1', reason: 'completed' }))
+        await expect(bridge.call({ endpoint: endpoint.split('/')[0] + '/arbitrary', payload })).rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
+      },
+    })))
+  })
+
+  it('rejects invalid workspace creation paths before filesystem writes or native dispatch', async () => {
+    await runScenarios([
+      ['missing', undefined], ['blank', '  '], ['relative', 'relative/project'],
+      ['root', parse(tmpdir()).root], ['NUL', join(tmpdir(), 'bad\0path')],
+    ].map(([name, path]) => ({
+      name: String(name),
+      run: async () => {
+        const dispatch = vi.fn()
+        const bridge = new HarnessRemoteBridge(gateway({ dispatch }), vi.fn(async () => undefined))
+        await expect(bridge.call({ endpoint: 'workspace/create', payload: { args: { request: { path } } } }))
+          .rejects.toMatchObject({ code: 'INVALID_MESSAGE' })
+        expect(dispatch).not.toHaveBeenCalled()
+      },
+    })))
+  })
+
+  it('creates missing Host folders before forwarding workspace/create', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-remote-workspace-create-'))
+    // Windows normalizes trailing spaces; use an ordinary spaced name there.
+    const name = process.platform === 'win32' ? 'admin folder' : 'admin '
+    const folder = join(root, 'MarcoAgent', name)
+    const dispatch = vi.fn(async (endpoint: string, payload: { args: Record<string, unknown> }) => {
+      expect(endpoint).toBe('workspace/create')
+      expect(payload.args).toEqual({ request: { path: folder } })
+      const resolved = await realpath(folder)
+      expect(resolved.endsWith(name)).toBe(true)
+      return {
+        ok: true as const,
+        value: {
+          workspace: {
+            workspaceId: 'ws-admin',
+            path: folder,
+            title: 'admin',
+            sessionIds: [],
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+          created: true,
+        },
+      }
+    })
+    const bridge = new HarnessRemoteBridge(gateway({ dispatch }), vi.fn(async () => undefined))
+    try {
+      await expect(bridge.call({
+        endpoint: 'workspace/create',
+        payload: { args: { request: { path: folder } } },
+      })).resolves.toMatchObject({
+        ok: true,
+        value: { workspace: { workspaceId: 'ws-admin' }, created: true },
+      })
+      expect(dispatch).toHaveBeenCalledTimes(1)
+      // Registration failure must not delete directories on the Host.
+      dispatch.mockResolvedValueOnce({ ok: false, error: { code: 'FAILED' } } as never)
+      await expect(bridge.call({ endpoint: 'workspace/create', payload: { args: { request: { path: folder } } } }))
+        .resolves.toMatchObject({ ok: false })
+      expect((await stat(folder)).isDirectory()).toBe(true)
+    } finally {
+      await rm(root, { recursive: true, force: true })
     }
   })
 
@@ -74,21 +231,47 @@ describe('HarnessRemoteBridge', () => {
     }
   })
 
-  it.each(['0.1.5-rc.1', '0.2.0-rc.1'])('selects the renamed command attachment field for a %s Host', async version => {
-    const dispatch = vi.fn(async (_endpoint: string, payload: { args: Record<string, unknown> }) => {
-      expect(payload.args).toEqual({ agentId: 'session-1', line: '/goal complete', submittedAttachments: [] })
-      return { ok: true as const, value: { commandId: 'cmd-0.1.5' } }
-    })
-    const bridge = new HarnessRemoteBridge(gateway({ dispatch }), vi.fn(async () => undefined), undefined, version)
+  it('selects command attachment fields for modern Host versions', async () => {
+    const rows = ['0.1.5-rc.1', '0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-alpha.1', '0.2.2-rc.1'] as const
+    await runScenarios(
+      rows.map((row, index) => {
+        const version = row
+        return {
+          name: scenarioName('selects the renamed command attachment field for a %s Host', row, index),
+          run: async () => {
+            const dispatch = vi.fn(async (_endpoint: string, payload: { args: Record<string, unknown> }) => {
+              expect(payload.args).toEqual({
+                agentId: 'session-1',
+                line: '/goal complete',
+                submittedAttachments: [],
+              })
+              return { ok: true as const, value: { commandId: 'cmd-0.1.5' } }
+            })
+            const bridge = new HarnessRemoteBridge(
+              gateway({ dispatch }),
+              vi.fn(async () => undefined),
+              undefined,
+              version,
+            )
 
-    await expect(bridge.call({
-      endpoint: 'commands/execute',
-      payload: { args: { agentId: 'session-1', line: '/goal complete', images: [] } },
-    })).resolves.toEqual({ ok: true, value: { commandId: 'cmd-0.1.5' } })
-    expect(dispatch).toHaveBeenCalledWith('commands/execute', {
-      args: { agentId: 'session-1', line: '/goal complete', submittedAttachments: [] },
-    }, expect.any(AbortSignal))
-    expect(dispatch).toHaveBeenCalledOnce()
+            await expect(
+              bridge.call({
+                endpoint: 'commands/execute',
+                payload: { args: { agentId: 'session-1', line: '/goal complete', images: [] } },
+              }),
+            ).resolves.toEqual({ ok: true, value: { commandId: 'cmd-0.1.5' } })
+            expect(dispatch).toHaveBeenCalledWith(
+              'commands/execute',
+              {
+                args: { agentId: 'session-1', line: '/goal complete', submittedAttachments: [] },
+              },
+              expect.any(AbortSignal),
+            )
+            expect(dispatch).toHaveBeenCalledOnce()
+          },
+        }
+      }),
+    )
   })
 
   it('publishes alpha stream frames and an explicit terminal event', async () => {
@@ -122,26 +305,62 @@ describe('HarnessRemoteBridge', () => {
     ])
   })
 
-  it.each(['0.1.7-rc.1', '0.2.0-rc.1'])('adds the workspace root to legacy file-change subscriptions on %s', async version => {
+  it('closes an oversized stream frame without dropping the peer connection', async () => {
+    const publish = vi.fn(async () => undefined)
     const open = vi.fn(async () => (async function* () {
-      yield { kind: 'ready' }
+      yield { type: 'event', value: 'x'.repeat(MAX_SECURE_MESSAGE_BYTES) }
     })())
-    const bridge = new HarnessRemoteBridge(
-      gateway({ open }),
-      vi.fn(async () => undefined),
-      undefined,
-      version,
-    )
+    const bridge = new HarnessRemoteBridge(gateway({ open }), publish)
 
     await expect(bridge.openStream({
-      streamId: 'file-changes-017',
-      endpoint: 'workspaceFiles/changes',
-      payload: { args: { workspaceFileScopeId: 'session-1' } },
-    })).resolves.toEqual({ opened: true, streamId: 'file-changes-017' })
-    expect(open).toHaveBeenCalledWith(
-      'workspaceFiles/changes',
-      { args: { workspaceFileScopeId: 'session-1', path: '.' } },
-      expect.any(AbortSignal),
+      streamId: 'oversized-stream-1',
+      endpoint: '$events',
+      payload: { args: {} },
+    })).resolves.toEqual({ opened: true, streamId: 'oversized-stream-1' })
+
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledWith('harness.remote.stream.closed', {
+      streamId: 'oversized-stream-1',
+      reason: 'failed',
+      failure: { code: 'internal', message: 'Request failed.', details: {} },
+    }))
+    expect(publish).not.toHaveBeenCalledWith('harness.remote.frame', expect.anything())
+  })
+
+  it('adds the workspace root to legacy file-change subscriptions on compatible Hosts', async () => {
+    const rows = ['0.1.7-rc.1', '0.2.0-rc.1'] as const
+    await runScenarios(
+      rows.map((row, index) => {
+        const version = row
+        return {
+          name: scenarioName('adds the workspace root to legacy file-change subscriptions on %s', row, index),
+          run: async () => {
+            const open = vi.fn(async () =>
+              (async function* () {
+                yield { kind: 'ready' }
+              })(),
+            )
+            const bridge = new HarnessRemoteBridge(
+              gateway({ open }),
+              vi.fn(async () => undefined),
+              undefined,
+              version,
+            )
+
+            await expect(
+              bridge.openStream({
+                streamId: 'file-changes-017',
+                endpoint: 'workspaceFiles/changes',
+                payload: { args: { workspaceFileScopeId: 'session-1' } },
+              }),
+            ).resolves.toEqual({ opened: true, streamId: 'file-changes-017' })
+            expect(open).toHaveBeenCalledWith(
+              'workspaceFiles/changes',
+              { args: { workspaceFileScopeId: 'session-1', path: '.' } },
+              expect.any(AbortSignal),
+            )
+          },
+        }
+      }),
     )
   })
 
@@ -168,32 +387,47 @@ describe('HarnessRemoteBridge', () => {
     )
   })
 
-  it.each(['0.1.7-rc.1', '0.2.0-rc.1'])('nests readBytes ranges for a %s Host', async version => {
-    const dispatch = vi.fn(async () => ({ ok: true as const, value: { bytes: '' } }))
-    const bridge = new HarnessRemoteBridge(
-      gateway({ dispatch }),
-      vi.fn(async () => undefined),
-      undefined,
-      version,
-    )
+  it('nests readBytes ranges for modern Host versions', async () => {
+    const rows = ['0.1.7-rc.1', '0.2.0-rc.1'] as const
+    await runScenarios(
+      rows.map((row, index) => {
+        const version = row
+        return {
+          name: scenarioName('nests readBytes ranges for a %s Host', row, index),
+          run: async () => {
+            const dispatch = vi.fn(async () => ({ ok: true as const, value: { bytes: '' } }))
+            const bridge = new HarnessRemoteBridge(
+              gateway({ dispatch }),
+              vi.fn(async () => undefined),
+              undefined,
+              version,
+            )
 
-    await bridge.call({
-      endpoint: 'workspaceFiles/readBytes',
-      payload: {
-        args: {
-          workspaceFileScopeId: 'session-1',
-          path: '/tmp/a.bin',
-          range: { offset: 0, length: 1024 },
-        },
-      },
-    })
-    expect(dispatch).toHaveBeenCalledWith('workspaceFiles/readBytes', {
-      args: {
-        workspaceFileScopeId: 'session-1',
-        path: '/tmp/a.bin',
-        options: { range: { offset: 0, length: 1024 } },
-      },
-    }, expect.any(AbortSignal))
+            await bridge.call({
+              endpoint: 'workspaceFiles/readBytes',
+              payload: {
+                args: {
+                  workspaceFileScopeId: 'session-1',
+                  path: '/tmp/a.bin',
+                  range: { offset: 0, length: 1024 },
+                },
+              },
+            })
+            expect(dispatch).toHaveBeenCalledWith(
+              'workspaceFiles/readBytes',
+              {
+                args: {
+                  workspaceFileScopeId: 'session-1',
+                  path: '/tmp/a.bin',
+                  options: { range: { offset: 0, length: 1024 } },
+                },
+              },
+              expect.any(AbortSignal),
+            )
+          },
+        }
+      }),
+    )
   })
 
   it('keeps the legacy readBytes range shape for older Hosts', async () => {
@@ -214,6 +448,35 @@ describe('HarnessRemoteBridge', () => {
 
     await bridge.call({ endpoint: 'workspaceFiles/readBytes', payload })
     expect(dispatch).toHaveBeenCalledWith('workspaceFiles/readBytes', payload, expect.any(AbortSignal))
+  })
+
+  it('encodes native binary workspace responses for the JSON remote carrier', async () => {
+    const dispatch = vi.fn(async (endpoint: string) => ({
+      ok: true as const,
+      value: endpoint === 'workspaceFiles/readBytes'
+        ? { absolutePath: '/tmp/a.png', version: 'v1', bytes: 3, offset: 0, data: new Uint8Array([0, 255, 16]), eof: true }
+        : { absolutePath: '/tmp/a.docx', version: 'v1', bytes: 3, offset: 0, data: new Uint8Array([37, 80, 68]), eof: true, generation: 'g1', missingFonts: [] },
+    }))
+    const bridge = new HarnessRemoteBridge(gateway({ dispatch }), vi.fn(async () => undefined), undefined, '0.2.1-alpha.1')
+
+    await expect(bridge.call({ endpoint: 'workspaceFiles/readBytes', payload: { args: { path: '/tmp/a.png', range: { offset: 0, length: 3 } } } }))
+      .resolves.toMatchObject({ ok: true, value: { data: 'AP8Q' } })
+    await expect(bridge.call({ endpoint: 'officeToPdf/render', payload: { args: { path: '/tmp/a.docx' } } }))
+      .resolves.toMatchObject({ ok: true, value: { data: 'JVBE' } })
+  })
+
+  it('materializes official Gateway binary attachments before crossing the JSON carrier', async () => {
+    const dispatch = vi.fn(async () => ({
+      ok: true as const,
+      value: { absolutePath: '/tmp/a.png', version: 'v1', bytes: 3, offset: 0, data: null, eof: true },
+      attachments: [{ path: ['data'], bytes: new Uint8Array([0, 255, 16]) }],
+    }))
+    const bridge = new HarnessRemoteBridge(gateway({ dispatch }), vi.fn(async () => undefined), undefined, '0.2.1-alpha.1')
+
+    await expect(bridge.call({ endpoint: 'workspaceFiles/readBytes', payload: { args: { path: '/tmp/a.png', range: { offset: 0, length: 3 } } } }))
+      .resolves.toMatchObject({ ok: true, value: { data: 'AP8Q' } })
+    const result = await bridge.call({ endpoint: 'workspaceFiles/readBytes', payload: { args: { path: '/tmp/a.png', range: { offset: 0, length: 3 } } } })
+    expect(result).not.toHaveProperty('attachments')
   })
 
   it('normalizes alpha stream failures without exposing the original error', async () => {

@@ -1,8 +1,187 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { TypertGatewayLike } from '../src/harness-api-bridge.js'
+import { Context } from '@deepseek-ai/cordis'
+import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
+import type { RemoteClientCore } from '@dsh-remote/client-core'
+import { runScenarios } from '../../../scripts/test-scenarios.mjs'
+import { RemoteTypertGateway } from '../src/remote-typert-gateway.js'
+import type { TypertGatewayLike } from '../src/typert-gateway-contract.js'
 import { TypertGatewaySwitch } from '../src/typert-gateway-switch.js'
 
 describe('TypertGatewaySwitch', () => {
+  it('preserves the calling peer on local RPC paths without forwarding it to a remote Host', async () => {
+    const signal = new AbortController().signal
+    const peer = { signal: new AbortController().signal }
+    const payload = { args: {} }
+    const localDispatch = vi.fn(async (_endpoint: string, _payload: unknown, callSignal: AbortSignal, callingPeer?: typeof peer) => {
+      // New Gateway releases require this lifetime instead of supplying an operator fallback.
+      const aborted = callingPeer!.signal.aborted
+      expect(callingPeer).toBe(peer)
+      expect(callSignal).toBe(signal)
+      return { ok: true as const, value: aborted }
+    })
+    const gateway = { invoke: vi.fn(async () => 'local'), dispatchRpc: localDispatch }
+    const originalDispatch = gateway.dispatchRpc
+    const remote = {
+      invoke: vi.fn(async () => 'remote'),
+      dispatch: vi.fn(async (_endpoint: string, _payload: unknown, _signal: AbortSignal) => ({ ok: true as const, value: 'remote' })),
+      open: vi.fn(async () => (async function* () {})()),
+    }
+    const target = new TypertGatewaySwitch(gateway)
+    target.install()
+    try {
+      await runScenarios([
+        { name: 'initial local mode', run: async () => {
+          await expect(gateway.dispatchRpc('session/list', payload, signal, peer)).resolves.toEqual({ ok: true, value: false })
+        } },
+        { name: 'local-only namespace while remote is selected', run: async () => {
+          target.selectRemote(remote)
+          await expect(gateway.dispatchRpc('dynamicCordisRunner/inventory', payload, signal, peer)).resolves.toEqual({ ok: true, value: false })
+          expect(remote.dispatch).not.toHaveBeenCalled()
+        } },
+        { name: 'remote calls keep their three-argument transport contract', run: async () => {
+          target.selectRemote(remote)
+          await expect(gateway.dispatchRpc('session/list', payload, signal, peer)).resolves.toEqual({ ok: true, value: 'remote' })
+          expect(remote.dispatch).toHaveBeenCalledTimes(1)
+          expect(remote.dispatch).toHaveBeenCalledWith('session/list', payload, signal)
+        } },
+        { name: 'explicit return to local mode', run: async () => {
+          target.selectLocal()
+          await expect(gateway.dispatchRpc('session/list', payload, signal, peer)).resolves.toEqual({ ok: true, value: false })
+        } },
+        { name: 'restore reinstates the original dispatcher', run: async () => {
+          target.restore()
+          expect(gateway.dispatchRpc).toBe(originalDispatch)
+          await expect(gateway.dispatchRpc('session/list', payload, signal, peer)).resolves.toEqual({ ok: true, value: false })
+        } },
+      ])
+    } finally {
+      target.restore()
+    }
+  })
+  it('supplies RC.1 terminal input flow control for older Hosts and projected backends', async () => {
+    const gateway = { invoke: vi.fn(async (_request: Parameters<TypertGatewayLike['invoke']>[0]) => undefined as unknown), dispatchRpc: vi.fn(async (_endpoint: string, _payload: unknown, _signal: AbortSignal) => ({ ok: true as const, value: undefined as unknown })) }
+    const switching = new TypertGatewaySwitch(gateway)
+    switching.install()
+    try {
+      await runScenarios([undefined, 131072].map(maxBufferedBytes => ({ name: String(maxBufferedBytes), run: async () => {
+        const value = { maxInputBytes: 65536, ...(maxBufferedBytes === undefined ? {} : { maxBufferedBytes }) }
+        switching.selectRemote({ invoke: async () => value, dispatch: async () => ({ ok: true, value }), open: async () => (async function* () {})() })
+        const expected = { ...value, maxBufferedBytes: maxBufferedBytes ?? 262144 }
+        await expect(gateway.invoke({ namespace: 'terminal', method: 'environment', args: {} })).resolves.toEqual(expected)
+        await expect(gateway.dispatchRpc('terminal/environment', {}, new AbortController().signal)).resolves.toEqual({ ok: true, value: expected })
+      } })))
+    } finally { switching.restore() }
+  })
+
+  it('returns remote RPC refusals in the official HTTP envelope without calling local services', async () => {
+    const ctx = new Context()
+    try {
+      await ctx.plugin(owner => { new HostConnectionService(owner, [], {} as never) }).await()
+      const connection = ctx.get('connection') as HostConnectionService
+      const localDispatch = vi.fn(async (_endpoint: string, _payload: unknown, _signal: AbortSignal) => ({ ok: true as const, value: 'local' }))
+      const gateway = { invoke: vi.fn(async () => 'local'), dispatchRpc: localDispatch }
+      const target = new TypertGatewaySwitch(gateway)
+      target.install()
+      connection.rpc.intercept('/api', () => true, (endpoint, payload, signal) => gateway.dispatchRpc(endpoint, payload, signal))
+      const peer = connection.createPeer({ principal: { kind: 'owner' } })
+      const handler = connection.createSharedFetchHandler('/api')
+      await runScenarios(['METHOD_NOT_ALLOWED', 'TRANSPORT_CLOSED'].map(code => ({
+        name: code,
+        run: async () => {
+          target.selectRemote(new RemoteTypertGateway({ rpc: vi.fn(async () => {
+            throw Object.assign(new Error('Remote request rejected'), { code })
+          }) } as unknown as RemoteClientCore))
+          const response = await handler.fetch(new Request('http://localhost/api/schedule/list', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ type: 'client-request', rpcId: 'schedule-read', method: 'schedule/list', payload: { args: { request: { sessionId: 's1' } } } }),
+          }), peer)
+          expect(response.status).toBe(200)
+          expect(await response.json()).toMatchObject({
+            type: 'server-response', rpcId: 'schedule-read', result: { ok: false, error: { code } },
+          })
+        },
+      })))
+      expect(localDispatch).not.toHaveBeenCalled()
+      target.restore()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+  it('preserves preview bytes through the native Connection HTTP hop', async () => {
+    const ctx = new Context()
+    try {
+      await ctx.plugin(owner => { new HostConnectionService(owner, [], {} as never) }).await()
+      const connection = ctx.get('connection') as HostConnectionService
+      const gateway = {
+        invoke: vi.fn(async (_request: Parameters<TypertGatewayLike['invoke']>[0]) => 'local'),
+        dispatchRpc: vi.fn(async (_endpoint: string, _payload: unknown, _signal: AbortSignal) => ({ ok: true as const, value: 'local' })),
+      }
+      const target = new TypertGatewaySwitch(gateway)
+      target.install()
+      connection.rpc.intercept('/api', () => true, (endpoint, payload, signal) => gateway.dispatchRpc(endpoint, payload, signal))
+      const peer = connection.createPeer({ principal: { kind: 'owner' } })
+      const handler = connection.createSharedFetchHandler('/api')
+      await runScenarios(['workspaceFiles/readBytes', 'officeToPdf/render'].flatMap(endpoint =>
+        [new Uint8Array([0, 255, 16]), new Uint8Array()].map(data => ({
+          name: `${endpoint}: ${data.length === 0 ? 'empty' : 'binary'} payload`,
+          run: async () => {
+            const value = { data: Buffer.from(data).toString('base64'), version: 'v1', offset: 0, eof: true }
+            const remote = new RemoteTypertGateway({ rpc: vi.fn(async () => ({ ok: true, value })) } as unknown as RemoteClientCore)
+            target.selectRemote(remote)
+            // In-process consumers still get bytes without Connection placeholders.
+            await expect(gateway.invoke({ namespace: endpoint.split('/')[0]!, method: endpoint.split('/')[1]!, args: {} }))
+              .resolves.toEqual({ ...value, data })
+            const response = await handler.fetch(new Request(`http://localhost/api/${endpoint}`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ type: 'client-request', rpcId: 'preview', method: endpoint, payload: { args: {} } }),
+            }), peer)
+            expect(response.status).toBe(200)
+            expect(response.headers.get('content-type')).toContain('multipart/form-data')
+            const parts = await response.formData()
+            const metadata = JSON.parse(parts.get('metadata') as string)
+            expect(metadata.result).toEqual({ ok: true, value: { ...value, data: null } })
+            expect(metadata.attachments).toEqual([{ path: ['data'], codec: 'bytes', part: 'bytes-0' }])
+            const blob = parts.get('bytes-0') as Blob
+            expect(new Uint8Array(await blob.arrayBuffer())).toEqual(data)
+          },
+        })),
+      ))
+      target.selectLocal()
+      await expect(gateway.dispatchRpc('workspaceFiles/readBytes', {}, new AbortController().signal))
+        .resolves.toEqual({ ok: true, value: 'local' })
+      target.restore()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+  it('fails remote session calls after disconnect until reconnect or explicit exit', async () => {
+    const localInvoke = vi.fn(async (_request: Parameters<TypertGatewayLike['invoke']>[0]) => 'local')
+    const localDispatch = vi.fn(async (_endpoint: string, _payload: unknown, _signal: AbortSignal) => ({ ok: true as const, value: 'local' }))
+    const localOpen = vi.fn(async (_endpoint: string, _payload: unknown, _signal: AbortSignal) => (async function* () {})())
+    const gateway = { invoke: localInvoke, dispatchRpc: localDispatch, openWireStream: localOpen }
+    const target = new TypertGatewaySwitch(gateway)
+    target.install()
+    const remote = {
+      invoke: vi.fn(async () => 'remote'),
+      dispatch: vi.fn(async () => ({ ok: true as const, value: 'remote' })),
+      open: vi.fn(async () => (async function* () {})()),
+    }
+    target.selectRemote(remote, undefined, { deviceId: 'agy', name: 'AGY' })
+    target.disconnectRemote()
+    expect(target.status()).toMatchObject({ mode: 'remote', target: { deviceId: 'agy' } })
+    await expect(gateway.invoke({ namespace: 'session', method: 'create', args: {} })).rejects.toMatchObject({ code: 'remote/disconnected' })
+    await expect(gateway.dispatchRpc('session/create', {}, new AbortController().signal)).resolves.toMatchObject({ ok: false, error: { code: 'remote/disconnected' } })
+    await expect(gateway.openWireStream('session/follow', {}, new AbortController().signal)).rejects.toMatchObject({ code: 'remote/disconnected' })
+    expect(localInvoke).not.toHaveBeenCalled()
+    expect(localDispatch).not.toHaveBeenCalled()
+    expect(localOpen).not.toHaveBeenCalled()
+    target.selectRemote(remote)
+    await expect(gateway.invoke({ namespace: 'session', method: 'create', args: {} })).resolves.toBe('remote')
+    target.selectLocal()
+    await expect(gateway.invoke({ namespace: 'session', method: 'create', args: {} })).resolves.toBe('local')
+  })
   it('routes command catalog and execution to the selected Host while leaving other calls local', async () => {
     const localInvoke = vi.fn(async () => 'local')
     const remoteInvoke = vi.fn(async () => 'remote')

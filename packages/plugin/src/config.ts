@@ -33,12 +33,35 @@ export interface Config {
     enabled?: boolean
     binary?: string
   }
+  /** Optional Cursor ACP domain carried by the existing authenticated Remote Plugin. */
+  cursor?: {
+    enabled?: boolean
+    binary?: string
+  }
   acp?: { enabled?: boolean; backends?: Array<{ id:string; enabled?: boolean; command?: string; args?: string[]; cwd?: string }>; backend?: string; command?: string; args?: string[]; cwd?: string }
 }
 
 export interface ResolvedCodexConfig {
   enabled: boolean
   binary: string
+}
+
+export interface ResolvedCursorConfig {
+  enabled: boolean
+  binary: string
+}
+
+export interface ResolvedAcpBackendConfig {
+  id: string
+  enabled: boolean
+  command: string
+  args: string[]
+  cwd?: string
+}
+
+export interface ResolvedAcpConfig {
+  enabled: boolean
+  backends: ResolvedAcpBackendConfig[]
 }
 
 export interface ResolvedConfig {
@@ -62,7 +85,8 @@ export interface ResolvedConfig {
   autoConnectDelayMs: number
   defaultWorkspace?: string
   codex: ResolvedCodexConfig
-  acp?: { enabled: boolean; backends: Array<{ id:string; enabled:boolean; command:string; args:string[]; cwd?:string }> }
+  cursor: ResolvedCursorConfig
+  acp?: ResolvedAcpConfig
 }
 
 /** The entry's volatile Cordis config: one stable reference for the whole section. */
@@ -102,6 +126,10 @@ const entryConfigSchema = s.object({
     }),
   ]),
   codex: s.object({
+    enabled: s.boolean(),
+    binary: s.string(),
+  }),
+  cursor: s.object({
     enabled: s.boolean(),
     binary: s.string(),
   }),
@@ -151,11 +179,24 @@ const configSchema = z.object({
     enabled: z.boolean().optional(),
     binary: z.string().trim().min(1).max(4096).optional(),
   }).strict().optional(),
+  cursor: z.object({
+    enabled: z.boolean().optional(),
+    binary: z.string().trim().min(1).max(4096).optional(),
+  }).strict().optional(),
   acp: z.object({ enabled:z.boolean().optional(), backends:z.array(z.object({ id:z.string().trim().regex(/^[a-z0-9][a-z0-9._-]{0,31}$/i), enabled:z.boolean().optional(), command:z.string().trim().min(1).max(4096).optional(), args:z.array(z.string().max(4096)).max(32).optional(), cwd:z.string().max(4096).optional() }).strict()).max(12).optional(), backend:z.string().trim().regex(/^[a-z0-9][a-z0-9._-]{0,31}$/i).optional(), command:z.string().trim().min(1).max(4096).optional(), args:z.array(z.string().max(4096)).max(32).optional(), cwd:z.string().max(4096).optional() }).strict().optional(),
 }).strict()
 
 export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = process.env): ResolvedConfig {
   const parsed = configSchema.parse(input)
+  const configuredCursorBackend = parsed.acp?.backends?.find(item => item.id === 'cursor')
+  const legacyCursorEnabled = parsed.acp?.backend === 'cursor' ? parsed.acp.enabled : undefined
+  const cursorEnabled = configuredCursorBackend?.enabled
+    ?? parsed.cursor?.enabled
+    ?? legacyCursorEnabled
+    ?? false
+  const codexBackend = parsed.acp?.backends?.find(item => item.id === 'codex')
+  const codexEnabled = codexBackend?.enabled ?? parsed.codex?.enabled ?? true
+  const acpEnabled = parsed.acp?.enabled ?? true
   const reconnect = typeof parsed.reconnect === 'object' ? parsed.reconnect : {}
   const configuredServerUrl = parsed.serverUrl ?? env.DSH_REMOTE_SERVER
   const serverUrl = configuredServerUrl === undefined ? undefined : normalizeServerUrl(configuredServerUrl)
@@ -168,7 +209,7 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
     enabled: parsed.enabled ?? true,
     role: parsed.role ?? 'host',
     ...(serverUrl === undefined ? {} : { serverUrl }),
-    deviceName: parsed.deviceName ?? hostname(),
+    deviceName: parsed.deviceName ?? env.DSH_REMOTE_DEVICE_NAME ?? hostname(),
     hostControl: { enabled: parsed.hostControl?.enabled ?? true },
     terminal: { enabled: parsed.terminal?.enabled ?? (env.DSH_REMOTE_TERMINAL_ENABLED === undefined || env.DSH_REMOTE_TERMINAL_ENABLED === 'true') },
     loopback: { ports: [...new Set(parsed.loopback?.ports ?? [])] },
@@ -193,18 +234,61 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
       jitter: reconnect.jitter ?? 0.2,
     },
     codex: {
-      enabled: parsed.codex?.enabled ?? true,
-      binary: parsed.codex?.binary ?? 'codex',
+      enabled: acpEnabled && codexEnabled,
+      binary: codexBackend?.command ?? parsed.codex?.binary ?? 'codex',
     },
-    acp: { enabled: parsed.acp?.enabled ?? true, backends: [...new Set(['codex','cursor','kimi',...(parsed.acp?.backends?.map(item => item.id) ?? [])])].map(id => { const d = parsed.acp?.backends?.find(x => x.id === id); const legacy = parsed.acp?.backend === id ? parsed.acp : undefined; return { id, enabled: d?.enabled ?? legacy?.enabled ?? true, command: d?.command ?? legacy?.command ?? ({codex:'codex',cursor:'agent',kimi:'kimi'} as Record<string,string>)[id] ?? id, args: d?.args ?? legacy?.args ?? ['acp'], ...(d?.cwd ?? legacy?.cwd ? { cwd: d?.cwd ?? legacy?.cwd } : {}) } }) },
+    cursor: {
+      enabled: cursorEnabled,
+      binary: configuredCursorBackend?.command ?? parsed.cursor?.binary ?? env.DSH_REMOTE_CURSOR_BINARY ?? env.DSH_REMOTE_ACP_BINARY ?? 'agent',
+    },
+    acp: {
+      enabled: acpEnabled,
+      backends: [...new Set(['codex', 'cursor', 'antigravity', 'pi', 'claude', 'opencode', ...(parsed.acp?.backends?.filter(item => item.id !== 'kimi').map(item => item.id) ?? [])])].map(id => {
+        const configured = parsed.acp?.backends?.find(item => item.id === id)
+        const legacy = parsed.acp?.backend === id ? parsed.acp : undefined
+        const defaults: Record<string, string> = { codex: 'codex', cursor: 'agent', antigravity: 'agy', pi: 'pi-acp', claude: 'claude-agent-acp', opencode: 'opencode' }
+        const cursorCommand = id === 'codex' ? parsed.codex?.binary : id === 'cursor'
+          ? parsed.cursor?.binary ?? env.DSH_REMOTE_CURSOR_BINARY ?? env.DSH_REMOTE_ACP_BINARY
+          : undefined
+        const cwd = configured?.cwd ?? legacy?.cwd
+        return {
+          id,
+          enabled: configured?.enabled ?? legacy?.enabled
+            ?? (id === 'codex' ? codexEnabled : id === 'cursor' ? cursorEnabled : id === 'pi' ? true : id === 'claude' ? true : id === 'opencode' ? true : parsed.acp !== undefined),
+          command: configured?.command ?? legacy?.command ?? cursorCommand ?? defaults[id] ?? id,
+          args: id === 'codex' ? ['app-server'] : configured?.args ?? legacy?.args
+            ?? (id === 'pi' || id === 'claude' ? [] : id === 'antigravity' ? ['--input-format', 'stream-json', '--output-format', 'stream-json'] : ['acp']),
+          ...(cwd === undefined ? {} : { cwd }),
+        }
+      }),
+    },
   }
+}
+
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
+
+/** IPv4 hosts that are only reachable on loopback, a LAN, link-local, or CGNAT/VPN networks. */
+function isPrivateNetworkHostname(hostname: string): boolean {
+  if (LOCAL_HOSTS.has(hostname)) return true
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname)
+  if (match === null) return false
+  const octets = match.slice(1).map(Number)
+  if (octets.some(value => value > 255)) return false
+  const [a, b] = octets
+  return (
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b >= 64 && b <= 127)
+  )
 }
 
 export function normalizeServerUrl(value: string): string {
   const url = new URL(value)
-  const local = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '::1'
-  if (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) {
-    throw new TypeError('serverUrl must use HTTPS (HTTP is allowed only for localhost)')
+  const privateHttp = url.protocol === 'http:' && isPrivateNetworkHostname(url.hostname)
+  if (url.protocol !== 'https:' && !privateHttp) {
+    throw new TypeError('serverUrl must use HTTPS (HTTP is allowed only for localhost or private-network addresses)')
   }
   if (url.username !== '' || url.password !== '') {
     throw new TypeError('serverUrl must not contain credentials')

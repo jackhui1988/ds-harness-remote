@@ -1,12 +1,14 @@
 import {
   HARNESS_API_TRANSFER_CHUNK_BYTES,
   MAX_HARNESS_API_TRANSFER_BYTES,
+  parseRemoteWorkspaceTypes,
   type EventPayload,
   type HarnessRemoteFrameData,
   type HarnessRemoteStreamClosedData,
   type HarnessTransportDescription,
   type HarnessApiTransferCommitResult,
   type HarnessApiTransferReadResult,
+  type RemoteWorkspaceTypeDescription,
 } from '@dsh-remote/protocol'
 import type { RemoteClientCore, RemoteRpcOptions } from './index.js'
 
@@ -29,7 +31,22 @@ export interface RemoteHostFeatures {
   remoteGateway: boolean
   sessionFormat?: 3
   remoteTransfer: boolean
+  pluginRoute: boolean
   capabilities: readonly string[]
+  workspaceTypes?: readonly RemoteWorkspaceTypeDescription[]
+}
+
+/** Optional type declarations refine negotiated capabilities; legacy Hosts omit them. */
+export function remoteWorkspaceTypeAvailable(
+  capabilities: readonly string[],
+  workspaceTypes: readonly RemoteWorkspaceTypeDescription[] | undefined,
+  id: string,
+  capability: string,
+): boolean {
+  if (!capabilities.includes(capability)) return false
+  if (workspaceTypes === undefined) return true
+  const entries = workspaceTypes.filter(item => item.id === id)
+  return entries.length === 1 && entries[0]?.capability === capability && entries[0].available
 }
 
 export interface RemoteGatewayFailure {
@@ -74,6 +91,7 @@ export function remoteHostFeatures(clientVersion?: string): RemoteHostFeatures {
     apiTransfer: true,
     remoteGateway: false,
     remoteTransfer: false,
+    pluginRoute: false,
     capabilities: ['harness.api.v1'],
   }
 }
@@ -107,6 +125,7 @@ export async function probeRemoteHostFeatures(
   if (!apiProxy && !remoteGateway) {
     throw new RemoteGatewayError('FEATURE_NOT_SUPPORTED', 'The remote Host exposes no supported Harness transport.')
   }
+  const workspaceTypes = isRecord(value) && 'workspaceTypes' in value ? parseRemoteWorkspaceTypes(value.workspaceTypes) : undefined
   return {
     commandList: remoteGateway || (apiProxy && fallback.commandList),
     fileViewer: capabilities.has('fileviewer.read.v1'),
@@ -115,7 +134,9 @@ export async function probeRemoteHostFeatures(
     remoteGateway,
     ...(sessionFormat === undefined ? {} : { sessionFormat }),
     remoteTransfer: capabilities.has('harness.remote.transfer.v1'),
+    pluginRoute: capabilities.has('plugin.route.v1'),
     capabilities: description.capabilities,
+    ...(workspaceTypes === undefined ? {} : { workspaceTypes }),
   }
 }
 
@@ -164,7 +185,12 @@ export class RemoteTypertGateway {
         response = await this.callTransferred(encoded, activeSignal, options)
       }
     }
-    return parseRpcResult<T>(response)
+    const result = parseRpcResult<T>(response)
+    if (!result.ok) return result
+    return {
+      ...result,
+      value: normalizeWorkspaceBinaryResult(endpoint, result.value),
+    }
   }
 
   async open(endpoint: string, payload: unknown, signal?: AbortSignal): Promise<RemoteGatewayStream> {
@@ -184,6 +210,10 @@ export class RemoteTypertGateway {
       activeSignal.removeEventListener('abort', onAbort)
       unsubscribe()
       unsubscribeClose()
+      // The Host registers the stream before the open RPC settles: a failed or
+      // aborted open must still release the slot or it leaks until the
+      // connection drops (every open consumes one of the per-connection limit).
+      void this.client.rpc('harness.remote.stream.close', { streamId }).catch(() => undefined)
       throw error
     }
     return new RemoteGatewayStreamController(this.iterate(
@@ -416,6 +446,13 @@ function parseRpcResult<T>(value: unknown): RemoteGatewayResult<T> {
     ok: false,
     error: { code: value.error.code, message: value.error.message, details: value.error.details },
   }
+}
+
+/** Restore bounded native workspace binary fields after the JSON-only Remote carrier. */
+function normalizeWorkspaceBinaryResult<T>(endpoint: string, value: T | undefined): T | undefined {
+  if (endpoint !== 'workspaceFiles/readBytes' && endpoint !== 'officeToPdf/render') return value
+  if (!isRecord(value) || typeof value.data !== 'string') return value
+  return { ...value, data: base64ToBytes(value.data) } as T
 }
 
 function remoteFailure(failure: RemoteGatewayFailure): RemoteGatewayError {

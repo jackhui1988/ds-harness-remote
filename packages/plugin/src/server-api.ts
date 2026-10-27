@@ -26,7 +26,15 @@ export interface OAuthQrSession {
   expiresIn: number
 }
 
-export type OAuthProvider = 'zhihu' | 'github'
+/** Server-owned opaque provider ID; new integrations need no plugin release. */
+export type OAuthProvider = string
+
+export interface OAuthProviderInfo {
+  id: OAuthProvider
+  displayName: string
+  startUrl: string
+  qrStartUrl?: string | null
+}
 
 export type OAuthQrPollResult =
   | { status: 'pending' | 'expired' }
@@ -65,6 +73,7 @@ export class HostServerApi {
   private credentials?: ServerCredentials
   private credentialsPromise?: Promise<ServerCredentials>
   private harnessVersion?: string
+  private readonly lifetime = new AbortController()
 
   constructor(
     serverUrl: string,
@@ -78,6 +87,11 @@ export class HostServerApi {
   bindIdentity(identity: HostIdentity): void { this.identity = identity }
 
   setHarnessVersion(version: string | undefined): void { this.harnessVersion = version }
+
+  /** End this runtime's HTTP requests, including authentication and response bodies. */
+  close(): void {
+    this.lifetime.abort(new ServerApiError('CONNECTION_CLOSED', 'The Server API has been closed.', false))
+  }
 
   currentAuthorization(): DeviceAuthorization | undefined {
     if (this.credentials === undefined) return undefined
@@ -112,7 +126,12 @@ export class HostServerApi {
     }
   }
 
-  async authorizeWithAccount(identity: HostIdentity, email: string, password: string): Promise<DeviceAuthorization> {
+  async authorizeWithAccount(
+    identity: HostIdentity,
+    email: string,
+    password: string,
+    recoverIdentity?: () => Promise<HostIdentity>,
+  ): Promise<DeviceAuthorization> {
     this.bindIdentity(identity)
     const account = email.trim()
     if (account.length === 0 || password.length === 0) {
@@ -122,11 +141,23 @@ export class HostServerApi {
       method: 'POST',
       body: JSON.stringify({ email: account, password }),
     }))
-    await this.register(identity, {
+    const authorization = {
       accountToken: login.token,
       account: login.account,
-      authorizationMethod: 'account',
-    })
+      authorizationMethod: 'account' as const,
+    }
+    try {
+      await this.register(identity, authorization)
+    } catch (error) {
+      // A Server-side device removal revokes the old identity permanently.
+      // Account login is the explicit re-authorization boundary, so callers
+      // may rotate the local identity and retry without requiring a separate
+      // settings logout first.
+      if (!(error instanceof ServerApiError) || error.code !== 'DEVICE_REVOKED' || recoverIdentity === undefined) throw error
+      const nextIdentity = await recoverIdentity()
+      this.bindIdentity(nextIdentity)
+      await this.register(nextIdentity, authorization)
+    }
     return {
       method: 'account',
       account: login.account,
@@ -135,8 +166,53 @@ export class HostServerApi {
     }
   }
 
+  async oauthProviders(): Promise<OAuthProviderInfo[]> {
+    let body: unknown
+    try {
+      body = await this.publicRequest<unknown>('/api/v1/auth/oauth/providers', { method: 'GET' })
+    } catch (error) {
+      if (!(error instanceof ServerApiError) || error.status !== 404) throw error
+      // Older servers expose only individual status endpoints. Do not hide
+      // network errors or malformed discovery responses behind this fallback.
+      const legacy = [
+        { id: 'zhihu', displayName: 'Zhihu', startUrl: '/api/v1/auth/oauth/start', statusUrl: '/api/v1/auth/oauth/status' },
+        { id: 'github', displayName: 'GitHub', startUrl: '/api/v1/auth/oauth/github/start', statusUrl: '/api/v1/auth/oauth/github/status' },
+      ]
+      const items = await Promise.all(legacy.map(async ({ statusUrl, ...provider }) => {
+        try {
+          const status = requireRecord(await this.publicRequest<unknown>(statusUrl, { method: 'GET' }), 'OAuth status')
+          if (typeof status.configured !== 'boolean') throw invalidOAuthProviders()
+          return status.configured ? [{ ...provider, qrStartUrl: `/api/v1/auth/oauth/qr/start?provider=${provider.id}` }] : []
+        } catch (reason) {
+          if (reason instanceof ServerApiError && reason.status === 404) return []
+          throw reason
+        }
+      }))
+      return items.flat()
+    }
+    const value = requireRecord(body, 'OAuth providers')
+    if (!Array.isArray(value.items)) throw invalidOAuthProviders()
+    const ids = new Set<string>()
+    return value.items.map(item => {
+      const provider = requireRecord(item, 'OAuth provider')
+      if (typeof provider.id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(provider.id)
+        || ids.has(provider.id)
+        || typeof provider.displayName !== 'string' || !provider.displayName.trim()
+        || provider.displayName.length > 128 || TERMINAL_CONTROL_CHARACTERS.test(provider.displayName)
+        || !isOAuthEntryPath(provider.startUrl)
+        || (provider.qrStartUrl != null && !isOAuthEntryPath(provider.qrStartUrl))) throw invalidOAuthProviders()
+      ids.add(provider.id)
+      return { id: provider.id, displayName: provider.displayName, startUrl: provider.startUrl,
+        ...(typeof provider.qrStartUrl === 'string' ? { qrStartUrl: provider.qrStartUrl } : {}) }
+    })
+  }
+
   async startOAuthQrLogin(provider: OAuthProvider = 'zhihu'): Promise<OAuthQrSession> {
-    const value = requireRecord(await this.publicRequest<unknown>(`/api/v1/auth/oauth/qr/start?provider=${provider}`, {
+    const entry = (await this.oauthProviders()).find(item => item.id === provider)
+    if (entry?.qrStartUrl == null) {
+      throw new ServerApiError('OAUTH_PROVIDER_UNAVAILABLE', 'This OAuth provider is unavailable for QR login.', false)
+    }
+    const value = requireRecord(await this.publicRequest<unknown>(entry.qrStartUrl, {
       method: 'POST',
       body: '{}',
     }), 'QR login')
@@ -144,7 +220,7 @@ export class HostServerApi {
     if (typeof value.qrId !== 'string' || value.qrId.length < 20
       || scanUrl === undefined
       || !Number.isSafeInteger(value.expiresIn)
-      || (provider === 'github' && value.provider !== 'github')
+      || (provider !== 'zhihu' && value.provider !== provider)
       || (value.provider !== undefined && value.provider !== provider)) {
       throw new ServerApiError('INVALID_MESSAGE', 'The Server returned an invalid QR login session.', false)
     }
@@ -288,14 +364,14 @@ export class HostServerApi {
     })
   }
 
-  async listDevices(): Promise<ServerHostDevice[]> {
-    const result = await this.request<{ items?: unknown }>('/api/v1/devices')
+  async listDevices(signal?: AbortSignal): Promise<ServerHostDevice[]> {
+    const result = await this.request<{ items?: unknown }>('/api/v1/devices', { signal })
     if (!Array.isArray(result.items)) throw new ServerApiError('INVALID_MESSAGE', 'The Server returned an invalid device list.', false)
     return result.items.map(parseHostDevice)
   }
 
-  async deviceFor(peerDeviceId: string): Promise<AuthorizedPeerDevice> {
-    const result = await this.request<unknown>(`/api/v1/devices/${encodeURIComponent(peerDeviceId)}`)
+  async deviceFor(peerDeviceId: string, signal?: AbortSignal): Promise<AuthorizedPeerDevice> {
+    const result = await this.request<unknown>(`/api/v1/devices/${encodeURIComponent(peerDeviceId)}`, { signal })
     return parseAuthorizedPeer(result)
   }
 
@@ -307,8 +383,8 @@ export class HostServerApi {
     return result.iceServers.map(parseIceServer)
   }
 
-  async presenceFor(deviceId: string): Promise<{ online: boolean; lastSeenAt?: number }> {
-    const result = await this.request<Record<string, unknown>>(`/api/v1/devices/${encodeURIComponent(deviceId)}/presence`)
+  async presenceFor(deviceId: string, signal?: AbortSignal): Promise<{ online: boolean; lastSeenAt?: number }> {
+    const result = await this.request<Record<string, unknown>>(`/api/v1/devices/${encodeURIComponent(deviceId)}/presence`, { signal })
     if (typeof result.online !== 'boolean'
       || (result.lastSeenAt !== null && result.lastSeenAt !== undefined && !Number.isSafeInteger(result.lastSeenAt))) {
       throw new ServerApiError('INVALID_MESSAGE', 'The Server returned invalid device presence.', false)
@@ -383,11 +459,16 @@ export class HostServerApi {
   private async publicRequest<TResult>(path: string, init: RequestInit, accessToken?: string): Promise<TResult> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 10_000)
-    let response: Response
+    const signal = AbortSignal.any([
+      this.lifetime.signal,
+      controller.signal,
+      ...(init.signal == null ? [] : [init.signal]),
+    ])
     try {
-      response = await this.fetchImplementation(`${this.baseUrl}${path}`, {
+      signal.throwIfAborted()
+      const response = await this.fetchImplementation(`${this.baseUrl}${path}`, {
         ...init,
-        signal: controller.signal,
+        signal,
         headers: {
           Accept: 'application/json',
           'Content-Type': 'application/json',
@@ -395,28 +476,41 @@ export class HostServerApi {
           ...init.headers,
         },
       })
+      const body = await parseBody(response)
+      signal.throwIfAborted()
+      if (!response.ok) {
+        const envelope = (body ?? {}) as ErrorEnvelope
+        throw new ServerApiError(
+          responseErrorCode(response.status, envelope.error?.code),
+          typeof envelope.error?.message === 'string' ? envelope.error.message : 'The Server rejected the request.',
+          envelope.error?.retryable === true || response.status >= 500,
+          response.status,
+        )
+      }
+      return body as TResult
     } catch (error) {
+      if (this.lifetime.signal.aborted) throw this.lifetime.signal.reason
+      if (error instanceof ServerApiError) throw error
       throw new ServerApiError('CONNECTION_FAILED', error instanceof Error ? error.message : 'Server request failed.', true)
     } finally {
       clearTimeout(timer)
     }
-    const body = await parseBody(response)
-    if (!response.ok) {
-      const envelope = (body ?? {}) as ErrorEnvelope
-      throw new ServerApiError(
-        typeof envelope.error?.code === 'string' ? envelope.error.code : mapStatus(response.status),
-        typeof envelope.error?.message === 'string' ? envelope.error.message : 'The Server rejected the request.',
-        envelope.error?.retryable === true || response.status >= 500,
-        response.status,
-      )
-    }
-    return body as TResult
   }
 
   private requireIdentity(): HostIdentity {
     if (this.identity === undefined) throw new ServerApiError('IDENTITY_INVALID', 'The device identity is not loaded.', false)
     return this.identity
   }
+}
+
+function isOAuthEntryPath(value: unknown): value is string {
+  return typeof value === 'string' && /^\/api\/v1\/auth\/[^\s\\#]*$/.test(value)
+    && !TERMINAL_CONTROL_CHARACTERS.test(value)
+    && !value.split('?')[0]?.split('/').some(segment => segment === '.' || segment === '..' || /%/u.test(segment))
+}
+
+function invalidOAuthProviders(): ServerApiError {
+  return new ServerApiError('INVALID_MESSAGE', 'The Server returned an invalid OAuth provider list.', false)
 }
 
 function normalizeOAuthScanUrl(value: unknown, baseUrl: string): string | undefined {
@@ -480,13 +574,26 @@ async function parseBody(response: Response): Promise<unknown> {
   }
 }
 
-function mapStatus(status: number): string {
-  if (status === 401) return 'AUTH_INVALID'
-  if (status === 403) return 'AUTH_REQUIRED'
-  if (status === 404) return 'DEVICE_NOT_FOUND'
+function responseErrorCode(status: number, serverCode: unknown): string {
+  // Only a specific authorization response may change the local login state.
+  // A proxy error or an unclassified rejection must preserve stored credentials.
+  if (status >= 500) return 'CONNECTION_FAILED'
   if (status === 429) return 'RATE_LIMITED'
-  return status >= 500 ? 'CONNECTION_FAILED' : 'INVALID_MESSAGE'
+  if ((status === 401 || status === 403) && typeof serverCode === 'string') return serverCode
+  if (status === 401 || status === 403) return 'REQUEST_REJECTED'
+  if (typeof serverCode === 'string' && !AUTHORIZATION_ERROR_CODES.has(serverCode)) return serverCode
+  if (status === 404) return 'DEVICE_NOT_FOUND'
+  return 'INVALID_MESSAGE'
 }
+
+const AUTHORIZATION_ERROR_CODES = new Set([
+  'ACCOUNT_AUTH_REQUIRED',
+  'AUTH_INVALID',
+  'AUTH_REQUIRED',
+  'TOKEN_EXPIRED',
+  'DEVICE_REVOKED',
+  'DEVICE_OWNERSHIP_REQUIRED',
+])
 
 function parseHostDevice(value: unknown): ServerHostDevice {
   const item = requireRecord(value, 'host device')

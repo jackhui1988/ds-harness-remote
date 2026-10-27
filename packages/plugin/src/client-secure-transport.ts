@@ -11,7 +11,9 @@ export class ClientSecureTransport implements RemoteTransport {
   private readonly incoming = new SecureMessageCodec()
   private readonly outgoing = new SecureMessageCodec()
   private closed = false
+  private lifetime?: AbortController
   private readonly sends = new SerialSend()
+  private closeError?: Error
 
   constructor(
     private readonly inner: SecureHandshakeTransport,
@@ -20,14 +22,18 @@ export class ClientSecureTransport implements RemoteTransport {
   ) {}
 
   async connect(): Promise<void> {
+    const lifetime = new AbortController()
+    this.lifetime = lifetime
     this.closed = false
+    this.closeError = undefined
     this.incoming.reset()
     this.outgoing.reset()
     await this.inner.connect()
+    lifetime.signal.throwIfAborted()
     const info = this.inner.connectionInfo()
     if (info.localDeviceId !== this.identity.deviceId || info.remoteDeviceId !== this.host.deviceId) {
       await this.inner.close()
-      throw new Error('The relay connection is bound to an unexpected device.')
+      throw Object.assign(new Error('The relay connection is bound to an unexpected device.'), { code: 'PEER_IDENTITY_MISMATCH' })
     }
     const noise = new NoiseIkSession({
       role: 'initiator',
@@ -38,11 +44,13 @@ export class ClientSecureTransport implements RemoteTransport {
     })
     this.noise = noise
     try {
-      await waitForResponder(this.inner, noise)
+      await waitForResponder(this.inner, noise, lifetime.signal)
     } catch (error) {
       noise.destroy()
-      this.noise = undefined
-      await this.inner.close()
+      if (this.lifetime === lifetime) {
+        this.noise = undefined
+        await this.inner.close()
+      }
       throw error
     }
   }
@@ -70,6 +78,7 @@ export class ClientSecureTransport implements RemoteTransport {
         const message = this.incoming.decode(noise.decrypt(data))
         if (message !== undefined) handler(message)
       } catch {
+        this.closeError = Object.assign(new Error('The authenticated Remote channel rejected a frame.'), { code: 'SECURE_CHANNEL_FAILED' })
         void this.close()
       }
     })
@@ -79,13 +88,15 @@ export class ClientSecureTransport implements RemoteTransport {
     }
   }
 
-  onClose(handler: () => void): () => void {
-    return this.inner.onClose?.(handler) ?? (() => undefined)
+  onClose(handler: (error?: Error) => void): () => void {
+    return this.inner.onClose?.(error => handler(this.closeError ?? error)) ?? (() => undefined)
   }
 
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    this.lifetime?.abort()
+    this.lifetime = undefined
     this.unsubscribeInner?.()
     this.unsubscribeInner = undefined
     this.incoming.reset()
@@ -105,11 +116,24 @@ export class ClientSecureTransport implements RemoteTransport {
   }
 }
 
-async function waitForResponder(inner: SecureHandshakeTransport, noise: NoiseIkSession): Promise<void> {
+async function waitForResponder(inner: SecureHandshakeTransport, noise: NoiseIkSession, signal: AbortSignal): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     let settled = false
+    let unsubscribe = () => {}
+    let unsubscribeClose = () => {}
     const timer = setTimeout(() => finish(new Error('Noise IK handshake timed out.')), 10_000)
-    const unsubscribe = inner.onHandshake((step, data) => {
+    const onAbort = () => finish(new Error('Noise IK handshake was aborted.'))
+    const finish = (error?: Error): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      unsubscribe()
+      unsubscribeClose()
+      signal.removeEventListener('abort', onAbort)
+      if (error === undefined) resolve()
+      else reject(error)
+    }
+    unsubscribe = inner.onHandshake((step, data) => {
       if (settled) return
       try {
         if (step !== 2) throw new Error('Noise IK responder sent an out-of-order handshake message.')
@@ -117,17 +141,12 @@ async function waitForResponder(inner: SecureHandshakeTransport, noise: NoiseIkS
         if (!noise.complete) throw new Error('Noise IK handshake did not complete.')
         finish()
       } catch (error) {
-        finish(error instanceof Error ? error : new Error('Noise IK handshake failed.'))
+        finish(Object.assign(error instanceof Error ? error : new Error('Noise IK handshake failed.'), { code: 'SECURE_CHANNEL_FAILED' }))
       }
     })
-    const finish = (error?: Error): void => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      unsubscribe()
-      if (error === undefined) resolve()
-      else reject(error)
-    }
+    unsubscribeClose = inner.onClose?.(error => finish(error ?? new Error('Control channel closed during Noise IK handshake.'))) ?? (() => {})
+    signal.addEventListener('abort', onAbort, { once: true })
+    if (signal.aborted) { onAbort(); return }
     void inner.sendHandshake(1, noise.writeHandshake()).catch(error => {
       finish(error instanceof Error ? error : new Error('Noise IK handshake failed.'))
     })

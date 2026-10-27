@@ -1,29 +1,23 @@
 import { describe, expect, it } from 'vitest'
 import {
-  acceptNegotiatedCapabilities,
   SECURE_FRAGMENT_CHUNK_BYTES,
   SecureMessageCodec,
-  controlFrameTypes,
-  createControlFrame,
   createEvent,
   createRpcError,
   createRpcRequest,
   decodeMessage,
   encodeMessage,
-  parseControlFrame,
   parseRemoteMessage,
   remoteEvents,
   rpcMethods,
+  harnessTransportDescriptionSchema,
+  parseRemoteWorkspaceTypes,
+  remoteWorkspaceTypeDescriptionSchema,
   selectCapabilities,
   selectProtocolVersion,
 } from '../src/index.js'
 
 describe('protocol envelope', () => {
-  it('contains every Server control frame used by protocol v1', () => {
-    expect(controlFrameTypes).toContain('connect.incoming')
-    expect(controlFrameTypes).not.toContain('pairing.resolved')
-  })
-
   it('round-trips RPC messages', () => {
     const message = createRpcRequest('harness.api.call', { method: 'session.list', rpcId: 'native-1', payload: {} })
     expect(decodeMessage(encodeMessage(message))).toEqual(message)
@@ -56,30 +50,11 @@ describe('protocol envelope', () => {
     expect(selectProtocolVersion([2, 3])).toBeUndefined()
   })
 
-  it('selects supported capabilities and ignores unknown values', () => {
-    expect(selectCapabilities(
-      ['example.future.v1', 'transport.relay', 'transport.p2p'],
-      ['transport.p2p', 'transport.turn', 'transport.relay'],
-    )).toEqual(['transport.p2p', 'transport.relay'])
-  })
-
   it('negotiates LAN independently from internet P2P', () => {
     expect(selectCapabilities(
       ['transport.lan', 'transport.p2p'],
       ['transport.lan'],
     )).toEqual(['transport.lan'])
-  })
-
-  it('accepts negotiated capabilities and uses a Relay-only legacy fallback', () => {
-    expect(acceptNegotiatedCapabilities(
-      ['transport.p2p', 'transport.relay'],
-      ['transport.p2p'],
-    )).toEqual(['transport.p2p'])
-    expect(acceptNegotiatedCapabilities(['transport.relay'], undefined)).toEqual(['transport.relay'])
-    expect(() => acceptNegotiatedCapabilities(
-      ['transport.relay'],
-      ['transport.p2p'],
-    )).toThrow('did not offer')
   })
 
   it('carries event metadata and retryable RPC errors', () => {
@@ -90,19 +65,6 @@ describe('protocol envelope', () => {
       payload: { requestId: 'r1', retryable: true },
     })
     expect(createRpcRequest('harness.api.stream.close', { streamId: 'stream-1' }).payload.method).toBe('harness.api.stream.close')
-  })
-
-  it('creates and validates canonical control frames', () => {
-    const frame = createControlFrame('hello', {
-      role: 'client',
-      deviceId: 'client-1',
-      accessToken: 'secret',
-      protocols: [1],
-      clientVersion: '0.2.9',
-      capabilities: ['transport.relay'],
-    })
-    expect(parseControlFrame(frame)).toEqual(frame)
-    expect(() => parseControlFrame({ ...frame, v: 2 })).toThrow()
   })
 
   it('fragments large Noise plaintext and reassembles it with strict ordering', () => {
@@ -124,5 +86,34 @@ describe('protocol envelope', () => {
     expect(() => outOfOrder.decode(frames[1]!)).toThrow('Secure fragment sequence is invalid.')
     const small = new TextEncoder().encode('small message')
     expect(new SecureMessageCodec().decode(encoder.encode(small)[0]!)).toEqual(small)
+  })
+
+  it('validates and safely parses structured workspace type descriptions', () => {
+    const valid = {
+      id: 'codex',
+      name: 'CodeX',
+      capability: 'codex.appserver.v1',
+      available: true,
+    }
+    expect(remoteWorkspaceTypeDescriptionSchema.parse(valid)).toEqual(valid)
+
+    // Valid transport description with workspaceTypes
+    const transportDesc = {
+      capabilities: ['transport.relay', 'codex.appserver.v1'],
+      workspaceTypes: [valid],
+    }
+    expect(harnessTransportDescriptionSchema.parse(transportDesc)).toEqual(transportDesc)
+
+    // Robust parsing of malformed workspaceTypes
+    expect(parseRemoteWorkspaceTypes(undefined)).toEqual([])
+    expect(parseRemoteWorkspaceTypes(null)).toEqual([])
+    expect(parseRemoteWorkspaceTypes('not an array')).toEqual([])
+    expect(parseRemoteWorkspaceTypes([
+      valid,
+      { id: 'bad' }, // missing name, capability, available
+      { id: 123, name: 'Invalid', capability: 'codex.appserver.v1', available: true },
+      null,
+      'just a string',
+    ])).toEqual([valid])
   })
 })

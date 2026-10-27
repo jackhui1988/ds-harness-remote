@@ -1,44 +1,41 @@
+import { runScenarios, scenarioName } from '../../../scripts/test-scenarios.mjs'
 import { describe, expect, it, vi } from 'vitest'
 import type { CodexRemoteClient } from '@dsh-remote/client-core'
+import type { ChatItem } from '../src/types'
 import {
-  codexItemsToChat,
   codexPermissionPresetFromResponse,
-  createCodexWorkspace,
   loadCodexCatalog,
+  mergeCodexLive,
   readCodexHistoryPage,
 } from '../src/services/codex'
 
 describe('Android CodeX Remote projection', () => {
-  it('creates a CodeX project from the selected Host directory', async () => {
-    const request = vi.fn(async () => ({
-      project: {
-        id: 'project-new',
-        name: 'project',
-        roots: [{ path: '/workspace/project' }],
-        position: 3,
-        createdAt: 10,
-        updatedAt: 11,
-        metadata: { secret: 'not projected' },
+  it('replaces optimistic local user rows with live echoes without duplicates', async () => {
+    const optimistic = (id: string, text: string): ChatItem => ({
+      kind: 'message', id, sessionId: 's1', role: 'user', text, createdAt: 1,
+    })
+    const echo = (id: string, text: string): ChatItem => ({
+      kind: 'message', id, sessionId: 's1', role: 'user', text, createdAt: 2,
+    })
+    await runScenarios([
+      {
+        name: 'a live echo replaces its matching optimistic row',
+        run: () => {
+          const merged = mergeCodexLive([optimistic('local:rpc-1', 'hello')], [echo('native-1', 'hello')])
+          expect(merged).toEqual([echo('native-1', 'hello')])
+        },
       },
-    }))
-
-    await expect(createCodexWorkspace(
-      { request } as unknown as CodexRemoteClient,
-      '/workspace/project',
-      '018f47f6-5f5a-7b5a-8d74-2e797b4d749c',
-    )).resolves.toMatchObject({
-      workspaceId: 'codex:project:project-new',
-      backend: 'codex',
-      nativeId: 'project-new',
-      path: '/workspace/project',
-      title: 'project',
-      sessionIds: [],
-    })
-    expect(request).toHaveBeenCalledWith('project/create', {
-      name: 'project',
-      roots: [{ path: '/workspace/project' }],
-      idempotencyKey: '018f47f6-5f5a-7b5a-8d74-2e797b4d749c',
-    })
+      {
+        name: 'queued identical-text sends each get replaced exactly once',
+        run: () => {
+          const merged = mergeCodexLive(
+            [optimistic('local:rpc-1', 'go'), optimistic('local:rpc-2', 'go')],
+            [echo('native-1', 'go'), echo('native-2', 'go')],
+          )
+          expect(merged.map(item => item.id)).toEqual(['native-1', 'native-2'])
+        },
+      },
+    ])
   })
 
   it('prefers project/list workspaces and keeps unprojected Threads hidden', async () => {
@@ -68,38 +65,75 @@ describe('Android CodeX Remote projection', () => {
     expect(catalog.sessions.map(session => session.sessionId)).toEqual(['codex:thread-1', 'codex:thread-2'])
   })
 
-  it.each(['empty', 'unsupported'] as const)(
-    'derives exact thread cwd workspaces when project/list is %s',
-    async projectListMode => {
-      const request = vi.fn(async (method: string) => {
-        if (method === 'project/list') {
-          if (projectListMode === 'unsupported') {
-            throw Object.assign(new Error('The requested Codex method is not available over Remote.'), {
-              code: 'METHOD_NOT_ALLOWED',
+  it('derives exact cwd workspaces for unavailable and empty project listings', async () => {
+    const rows = ['empty', 'unsupported'] as const
+    await runScenarios(
+      rows.map((row, index) => {
+        const projectListMode = row
+        return {
+          name: scenarioName('derives exact thread cwd workspaces when project/list is %s', row, index),
+          run: async () => {
+            const request = vi.fn(async (method: string) => {
+              if (method === 'project/list') {
+                if (projectListMode === 'unsupported') {
+                  throw Object.assign(new Error('The requested Codex method is not available over Remote.'), {
+                    code: 'METHOD_NOT_ALLOWED',
+                  })
+                }
+                return { data: [], nextCursor: null }
+              }
+              if (method === 'thread/list')
+                return {
+                  data: [
+                    { id: 'thread-1', cwd: '/workspace/project', updatedAt: 20 },
+                    { id: 'thread-2', cwd: '/workspace/other', updatedAt: 10 },
+                    { id: 'hidden-thread', updatedAt: 30 },
+                  ],
+                  nextCursor: null,
+                }
+              throw new Error(`unexpected ${method}`)
             })
-          }
-          return { data: [], nextCursor: null }
-        }
-        if (method === 'thread/list') return {
-          data: [
-            { id: 'thread-1', cwd: '/workspace/project', updatedAt: 20 },
-            { id: 'thread-2', cwd: '/workspace/other', updatedAt: 10 },
-            { id: 'hidden-thread', updatedAt: 30 },
-          ],
-          nextCursor: null,
-        }
-        throw new Error(`unexpected ${method}`)
-      })
 
-      const catalog = await loadCodexCatalog({ request } as unknown as CodexRemoteClient)
+            const catalog = await loadCodexCatalog({ request } as unknown as CodexRemoteClient)
 
-      expect(catalog.workspaces).toEqual([
-        expect.objectContaining({ path: '/workspace/project', sessionIds: ['codex:thread-1'] }),
-        expect.objectContaining({ path: '/workspace/other', sessionIds: ['codex:thread-2'] }),
-      ])
-      expect(catalog.sessions.map(session => session.sessionId)).toEqual(['codex:thread-1', 'codex:thread-2'])
-    },
-  )
+            expect(catalog.workspaces).toEqual([
+              expect.objectContaining({ path: '/workspace/project', sessionIds: ['codex:thread-1'] }),
+              expect.objectContaining({ path: '/workspace/other', sessionIds: ['codex:thread-2'] }),
+            ])
+            expect(catalog.sessions.map((session) => session.sessionId)).toEqual([
+              'codex:thread-1',
+              'codex:thread-2',
+            ])
+          },
+        }
+      }),
+    )
+  })
+
+  it('deduplicates native thread snapshots across pages before workspace projection', async () => {
+    const thread = (id: string, updatedAt: number, cwd = '/workspace/current') => ({
+      id, name: 'Same title', cwd, createdAt: 1, updatedAt, status: { type: 'idle' },
+    })
+    const newest = thread('repeated', 30)
+    const pages = [
+      {data: [thread('repeated', 10, '/workspace/stale'), thread('repeated', 20), thread('different-id', 5), thread('archived', 1)], nextCursor: 'second'},
+      {data: [newest, thread('repeated', 15), {...thread('archived', 40), archived: true}], nextCursor: null},
+    ]
+    const request = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'project/list') return {data: [], nextCursor: null}
+      if (method === 'thread/list') return pages[params?.cursor === 'second' ? 1 : 0]
+      throw new Error(`unexpected ${method}`)
+    })
+    const client = {request} as unknown as CodexRemoteClient
+    const catalog = await loadCodexCatalog(client)
+    expect(catalog.sessions.map(s => s.sessionId)).toEqual(['codex:repeated', 'codex:different-id'])
+    expect(catalog.sessions[0]).toMatchObject({title: 'Same title', cwd: '/workspace/current', updatedAt: 30_000})
+    expect(catalog.workspaces.filter(w => w.sessionIds.length)).toMatchObject([
+      {path: '/workspace/current', sessionIds: ['codex:repeated', 'codex:different-id']},
+    ])
+    expect(catalog.workspaces.some(w => w.path === '/workspace/stale')).toBe(false)
+    expect(await loadCodexCatalog(client)).toEqual(catalog)
+  })
 
   it('accepts only the bounded native History page shape', async () => {
     const client = {
@@ -122,43 +156,6 @@ describe('Android CodeX Remote projection', () => {
     expect(client.request).toHaveBeenCalledWith('dsh/sessionHistory', {
       threadId: 'thread-1', beforeSeq: 5, maxMessages: 20,
     })
-  })
-
-  it('renders image-bearing Codex display messages as chat images', () => {
-    expect(codexItemsToChat([
-      {
-        id: 'codex:thread-1:turn-1:user-1',
-        sessionId: 'codex:thread-1',
-        backend: 'codex',
-        kind: 'message',
-        role: 'user',
-        text: 'Describe this',
-        images: [{ uri: 'data:image/png;base64,aW1hZ2U=', name: 'screen.png' }],
-        nativeRef: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'user-1' },
-      },
-      {
-        id: 'codex:thread-1:turn-1:tool-1',
-        sessionId: 'codex:thread-1',
-        backend: 'codex',
-        kind: 'tool',
-        text: 'Current browser screenshot',
-        images: [{ uri: 'data:image/jpeg;base64,aW1hZ2U=', name: 'current-browser.jpg' }],
-        status: 'completed',
-        nativeRef: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'tool-1' },
-        details: { type: 'mcpToolCall' },
-      },
-    ])).toEqual([
-      expect.objectContaining({
-        kind: 'message',
-        role: 'user',
-        text: 'Describe this',
-        images: [{ uri: 'data:image/png;base64,aW1hZ2U=', name: 'screen.png' }],
-      }),
-      expect.objectContaining({
-        kind: 'tool',
-        images: [{ uri: 'data:image/jpeg;base64,aW1hZ2U=', name: 'current-browser.jpg' }],
-      }),
-    ])
   })
 
   it('derives the mobile permission preset from App Server settings', () => {

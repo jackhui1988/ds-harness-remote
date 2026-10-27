@@ -1,13 +1,16 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { RpcResult } from '@deepseek-ai/dsh-host-apiproxy/api'
+import type { ControlResult } from '../src/control-result.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { HostAuthorizationControl, HostConnectionHandle } from '../src/client-runtime.js'
+import type { ClientModeRuntime } from '../src/client-runtime.js'
+import { runScenarios } from '../../../scripts/test-scenarios.mjs'
 import { resolveConfig, type Config } from '../src/config.js'
 import { CONTROL_RPC_PREFIX } from '../src/control-route.js'
 import { PluginControlRuntime, type PluginSettingsBinding } from '../src/control-runtime.js'
 import { serverStorageDirectory } from '../src/identity-store.js'
+import { ServerCredentialStore } from '../src/server-credentials.js'
 
 const directories: string[] = []
 
@@ -17,6 +20,94 @@ afterEach(async () => {
 })
 
 describe('PluginControlRuntime settings setup', () => {
+  it('holds login discovery until Server replacement settles and rejects overlapping saves', async () => {
+    await runScenarios([false, true].map(fails => ({ name: fails ? 'replacement fails' : 'replacement succeeds', run: async () => {
+      const directory = await temporaryDirectory()
+      const settings = settingsBinding({ serverUrl: 'https://old.example.com' })
+      let release!: () => void
+      let started!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      const ready = new Promise<void>(resolve => { started = resolve })
+      const oldHandle = vi.fn(async () => ({ ok: true, value: ['old'] }))
+      const newHandle = vi.fn(async () => ({ ok: true, value: ['new'] }))
+      const handler = register(new PluginControlRuntime(resolveConfig(settings.get()), directory, settings,
+        { handleControl: oldHandle } as unknown as ClientModeRuntime, undefined, async () => {
+          started()
+          await gate
+          if (fails) throw new Error('replacement failed')
+          return { client: { handleControl: newHandle } as unknown as ClientModeRuntime, host: {} as HostAuthorizationControl }
+        }))
+      const saving = handler('settings.server.set', { serverUrl: 'https://new.example.com' }, signal())
+      await ready
+      const providers = handler('client.account.providers', {}, signal())
+      try {
+        await expect(handler('settings.server.set', { serverUrl: 'https://other.example.com' }, signal())).resolves.toMatchObject({
+          ok: false, error: { details: { remoteCode: 'SERVER_SWITCH_BUSY' } },
+        })
+        expect(oldHandle).not.toHaveBeenCalled()
+        expect(newHandle).not.toHaveBeenCalled()
+        release()
+        await expect(saving).resolves.toMatchObject({ ok: !fails })
+        await expect(providers).resolves.toMatchObject(fails ? { ok: false } : { ok: true, value: ['new'] })
+        expect(oldHandle).not.toHaveBeenCalled()
+        expect(newHandle).toHaveBeenCalledTimes(fails ? 0 : 1)
+      } finally {
+        release()
+        await Promise.allSettled([saving, providers])
+      }
+    } })))
+  })
+
+  it('finishes both roles and credential cleanup in one shared sign-out even when one revocation fails', async () => {
+    await runScenarios((['client', 'host'] as const).map(failingRole => ({ name: failingRole, run: async () => {
+      const directory = await temporaryDirectory()
+      const settings = settingsBinding({ serverUrl: 'https://dsh.r2049.cn' })
+      const stores = (['client', 'host'] as const).map(role => new ServerCredentialStore(
+        serverStorageDirectory(directory, 'https://dsh.r2049.cn', role),
+      ))
+      for (const store of stores) await store.save({
+        serverUrl: 'https://dsh.r2049.cn', deviceId: 'old-device', authorizationMethod: 'account', ...tokens(),
+      })
+      let release!: () => void
+      let started!: () => void
+      const ready = new Promise<void>(resolve => { started = resolve })
+      const gate = new Promise<void>(resolve => { release = resolve })
+      const clear = (role: 'host' | 'client') => vi.fn(async () => {
+        if (role === failingRole) throw new Error('revocation failed')
+        started()
+        await gate
+      })
+      const client = { clearClientAuthorization: clear('client') }
+      const host = { clearHostAuthorization: clear('host') }
+      const handler = register(new PluginControlRuntime(resolveConfig(settings.get()), directory, settings,
+        client as unknown as ClientModeRuntime, host as unknown as HostAuthorizationControl))
+      let completed = false
+      const first = handler('settings.logout', {}, signal()).then(result => { completed = true; return result })
+      await ready
+      const second = handler('settings.logout', {}, signal())
+      await Promise.resolve()
+      expect(completed).toBe(false)
+      release()
+      for (const result of await Promise.all([first, second])) expect(result).toMatchObject({ ok: false })
+      expect(client.clearClientAuthorization).toHaveBeenCalledOnce()
+      expect(host.clearHostAuthorization).toHaveBeenCalledOnce()
+      for (const store of stores) await expect(store.load('https://dsh.r2049.cn', 'old-device')).resolves.toBeUndefined()
+      await expect(handler('settings.get', {}, signal())).resolves.toMatchObject({ ok: true, value: { associations: {} } })
+    } })))
+  })
+
+  it('applies backend settings to the running Host after persistence', async () => {
+    const directory = await temporaryDirectory()
+    const settings = settingsBinding({ acp: { enabled: true, backends: [{ id: 'codex', enabled: false }] } })
+    const apply = vi.fn(async (config: ReturnType<typeof resolveConfig>) => {
+      expect(resolveConfig(settings.get()).codex.enabled).toBe(config.codex.enabled)
+    })
+    const handler = register(new PluginControlRuntime(resolveConfig(settings.get()), directory, settings, undefined, { setAgentBackends: apply } as unknown as HostAuthorizationControl))
+    await expect(handler('settings.acp.set', { backend: 'codex', enabled: true }, signal())).resolves.toMatchObject({ ok: true, value: { applies: 'live' } })
+    expect(apply).toHaveBeenCalledTimes(1)
+    expect(apply.mock.calls[0]?.[0].codex.enabled).toBe(true)
+  })
+
   it('coexists with a Remote Web UI that already owns /remote', async () => {
     const channels = new Set(['/remote'])
     const connection = {
@@ -98,6 +189,29 @@ describe('PluginControlRuntime settings setup', () => {
       value: { config: { codex: { enabled: false, binary: '/opt/codex' } } },
     })
     expect(settings.get()).toMatchObject({ codex: { enabled: false, binary: '/opt/codex' } })
+
+    await expect(handler('settings.acp.set', { backend: 'codex', enabled: true }, signal())).resolves.toMatchObject({ ok: true })
+    expect(resolveConfig(settings.get()).codex.enabled).toBe(true)
+    await handler('settings.acp.set', { backend: 'codex', enabled: false }, signal())
+    expect(resolveConfig(settings.get()).codex.enabled).toBe(false)
+
+    await expect(handler('settings.cursor.set', { enabled: true }, signal())).resolves.toMatchObject({
+      ok: true,
+      value: { config: { cursor: { enabled: true, binary: 'agent' } } },
+    })
+    expect(settings.get()).toMatchObject({ cursor: { enabled: true, binary: 'agent' } })
+    expect(resolveConfig(settings.get()).acp?.backends.find(item => item.id === 'cursor')?.enabled).toBe(true)
+    await expect(handler('settings.acp.set', { backend: 'cursor', enabled: false }, signal())).resolves.toMatchObject({ ok: true })
+    const before = resolveConfig(settings.get()).acp!
+    const seed = structuredClone(settings.get()) as Config
+    await settings.replace({ ...seed, acp: { ...before, enabled: false } })
+    await expect(handler('settings.acp.set', { backend: 'antigravity', enabled: true }, signal())).resolves.toMatchObject({ ok: true })
+    const after = resolveConfig(settings.get()).acp!
+    expect(after.enabled).toBe(true)
+    expect(after.backends.find(item => item.id === 'antigravity')?.enabled).toBe(true)
+    expect(after.backends.find(item => item.id === 'cursor')?.enabled).toBe(false)
+    await expect(handler('settings.acp.set', { backend: 'unknown-backend', enabled: true }, signal())).resolves.toMatchObject({ ok: false })
+
   })
 
   it('exposes Host activity and starts a manual reconnect through loopback control', async () => {
@@ -305,7 +419,7 @@ describe('PluginControlRuntime settings setup', () => {
 })
 
 function register(runtime: PluginControlRuntime) {
-  let handler: ((endpoint: string, payload: unknown, signal: AbortSignal) => Promise<RpcResult<unknown>>) | undefined
+  let handler: ((endpoint: string, payload: unknown, signal: AbortSignal) => Promise<ControlResult<unknown>>) | undefined
   let channel: string | undefined
   runtime.register({
     rpc: {

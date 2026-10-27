@@ -1,3 +1,4 @@
+import { HarnessQuestions } from './harness-questions.js'
 import { RemoteGatewayError, RemoteTypertGateway, createRemoteId, type RemoteGatewayResult, type RemoteGatewayStream } from './remote-gateway.js'
 import type { RemoteClientCore } from './index.js'
 
@@ -79,6 +80,50 @@ export interface HarnessWorkspaceView {
 export interface HarnessWorkspaceList {
   items: HarnessWorkspaceView[]
   archivedSessionIds: string[]
+}
+
+export type ScheduleKind = 'after' | 'at' | 'every' | 'daily' | 'weekly' | 'cron'
+
+export interface ScheduleDeliveryReceipt {
+  scheduledAt: string
+  deliveredAt: string
+  messageId: string
+}
+
+export interface ScheduleDeliveryRecord extends ScheduleDeliveryReceipt {
+  prompt?: string
+}
+
+export interface ScheduleCatalogEntry {
+  id: string
+  sessionId: string
+  kind: ScheduleKind
+  title: string
+  prompt: string
+  scheduledAt: string
+  status: 'active' | 'inactive'
+  afterSeconds?: number
+  everySeconds?: number
+  time?: string
+  timeZone?: string
+  weekdays?: number[]
+  expression?: string
+  lastDelivery?: ScheduleDeliveryReceipt
+}
+
+export interface ScheduleDeleteResult {
+  id: string
+  deleted?: boolean
+  code?: string
+}
+
+export interface ScheduleDeliveryHistoryResult {
+  id: string
+  records?: ScheduleDeliveryRecord[]
+  earlierRecordsUnavailable?: boolean
+  earlierRecordsPruned?: boolean
+  retention?: { days: number; records: number }
+  code?: string
 }
 
 export interface HarnessDirectoryEntry {
@@ -173,6 +218,7 @@ const LEGACY_AGENT_PRESET_TARGET = 'ptc'
 export class HarnessAlphaClient {
   readonly mode = 'remote' as const
 
+  private readonly questions: HarnessQuestions
   private readonly gateway: RemoteTypertGateway
   private readonly sessionsCache = new Map<string, HarnessRemoteSession>()
   private readonly selectedModels = new Map<string, HarnessModelSelection>()
@@ -191,6 +237,7 @@ export class HarnessAlphaClient {
     private readonly onFrame?: (frame: HarnessClientFrame) => void,
   ) {
     this.gateway = new RemoteTypertGateway(core)
+    this.questions = new HarnessQuestions(this.gateway, (id, outcome) => this.respondEvent(id, outcome), frame => this.emitFrame(frame))
   }
 
   start(): void {
@@ -208,6 +255,7 @@ export class HarnessAlphaClient {
 
   async close(notifyRemote = true): Promise<void> {
     ++this.followGeneration
+    this.questions.close(notifyRemote)
     await Promise.all([
       this.closeHandle(this.sessionFollow, notifyRemote),
       this.closeHandle(this.events, notifyRemote),
@@ -349,12 +397,23 @@ export class HarnessAlphaClient {
     return typeof committed === 'string' && committed.length > 0 ? committed : agentPreset
   }
 
-  async sessionHistory(sessionId: string, beforeSeq?: number, maxMessages = 60): Promise<HarnessSessionHistoryPage> {
+  /**
+   * Official SessionAddress: a subagent session must be addressed through its
+   * durable parent (`{ kind: 'subagent', parentSessionId, childSessionId }`);
+   * the plain session form is rejected with `session/agent-busy`.
+   */
+  private sessionAddress(sessionId: string, parentSessionId?: string) {
+    return parentSessionId === undefined
+      ? { kind: 'session' as const, sessionId }
+      : { kind: 'subagent' as const, parentSessionId, childSessionId: sessionId, mode: 'unknown' as const }
+  }
+
+  async sessionHistory(sessionId: string, beforeSeq?: number, maxMessages = 60, parentSessionId?: string): Promise<HarnessSessionHistoryPage> {
     if (beforeSeq !== undefined) {
       const throughSeq = this.followCursors.get(sessionId) ?? beforeSeq
       const page = await this.callValue<{ records: unknown[]; hasMore: boolean }>('session/page', {
         request: {
-          address: { kind: 'session', sessionId },
+          address: this.sessionAddress(sessionId, parentSessionId),
           throughSeq,
           beforeSeq,
           maxMessages,
@@ -372,15 +431,16 @@ export class HarnessAlphaClient {
     if (generation !== this.followGeneration) throw new RemoteGatewayError('CANCELLED', 'The session follow was superseded.')
     const handle: SessionFollowHandle = { sessionId, controller: new AbortController() }
     this.sessionFollow = handle
-    const source = await this.gateway.open('session/follow', {
+    const opened = this.gateway.open('session/follow', {
       args: {
         request: {
-          address: { kind: 'session', sessionId },
+          address: this.sessionAddress(sessionId, parentSessionId),
           maxMessages,
           ...(this.host.sessionFormat === 3 ? { assistantStream: true as const } : {}),
         },
       },
     }, handle.controller.signal)
+    const source = await this.boundedFollow(opened, handle)
     handle.stream = source
     if (this.sessionFollow !== handle || handle.controller.signal.aborted) {
       await this.closeHandle(handle, false)
@@ -388,7 +448,9 @@ export class HarnessAlphaClient {
     }
     const iterator = source[Symbol.asyncIterator]()
     handle.iterator = iterator
-    const first = await iterator.next()
+    // The snapshot can legitimately be slow (a 4 MiB first frame over a weak
+    // link): bound it on a separate, generous budget rather than the open RPC's.
+    const first = await this.boundedFollow(iterator.next(), handle, 60_000)
     if (this.sessionFollow !== handle || handle.controller.signal.aborted) {
       throw new RemoteGatewayError('CANCELLED', 'The session follow was superseded.')
     }
@@ -434,6 +496,22 @@ export class HarnessAlphaClient {
   async sessionCancel(sessionId: string): Promise<void> {
     const result = await this.callValue<{ accepted: true }>('session/cancel', { request: { sessionId } })
     if (result.accepted !== true) throw new RemoteGatewayError('INVALID_MESSAGE', 'The Host did not accept the stop request.')
+  }
+
+  async sessionAttachment(sessionId: string, attachmentId: string): Promise<{ attachment: unknown; data: string }> {
+    const result = await this.callValue<{ attachment?: unknown; data?: string; mediaType?: string }>('session/attachment', {
+      request: { sessionId, attachmentId },
+    })
+    return {
+      attachment: result.attachment ?? { mediaType: result.mediaType },
+      data: result.data ?? '',
+    }
+  }
+
+  /** Apply one operation to a still-pending queue occurrence (official QueueAction subset). */
+  async sessionUpdateQueue(sessionId: string, itemId: string, action: { kind: 'remove' | 'steer' }): Promise<void> {
+    const result = await this.callValue<{ accepted: true }>('session/updateQueue', { request: { sessionId, itemId, action } })
+    if (result.accepted !== true) throw new RemoteGatewayError('INVALID_MESSAGE', 'The Host did not accept the queue update.')
   }
 
   async hostDescribe(): Promise<HarnessHostDescriptor> {
@@ -504,6 +582,25 @@ export class HarnessAlphaClient {
     return Array.isArray(result.workspaceIds) ? result.workspaceIds : []
   }
 
+  async scheduleCatalog(): Promise<ScheduleCatalogEntry[]> {
+    const result = await this.callValue<ScheduleCatalogEntry[] | { items: ScheduleCatalogEntry[] }>('schedule/catalog', {})
+    if (Array.isArray(result)) return result
+    if (result && Array.isArray((result as { items?: ScheduleCatalogEntry[] }).items)) {
+      return (result as { items: ScheduleCatalogEntry[] }).items
+    }
+    throw new RemoteGatewayError('INVALID_MESSAGE', 'The Host returned an invalid schedule catalog payload.')
+  }
+
+  async scheduleDelete(sessionId: string, id: string): Promise<ScheduleDeleteResult> {
+    return this.callValue<ScheduleDeleteResult>('schedule/delete', { request: { sessionId, id } })
+  }
+
+  async scheduleHistory(sessionId: string, id: string, limit = 20, before?: string): Promise<ScheduleDeliveryHistoryResult> {
+    return this.callValue<ScheduleDeliveryHistoryResult>('schedule/history', {
+      request: { sessionId, id, limit, ...(before ? { before } : {}) },
+    })
+  }
+
   async respondApproval(frameRpcId: string, sessionId: string, approvalId: string, outcome: 'allowed-once' | 'rejected'): Promise<void> {
     const eventId = this.pendingEvents.has(frameRpcId) ? frameRpcId : approvalId
     await this.respondEvent(eventId, { kind: 'result', value: outcome })
@@ -515,6 +612,7 @@ export class HarnessAlphaClient {
   }
 
   async respondQuestion(frameRpcId: string, sessionId: string, answer: HarnessQuestionAnswer): Promise<void> {
+    if (await this.questions.answer(frameRpcId, sessionId, answer)) return
     await this.respondEvent(frameRpcId, { kind: 'result', value: answer })
     this.pendingEvents.delete(frameRpcId)
     this.emitFrame({
@@ -659,6 +757,7 @@ export class HarnessAlphaClient {
       return
     }
     if (event === 'user-questions/request') {
+      if (this.questions.request(sessionId, eventId, request)) return
       this.pendingEvents.set(eventId, { event, eventId, sessionId })
       this.emitFrame({
         rpcId: eventId,
@@ -672,6 +771,7 @@ export class HarnessAlphaClient {
   }
 
   private cancelRemoteEvent(eventId: string): void {
+    if (this.questions.cancel(eventId)) return
     const pending = this.pendingEvents.get(eventId)
     if (pending === undefined) return
     this.pendingEvents.delete(eventId)
@@ -725,6 +825,7 @@ export class HarnessAlphaClient {
         },
       })
     }
+    if (key === 'userQuestions') this.questions.projection(sessionId, projectedValue, seq)
     if (key === 'modelSelection') {
       const selection = modelSelectionFromValue(projectedValue)
       if (selection !== undefined) this.selectedModels.set(sessionId, selection)
@@ -751,10 +852,40 @@ export class HarnessAlphaClient {
     await this.closeHandle(follow, true)
   }
 
+  /**
+   * Bound one phase of opening a session follow. An unanswered open (observed
+   * for subagent-parent addresses) must fail loudly instead of hanging the
+   * caller's session switch forever.
+   */
+  private async boundedFollow<T>(work: Promise<T>, handle: SessionFollowHandle, budgetMs = 15_000): Promise<T> {
+    // The raced work keeps running after a timeout: attach a sink so its late
+    // rejection is never an unhandled promise rejection.
+    void work.catch(() => undefined)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new RemoteGatewayError('STREAM_TIMEOUT', 'The session follow did not open in time.')), budgetMs)
+    })
+    try {
+      return await Promise.race([work, timeout])
+    } catch (error) {
+      handle.controller.abort()
+      throw error
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
   private async closeHandle(handle: StreamHandle | undefined, notifyRemote: boolean): Promise<void> {
     if (handle === undefined) return
     if (handle.stream !== undefined) {
-      await handle.stream.close(notifyRemote).catch(() => undefined)
+      // The close of a live follow can wait on the pump's pending read forever
+      // (observed when switching sessions from inside a live conversation),
+      // which froze the incoming open in `closeSessionFollow`. Bound it: the
+      // abort below is authoritative for local cleanup either way.
+      await Promise.race([
+        handle.stream.close(notifyRemote).catch(() => undefined),
+        new Promise(resolve => setTimeout(resolve, 2_000)),
+      ])
       handle.controller.abort()
       return
     }

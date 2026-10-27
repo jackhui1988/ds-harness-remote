@@ -1,32 +1,63 @@
+import { isSubagentSession } from '../lib/session-kind'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ActivityIndicator, Alert, Keyboard, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, type StyleProp, type ViewStyle, View } from 'react-native'
-import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, CirclePlus, Code2, Eye, EyeOff, Folder, FolderOpen, MessageSquareText, MoreVertical, Pencil, Search, Star, Trash2, X } from 'lucide-react-native'
+import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, CircleAlert, CirclePlus, Code2, Eye, EyeOff, Folder, FolderOpen, MoreVertical, Pencil, RefreshCw, Search, Sparkles, Star, Trash2, WifiOff, X } from 'lucide-react-native'
 import { useAppStore } from '../state/store'
-import type { ConnectionPhase, DirectoryListing, RemoteSession, WorkspaceView } from '../types'
-import { Button, EmptyState, IconButton, Screen, TopBar } from '../ui/components'
+import type { DirectoryListing, RemoteSession, WorkspaceView } from '../types'
+import { BlurHeaderFrame, Button, EmptyState, IconButton, Screen, TopBar } from '../ui/components'
+import { AnimatedEllipsis } from '../ui/animated-ellipsis'
 import { radius, spacing, type } from '../ui/theme'
 import { useTheme, type ThemeColors } from '../ui/theme-context'
+import { useResponsiveLayout } from '../ui/responsive'
 import { useThemedStyles } from '../ui/use-themed-styles'
 import { strings as zhCN } from '../locales/i18n'
+import { useLiveSessionStatus } from './device-screens'
 import { workspaceStableKey } from '../lib/workspace-key'
+import { workspaceParentPath } from '../lib/workspace-path'
+import { getVisibleWorkspaceSessions } from '../lib/workspace-sessions'
 import { loadCollapsedWorkspaceIds, loadWorkspaceBackend, saveCollapsedWorkspaceIds, saveWorkspaceBackend } from '../services/storage'
+import { SwipeableSessionRow } from './device-screens'
 import { resolveSessionDisplayTitle } from './session-title'
+import { BotModeScreen } from './bot-mode-screen'
 
 const FAVORITE_HIGHLIGHT_MS = 2400
+/**
+ * Share of the window the directory browser may occupy. Landscape phones are
+ * short, so the fixed header/path/crumbs/footer leave almost no room for the
+ * folder list at the old 75%; nearly the whole window gives the list back.
+ */
+const DIRECTORY_SHEET_COMPACT_RATIO = 0.92
+const DIRECTORY_SHEET_RATIO = 0.75
 
-export function WorkspacesScreen({ onBack, onSession, onDeviceInfo, onMore, focusWorkspaceKey }: {
+export function WorkspacesScreen({ onBack, onOpenDevices, onSession, onDeviceInfo, onMore, focusWorkspaceKey, botMode = false, botConversationId, onBotMode, onSelectBot }: {
+  botMode?: boolean
+  botConversationId?: string
+  onBotMode: (enabled: boolean) => void
+  onSelectBot: (id?: string) => void
   onBack?: () => void
+  onOpenDevices: () => void
   onSession: (session: RemoteSession) => void
   onDeviceInfo: () => void
-  onMore?: () => void
+  onMore: () => void
   /** Home-screen shortcut target: expand, reveal, and briefly highlight this workspace. */
   focusWorkspaceKey?: string
 }) {
-  const selectedDevice = useAppStore(state => state.selectedDevice)
   const connection = useAppStore(state => state.connection)
+  const reconnect = useAppStore(state => state.reconnect)
+  const connected = connection.phase === 'connected'
+  const reconnecting = connection.phase === 'connecting' || connection.phase === 'reconnecting'
+  const selectedDevice = useAppStore(state => state.selectedDevice)
+  const botScope = useAppStore(state => JSON.stringify([state.config?.baseUrl, state.account, state.selectedDevice?.deviceId]))
   const codexAvailable = useAppStore(state => state.codexAvailable)
+  const cursorAvailable = useAppStore(state => state.cursorAvailable)
+  const piAvailable = useAppStore(state => state.piAvailable)
+  const antigravityAvailable = useAppStore(state => state.antigravityAvailable)
+  const opencodeAvailable = useAppStore(state => state.opencodeAvailable)
+  const claudeAvailable = useAppStore(state => state.claudeAvailable)
   const workspaces = useAppStore(state => state.workspaces)
+  const workspaceCatalog = useAppStore(state => state.workspaceCatalog)
   const sessions = useAppStore(state => state.sessions)
+  const archivedSessionIds = useAppStore(state => state.archivedSessionIds)
   const busy = useAppStore(state => state.busyAction)
   const workspaceCreate = useAppStore(state => state.workspaceCreate)
   const workspaceRename = useAppStore(state => state.workspaceRename)
@@ -34,18 +65,26 @@ export function WorkspacesScreen({ onBack, onSession, onDeviceInfo, onMore, focu
   const workspaceMove = useAppStore(state => state.workspaceMove)
   const favoriteWorkspaces = useAppStore(state => state.favoriteWorkspaces)
   const toggleFavoriteWorkspace = useAppStore(state => state.toggleFavoriteWorkspace)
+  const recentWorkspaces = useAppStore(state => state.recentWorkspaces)
+  const shortcutBackend = [...favoriteWorkspaces, ...recentWorkspaces].find(item =>
+    item.deviceId === selectedDevice?.deviceId && item.key === focusWorkspaceKey)?.backend
   const refreshWorkspaces = useAppStore(state => state.refreshWorkspaces)
   const createSession = useAppStore(state => state.createSession)
   const openSession = useAppStore(state => state.openSession)
+  const archiveSession = useAppStore(state => state.archiveSession)
+  const [backendReady, setBackendReady] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [createOpen, setCreateOpen] = useState(false)
-  const [activeBackend, setActiveBackend] = useState<'harness' | 'codex'>(() => initialWorkspaceBackend(workspaces, codexAvailable))
+  const [activeBackend, setActiveBackend] = useState<'harness' | 'codex' | 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude'>(() => shortcutBackend ?? initialWorkspaceBackend(workspaces, codexAvailable, cursorAvailable, antigravityAvailable, piAvailable, opencodeAvailable, claudeAvailable))
   const [searchQuery, setSearchQuery] = useState('')
   const [renameTarget, setRenameTarget] = useState<WorkspaceView | undefined>(undefined)
   const [actionsTarget, setActionsTarget] = useState<WorkspaceView | undefined>(undefined)
   const [collapsedWorkspaceIds, setCollapsedWorkspaceIds] = useState<ReadonlySet<string>>(() => new Set())
   const [allSessionsWorkspaceKeys, setAllSessionsWorkspaceKeys] = useState<ReadonlySet<string>>(() => new Set())
   const [focusedWorkspaceKey, setFocusedWorkspaceKey] = useState<string | undefined>(undefined)
+  const [openSessionId, setOpenSessionId] = useState<string>()
+  const backendSelectionVersion = useRef(0)
+  useLiveSessionStatus(!botMode && backendReady && activeBackend === 'harness')
   const scrollRef = useRef<ScrollView>(null)
   const workspaceOffsets = useRef(new Map<string, number>())
   const pendingScrollKey = useRef<string | undefined>(undefined)
@@ -61,9 +100,19 @@ export function WorkspacesScreen({ onBack, onSession, onDeviceInfo, onMore, focu
   const styles = useThemedStyles(createStyles)
 
   useEffect(() => {
+    if (connected) return
+    setCreateOpen(false)
+    setRenameTarget(undefined)
+    setActionsTarget(undefined)
+    setOpenSessionId(undefined)
+  }, [connected])
+
+  useEffect(() => {
     const deviceId = selectedDevice?.deviceId
     let cancelled = false
-    setActiveBackend(initialWorkspaceBackend(workspaces, codexAvailable))
+    const selectionVersion = backendSelectionVersion.current
+    setBackendReady(false)
+    setActiveBackend(shortcutBackend ?? initialWorkspaceBackend(workspaces, codexAvailable, cursorAvailable, antigravityAvailable, piAvailable, opencodeAvailable, claudeAvailable))
     setSearchQuery('')
     setCollapsedWorkspaceIds(new Set())
     setAllSessionsWorkspaceKeys(new Set())
@@ -71,8 +120,20 @@ export function WorkspacesScreen({ onBack, onSession, onDeviceInfo, onMore, focu
     if (deviceId === undefined) return () => { cancelled = true }
     void loadWorkspaceBackend(deviceId).then(backend => {
       // A home-screen shortcut owns the visible tab on the first render.
-      if (!cancelled && !focusApplied.current && backend !== undefined && (backend !== 'codex' || codexAvailable)) setActiveBackend(backend)
-    })
+      if (
+        !cancelled
+        && focusWorkspaceKey === undefined
+        && selectionVersion === backendSelectionVersion.current
+        && !focusApplied.current
+        && backend !== undefined
+        && (backend !== 'codex' || codexAvailable)
+        && (backend !== 'cursor' || cursorAvailable)
+        && (backend !== 'antigravity' || antigravityAvailable)
+        && (backend !== 'pi' || piAvailable)
+        && (backend !== 'opencode' || opencodeAvailable)
+        && (backend !== 'claude' || claudeAvailable)
+      ) setActiveBackend(backend)
+    }).catch(() => {}).finally(() => { if (!cancelled) setBackendReady(true) })
     void loadCollapsedWorkspaceIds(deviceId).then(workspaceIds => {
       if (cancelled) return
       const next = new Set(workspaceIds)
@@ -83,13 +144,18 @@ export function WorkspacesScreen({ onBack, onSession, onDeviceInfo, onMore, focu
       setCollapsedWorkspaceIds(next)
     })
     return () => { cancelled = true }
-  }, [selectedDevice?.deviceId])
+  }, [selectedDevice?.deviceId, codexAvailable, cursorAvailable, antigravityAvailable, piAvailable, opencodeAvailable, claudeAvailable])
+
+  useEffect(() => {
+    if (!botMode && connected && backendReady) void refreshWorkspaces(activeBackend)
+  }, [botMode, connected, backendReady, activeBackend, selectedDevice?.deviceId, refreshWorkspaces])
 
   const favoriteKeys = new Set(favoriteWorkspaces
     .filter(favorite => favorite.deviceId === selectedDevice?.deviceId)
     .map(favorite => favorite.key))
 
-  const selectBackend = (backend: 'harness' | 'codex') => {
+  const selectBackend = (backend: 'harness' | 'codex' | 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude') => {
+    ++backendSelectionVersion.current
     setActiveBackend(backend)
     const deviceId = selectedDevice?.deviceId
     if (deviceId !== undefined) void saveWorkspaceBackend(deviceId, backend)
@@ -109,13 +175,24 @@ export function WorkspacesScreen({ onBack, onSession, onDeviceInfo, onMore, focu
     if (focusWorkspaceKey === undefined || focusApplied.current) return
     const workspace = workspaces.find(item => workspaceStableKey(item, selectedDevice?.platform) === focusWorkspaceKey)
     if (workspace === undefined) {
-      if (workspaces.length === 0) return
+      if (!backendReady || workspaceCatalog?.backend !== activeBackend || workspaceCatalog.loading || workspaceCatalog.error) return
       focusApplied.current = true
       useAppStore.setState({ error: zhCN.workspaces.favoriteUnavailable })
       return
     }
     focusApplied.current = true
-    const backend = workspace.backend === 'codex' ? 'codex' : 'harness'
+    const backend = workspace.backend === 'codex'
+      ? 'codex'
+      : workspace.backend === 'cursor'
+        ? 'cursor'
+        : workspace.backend === 'antigravity'
+          ? 'antigravity'
+          : workspace.backend === 'pi'
+            ? 'pi'
+            : workspace.backend === 'claude' ? 'claude'
+            : workspace.backend === 'opencode'
+              ? 'opencode'
+              : 'harness'
     setSearchQuery('')
     if (backend !== activeBackend) selectBackend(backend)
     // Revealing is in-memory only: persisting here used to save a set that had
@@ -128,7 +205,7 @@ export function WorkspacesScreen({ onBack, onSession, onDeviceInfo, onMore, focu
     })
     setFocusedWorkspaceKey(focusWorkspaceKey)
     scrollToWorkspace(focusWorkspaceKey)
-  }, [activeBackend, focusWorkspaceKey, selectedDevice?.deviceId, selectedDevice?.platform, workspaces])
+  }, [activeBackend, backendReady, workspaceCatalog, focusWorkspaceKey, selectedDevice?.deviceId, selectedDevice?.platform, workspaces])
 
   useEffect(() => {
     if (focusedWorkspaceKey === undefined) return
@@ -137,8 +214,13 @@ export function WorkspacesScreen({ onBack, onSession, onDeviceInfo, onMore, focu
   }, [focusedWorkspaceKey])
 
   useEffect(() => {
-    if (!codexAvailable) setActiveBackend('harness')
-  }, [codexAvailable])
+    if (activeBackend === 'codex' && !codexAvailable) setActiveBackend('harness')
+    if (activeBackend === 'cursor' && !cursorAvailable) setActiveBackend('harness')
+    if (activeBackend === 'antigravity' && !antigravityAvailable) setActiveBackend('harness')
+    if (activeBackend === 'pi' && !piAvailable) setActiveBackend('harness')
+    if (activeBackend === 'opencode' && !opencodeAvailable) setActiveBackend('harness')
+    if (activeBackend === 'claude' && !claudeAvailable) setActiveBackend('harness')
+  }, [activeBackend, codexAvailable, cursorAvailable, antigravityAvailable, piAvailable, opencodeAvailable, claudeAvailable])
 
   const toggleFavorite = (workspace: WorkspaceView) => {
     void toggleFavoriteWorkspace(workspace)
@@ -176,7 +258,7 @@ export function WorkspacesScreen({ onBack, onSession, onDeviceInfo, onMore, focu
     if (refreshing) return
     setRefreshing(true)
     try {
-      await refreshWorkspaces()
+      await refreshWorkspaces(activeBackend)
     } finally {
       setRefreshing(false)
     }
@@ -197,10 +279,11 @@ export function WorkspacesScreen({ onBack, onSession, onDeviceInfo, onMore, focu
     ],
   )
 
-  const manageableWorkspaces = workspaces.filter(workspace => workspace.backend !== 'codex')
-  const backendWorkspaces = workspaces.filter(workspace => activeBackend === 'codex'
-    ? workspace.backend === 'codex'
-    : workspace.backend !== 'codex')
+  const catalogLoading = !backendReady || workspaceCatalog?.backend !== activeBackend || workspaceCatalog.loading
+  const catalogError = workspaceCatalog?.backend === activeBackend ? workspaceCatalog.error : undefined
+  const backendWorkspaces = workspaces.filter(workspace => matchesWorkspaceBackend(workspace, activeBackend))
+  const manageableWorkspaces = activeBackend === 'codex' ? [] : backendWorkspaces
+  const showBackendTabs = codexAvailable || cursorAvailable || antigravityAvailable || piAvailable || opencodeAvailable || claudeAvailable
   const normalizedSearchQuery = searchQuery.trim().toLocaleLowerCase()
   const filteredWorkspaces = normalizedSearchQuery.length === 0
     ? backendWorkspaces
@@ -223,205 +306,295 @@ export function WorkspacesScreen({ onBack, onSession, onDeviceInfo, onMore, focu
     void workspaceMove(actionsTarget.workspaceId, beforeWorkspaceId)
   }
 
-  const connectionStatusLabel = workspaceConnectionStatus(connection.phase, connection.stats.mode)
-  const deviceSubtitle = selectedDevice === undefined
-    ? zhCN.workspaces.noDevice
-    : zhCN.workspaces.deviceSubtitle(selectedDevice.name, connectionStatusLabel)
+
+  // Capability flags and catalogs may be cleared while recovering. Only an
+  // authenticated, loaded connection can establish that a workspace list is empty.
+  if (!connected) return (
+    <View style={styles.flex}>
+      <BlurHeaderFrame header={<TopBar
+        title={selectedDevice?.name ?? zhCN.workspaces.noDevice}
+        titleLines={2}
+        onTitlePress={selectedDevice === undefined ? undefined : onDeviceInfo}
+        onBack={onBack}
+      />}>
+        <Screen>
+          <View style={styles.contentTop}>
+            <EmptyState
+              icon={reconnecting ? RefreshCw : WifiOff}
+              title={reconnecting ? <>{zhCN.devices.connecting}<AnimatedEllipsis /></> : selectedDevice === undefined ? zhCN.workspaces.noDevice : zhCN.devices.connectionInterrupted}
+              body={reconnecting ? zhCN.workspaces.reconnectingBody : connection.error ?? zhCN.workspaces.offlineBody}
+              action={<View style={{ gap: spacing.sm }}>
+                {selectedDevice !== undefined && <Button
+                  label={zhCN.devices.retryConnection}
+                  icon={RefreshCw}
+                  loading={reconnecting}
+                  onPress={() => void reconnect({ restoreSession: false })}
+                />}
+                <Button label={zhCN.app.backToDevices} variant="secondary" onPress={onOpenDevices} />
+              </View>}
+            />
+          </View>
+        </Screen>
+      </BlurHeaderFrame>
+    </View>
+  )
+
+  if (botMode) return <BotModeScreen key={botScope} selectedId={botConversationId} onSelect={onSelectBot} onAgentMode={() => onBotMode(false)} onBack={onBack} onDeviceInfo={onDeviceInfo} onMore={onMore} />
 
   return (
     <View style={styles.flex}>
-      <TopBar
-        title={deviceSubtitle}
+      <BlurHeaderFrame header={<TopBar
+        title={selectedDevice?.name ?? zhCN.workspaces.noDevice}
         titleLines={2}
         onTitlePress={onDeviceInfo}
         onBack={onBack}
-        action={(
-          <View style={styles.topBarActions}>
-            <IconButton dense label={zhCN.workspaces.create} icon={CirclePlus} tint={colors.primary} onPress={() => setCreateOpen(true)} />
-            {onMore !== undefined && (
-              <IconButton dense label={zhCN.settings.more} icon={MoreVertical} onPress={onMore} />
-            )}
-          </View>
-        )}
-      />
-      <Screen scrollRef={scrollRef} refreshing={refreshing} onRefresh={() => void refresh()}>
-        {codexAvailable && <View style={[styles.backendTabs, styles.contentTop]} accessibilityRole="tablist">
-          <Pressable
-            accessibilityRole="tab"
-            accessibilityState={{ selected: activeBackend === 'harness' }}
-            onPress={() => selectBackend('harness')}
-            style={({ pressed }) => [
-              styles.backendTab,
-              activeBackend === 'harness' && styles.backendTabActive,
-              pressed && styles.workspaceRowPressed,
-            ]}
-          >
-            <Text style={[styles.backendTabText, activeBackend === 'harness' && styles.backendTabTextActive]}>{zhCN.workspaces.dsh}</Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="tab"
-            accessibilityState={{ selected: activeBackend === 'codex' }}
-            onPress={() => selectBackend('codex')}
-            style={({ pressed }) => [
-              styles.backendTab,
-              activeBackend === 'codex' && styles.backendTabActive,
-              pressed && styles.workspaceRowPressed,
-            ]}
-          >
-            <Text style={[styles.backendTabText, activeBackend === 'codex' && styles.backendTabTextActive]}>{zhCN.workspaces.codex}</Text>
-          </Pressable>
-        </View>}
-        {backendWorkspaces.length > 0 && (
-          <View style={[styles.searchField, !codexAvailable && styles.contentTop]}>
-            <Search size={18} color={colors.muted} />
-            <TextInput
-              accessibilityLabel={zhCN.workspaces.search}
-              style={styles.searchInput}
-              value={searchQuery}
-              onChangeText={setSearchQuery}
-              placeholder={zhCN.workspaces.search}
-              placeholderTextColor={colors.muted}
-              returnKeyType="search"
-              autoCapitalize="none"
-              autoCorrect={false}
-            />
-            {searchQuery.length > 0 && (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={zhCN.workspaces.clearSearch}
-                hitSlop={8}
-                onPress={() => setSearchQuery('')}
-                style={({ pressed }) => [styles.clearSearch, pressed && styles.workspaceRowPressed]}
-              >
-                <X size={17} color={colors.muted} />
-              </Pressable>
-            )}
-          </View>
-        )}
-        {backendWorkspaces.length === 0
-          ? <View style={!codexAvailable ? styles.contentTop : undefined}>
-              <EmptyState
-                icon={FolderOpen}
-                title={zhCN.workspaces.emptyTitle}
-                body={zhCN.workspaces.emptyBody}
-                action={<Button label={zhCN.workspaces.create} icon={CirclePlus} onPress={() => setCreateOpen(true)} />}
+        action={<><IconButton dense label={zhCN.bots.mode} icon={Bot} tint={colors.primary} onPress={() => onBotMode(true)} /><IconButton dense label={zhCN.workspaces.create} icon={CirclePlus} tint={colors.primary} onPress={() => setCreateOpen(true)} /></>}
+      />}>
+        <Screen scrollRef={scrollRef} refreshing={refreshing} onRefresh={() => void refresh()}>
+          {showBackendTabs && <View style={[styles.backendTabs, styles.contentTop]} accessibilityRole="tablist">
+            <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeBackend === 'harness' }}
+              onPress={() => selectBackend('harness')}
+              style={({ pressed }) => [
+                styles.backendTab,
+                activeBackend === 'harness' && styles.backendTabActive,
+                pressed && styles.workspaceRowPressed,
+              ]}
+            >
+              <Text style={[styles.backendTabText, activeBackend === 'harness' && styles.backendTabTextActive]}>{zhCN.workspaces.dsh}</Text>
+            </Pressable>
+            {codexAvailable && <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeBackend === 'codex' }}
+              onPress={() => selectBackend('codex')}
+              style={({ pressed }) => [
+                styles.backendTab,
+                activeBackend === 'codex' && styles.backendTabActive,
+                pressed && styles.workspaceRowPressed,
+              ]}
+            >
+              <Text style={[styles.backendTabText, activeBackend === 'codex' && styles.backendTabTextActive]}>{zhCN.workspaces.codex}</Text>
+            </Pressable>}
+            {cursorAvailable && <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeBackend === 'cursor' }}
+              onPress={() => selectBackend('cursor')}
+              style={({ pressed }) => [
+                styles.backendTab,
+                activeBackend === 'cursor' && styles.backendTabActive,
+                pressed && styles.workspaceRowPressed,
+              ]}
+            >
+              <Text style={[styles.backendTabText, activeBackend === 'cursor' && styles.backendTabTextActive]}>{zhCN.workspaces.cursor}</Text>
+            </Pressable>}
+            {antigravityAvailable && <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeBackend === 'antigravity' }}
+              onPress={() => selectBackend('antigravity')}
+              style={({ pressed }) => [
+                styles.backendTab,
+                activeBackend === 'antigravity' && styles.backendTabActive,
+                pressed && styles.workspaceRowPressed,
+              ]}
+            >
+              <Text style={[styles.backendTabText, activeBackend === 'antigravity' && styles.backendTabTextActive]}>{zhCN.workspaces.antigravity}</Text>
+            </Pressable>}
+            {piAvailable && <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeBackend === 'pi' }}
+              onPress={() => selectBackend('pi')}
+              style={({ pressed }) => [
+                styles.backendTab,
+                activeBackend === 'pi' && styles.backendTabActive,
+                pressed && styles.workspaceRowPressed,
+              ]}
+            >
+              <Text style={[styles.backendTabText, activeBackend === 'pi' && styles.backendTabTextActive]}>{zhCN.workspaces.pi}</Text>
+            </Pressable>}
+            {opencodeAvailable && <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeBackend === 'opencode' }}
+              onPress={() => selectBackend('opencode')}
+              style={({ pressed }) => [
+                styles.backendTab,
+                activeBackend === 'opencode' && styles.backendTabActive,
+                pressed && styles.workspaceRowPressed,
+              ]}
+            >
+              <Text style={[styles.backendTabText, activeBackend === 'opencode' && styles.backendTabTextActive]}>{zhCN.workspaces.opencode}</Text>
+            </Pressable>}
+            {claudeAvailable && <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeBackend === 'claude' }}
+              onPress={() => selectBackend('claude')}
+              style={({ pressed }) => [
+                styles.backendTab,
+                activeBackend === 'claude' && styles.backendTabActive,
+                pressed && styles.workspaceRowPressed,
+              ]}
+            >
+              <Text style={[styles.backendTabText, activeBackend === 'claude' && styles.backendTabTextActive]}>{zhCN.workspaces.claude}</Text>
+            </Pressable>}
+          </View>}
+          {backendWorkspaces.length > 0 && (
+            <View style={[styles.searchField, !showBackendTabs && styles.contentTop]}>
+              <Search size={18} color={colors.muted} />
+              <TextInput
+                accessibilityLabel={zhCN.workspaces.search}
+                style={styles.searchInput}
+                value={searchQuery}
+                onChangeText={setSearchQuery}
+                placeholder={zhCN.workspaces.search}
+                placeholderTextColor={colors.muted}
+                returnKeyType="search"
+                autoCapitalize="none"
+                autoCorrect={false}
               />
-            </View>
-          : filteredWorkspaces.length === 0
-            ? <EmptyState
-                icon={Search}
-                title={zhCN.workspaces.noSearchResults}
-                body={zhCN.workspaces.noSearchResultsBody}
-                action={<Button label={zhCN.workspaces.clearSearch} variant="secondary" onPress={() => setSearchQuery('')} />}
-              />
-            : <View>{filteredWorkspaces.map(workspace => {
-              const workspaceSessions = workspace.sessionIds.flatMap(sessionId => {
-                const session = sessions.find(item => item.sessionId === sessionId)
-                return session === undefined ? [] : [session]
-              })
-              const workspaceKey = workspaceStableKey(workspace, selectedDevice?.platform)
-              const showAllSessions = allSessionsWorkspaceKeys.has(workspaceKey)
-              const visibleWorkspaceSessions = showAllSessions ? workspaceSessions : workspaceSessions.slice(0, 3)
-              const collapsed = collapsedWorkspaceIds.has(workspaceKey) || collapsedWorkspaceIds.has(workspace.workspaceId)
-              const favorited = favoriteKeys.has(workspaceKey)
-              return (
-                <View
-                  key={workspace.workspaceId}
-                  style={[styles.workspaceGroup, focusedWorkspaceKey === workspaceKey && styles.workspaceGroupFocused]}
-                  onLayout={event => {
-                    const offset = event.nativeEvent.layout.y
-                    workspaceOffsets.current.set(workspaceKey, offset)
-                    if (pendingScrollKey.current === workspaceKey) {
-                      pendingScrollKey.current = undefined
-                      scrollRef.current?.scrollTo({ y: Math.max(0, offset - spacing.sm), animated: true })
-                    }
-                  }}
+              {searchQuery.length > 0 && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={zhCN.workspaces.clearSearch}
+                  hitSlop={8}
+                  onPress={() => setSearchQuery('')}
+                  style={({ pressed }) => [styles.clearSearch, pressed && styles.workspaceRowPressed]}
                 >
-                  <View style={styles.workspaceRow}>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={collapsed ? zhCN.workspaces.expandWorkspace(workspace.title) : zhCN.workspaces.collapseWorkspace(workspace.title)}
-                      accessibilityState={{ expanded: !collapsed }}
-                      onPress={() => toggleWorkspace(workspace)}
-                      style={({ pressed }) => [styles.workspaceToggle, pressed && styles.workspaceRowPressed]}
-                    >
-                      <View style={styles.workspaceIcon}>
-                        {workspace.backend === 'codex'
-                          ? <Code2 size={18} color={colors.primary} />
-                          : collapsed
-                            ? <Folder size={18} color={colors.primary} />
-                            : <FolderOpen size={18} color={colors.primary} />}
+                  <X size={17} color={colors.muted} />
+                </Pressable>
+              )}
+            </View>
+          )}
+          {catalogError !== undefined && <EmptyState
+            icon={CircleAlert}
+            title={zhCN.workspaces.loadFailed}
+            body={catalogError}
+            action={<Button label={zhCN.common.retry} icon={RefreshCw} onPress={() => void refresh()} />}
+          />}
+          {backendWorkspaces.length === 0
+            ? catalogLoading
+              ? <ActivityIndicator style={{ margin: spacing.lg }} color={colors.primary} accessibilityLabel={zhCN.workspaces.loading} />
+              : catalogError !== undefined ? null : <View style={!showBackendTabs ? styles.contentTop : undefined}>
+                <EmptyState
+                  icon={FolderOpen}
+                  title={zhCN.workspaces.emptyTitle}
+                  body={zhCN.workspaces.emptyBody}
+                  action={<Button label={zhCN.workspaces.create} icon={CirclePlus} onPress={() => setCreateOpen(true)} />}
+                />
+              </View>
+            : filteredWorkspaces.length === 0
+              ? <EmptyState
+                  icon={Search}
+                  title={zhCN.workspaces.noSearchResults}
+                  body={zhCN.workspaces.noSearchResultsBody}
+                  action={<Button label={zhCN.workspaces.clearSearch} variant="secondary" onPress={() => setSearchQuery('')} />}
+                />
+              : <View>{filteredWorkspaces.map(workspace => {
+                const workspaceSessions = getVisibleWorkspaceSessions(workspace, sessions, archivedSessionIds)
+                const workspaceKey = workspaceStableKey(workspace, selectedDevice?.platform)
+                const showAllSessions = allSessionsWorkspaceKeys.has(workspaceKey)
+                const visibleWorkspaceSessions = showAllSessions ? workspaceSessions : workspaceSessions.slice(0, 3)
+                const collapsed = collapsedWorkspaceIds.has(workspaceKey) || collapsedWorkspaceIds.has(workspace.workspaceId)
+                const favorited = favoriteKeys.has(workspaceKey)
+                return (
+                  <View
+                    key={workspace.workspaceId}
+                    style={[styles.workspaceGroup, focusedWorkspaceKey === workspaceKey && styles.workspaceGroupFocused]}
+                    onLayout={event => {
+                      const offset = event.nativeEvent.layout.y
+                      workspaceOffsets.current.set(workspaceKey, offset)
+                      if (pendingScrollKey.current === workspaceKey) {
+                        pendingScrollKey.current = undefined
+                        scrollRef.current?.scrollTo({ y: Math.max(0, offset - spacing.sm), animated: true })
+                      }
+                    }}
+                  >
+                    <View style={styles.workspaceRow}>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={collapsed ? zhCN.workspaces.expandWorkspace(workspace.title) : zhCN.workspaces.collapseWorkspace(workspace.title)}
+                        accessibilityState={{ expanded: !collapsed }}
+                        onPress={() => toggleWorkspace(workspace)}
+                        style={({ pressed }) => [styles.workspaceToggle, pressed && styles.workspaceRowPressed]}
+                      >
+                        <View style={styles.workspaceIcon}>
+                          {workspace.backend === 'codex'
+                            ? <Code2 size={18} color={colors.primary} />
+                            : workspace.backend === 'cursor' || workspace.backend === 'antigravity' || workspace.backend === 'pi' || workspace.backend === 'opencode' || workspace.backend === 'claude'
+                              ? <Sparkles size={18} color={colors.primary} />
+                              : collapsed
+                                ? <Folder size={18} color={colors.primary} />
+                                : <FolderOpen size={18} color={colors.primary} />}
+                        </View>
+                        <View style={styles.workspaceCopy}>
+                          <Text style={styles.workspaceTitle} numberOfLines={1}>{workspace.title}</Text>
+                          <Text style={styles.workspacePath} numberOfLines={1} ellipsizeMode="tail">
+                            {workspaceParentPath(workspace.path)}
+                          </Text>
+                        </View>
+                        {collapsed
+                          ? <ChevronRight size={18} color={colors.subtle} />
+                          : <ChevronDown size={18} color={colors.subtle} />}
+                      </Pressable>
+                      <View style={styles.workspaceRowActions}>
+                        <IconButton
+                          dense
+                          label={favorited ? zhCN.workspaces.removeFavorite(workspace.title) : zhCN.workspaces.addFavorite(workspace.title)}
+                          icon={Star}
+                          tint={favorited ? colors.primary : colors.subtle}
+                          fill={favorited ? colors.primary : 'none'}
+                          onPress={() => toggleFavorite(workspace)}
+                        />
+                        <IconButton dense label={zhCN.workspaces.newSessionIn(workspace.title)} icon={CirclePlus} tint={colors.primary} onPress={() => void createInWorkspace(workspace.workspaceId)} />
+                        {workspace.backend !== 'codex' && <IconButton dense label={zhCN.workspaces.options} icon={MoreVertical} onPress={() => setActionsTarget(workspace)} />}
                       </View>
-                      <View style={styles.workspaceCopy}>
-                        <Text style={styles.workspaceTitle} numberOfLines={1}>{workspace.title}</Text>
-                        <Text style={styles.workspacePath} numberOfLines={1} ellipsizeMode="tail">
-                          {workspaceParentPath(workspace.path)}
-                        </Text>
-                      </View>
-                      {collapsed
-                        ? <ChevronRight size={18} color={colors.subtle} />
-                        : <ChevronDown size={18} color={colors.subtle} />}
-                    </Pressable>
-                    <View style={styles.workspaceRowActions}>
-                      <IconButton
-                        dense
-                        label={favorited ? zhCN.workspaces.removeFavorite(workspace.title) : zhCN.workspaces.addFavorite(workspace.title)}
-                        icon={Star}
-                        tint={favorited ? colors.primary : colors.subtle}
-                        fill={favorited ? colors.primary : 'none'}
-                        onPress={() => toggleFavorite(workspace)}
-                      />
-                      <IconButton dense label={zhCN.workspaces.newSessionIn(workspace.title)} icon={CirclePlus} tint={colors.primary} onPress={() => void createInWorkspace(workspace.workspaceId)} />
-                      {workspace.backend !== 'codex' && <IconButton dense label={zhCN.workspaces.options} icon={MoreVertical} onPress={() => setActionsTarget(workspace)} />}
                     </View>
+                    {!collapsed && (workspaceSessions.length === 0
+                      ? <Pressable onPress={() => void createInWorkspace(workspace.workspaceId)} style={styles.noSessions}><Text style={styles.noSessionsText}>{zhCN.workspaces.noSessions}</Text></Pressable>
+                      : <>
+                          {visibleWorkspaceSessions.map(session => {
+                            return <SwipeableSessionRow
+                              key={session.sessionId}
+                              session={session}
+                              compact
+                              title={resolveSessionTitle(session)}
+                              meta={relativeTime(session.updatedAt)}
+                              open={openSessionId === session.sessionId}
+                              locked={busy !== undefined}
+                              busy={busy === `archive:${session.sessionId}`}
+                              opening={busy === `session:${session.sessionId}`}
+                              onOpenChange={open => setOpenSessionId(open ? session.sessionId : undefined)}
+                              onArchive={() => archiveSession(session.sessionId)}
+                              onPress={() => { setOpenSessionId(undefined); void open(session) }}
+                            />
+                          })}
+                          {!showAllSessions && workspaceSessions.length > visibleWorkspaceSessions.length && (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={zhCN.workspaces.loadAllSessions}
+                              onPress={() => loadAllSessions(workspaceKey)}
+                              style={({ pressed }) => [styles.loadAllSessions, pressed && styles.workspaceRowPressed]}
+                            >
+                              <Text style={styles.loadAllSessionsText}>{zhCN.workspaces.loadAllSessions}</Text>
+                              <ChevronDown size={17} color={colors.primary} />
+                            </Pressable>
+                          )}
+                        </>)}
                   </View>
-                  {!collapsed && (workspaceSessions.length === 0
-                    ? <Pressable onPress={() => void createInWorkspace(workspace.workspaceId)} style={styles.noSessions}><Text style={styles.noSessionsText}>{zhCN.workspaces.noSessions}</Text></Pressable>
-                    : <>
-                        {visibleWorkspaceSessions.map(session => {
-                          const opening = busy === `session:${session.sessionId}`
-                          return <Pressable
-                            key={session.sessionId}
-                            accessibilityRole="button"
-                            accessibilityState={{ busy: opening, disabled: busy !== undefined && !opening }}
-                            disabled={busy !== undefined}
-                            onPress={() => void open(session)}
-                            style={({ pressed }) => [styles.sessionRow, pressed && styles.workspaceRowPressed, busy !== undefined && !opening && styles.disabled]}
-                          >
-                            {opening
-                              ? <ActivityIndicator size="small" color={colors.primary} />
-                              : session.backend === 'codex'
-                                ? <Code2 size={17} color={colors.muted} />
-                                : <MessageSquareText size={17} color={colors.muted} />}
-                            <View style={styles.sessionCopy}>
-                              <Text style={styles.sessionTitle} numberOfLines={1}>{resolveSessionTitle(session)}</Text>
-                              <Text style={styles.sessionMeta}>{session.running ? zhCN.status.running : relativeTime(session.updatedAt)}</Text>
-                            </View>
-                            <ChevronRight size={17} color={colors.subtle} />
-                          </Pressable>
-                        })}
-                        {!showAllSessions && workspaceSessions.length > visibleWorkspaceSessions.length && (
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={zhCN.workspaces.loadAllSessions}
-                            onPress={() => loadAllSessions(workspaceKey)}
-                            style={({ pressed }) => [styles.loadAllSessions, pressed && styles.workspaceRowPressed]}
-                          >
-                            <Text style={styles.loadAllSessionsText}>{zhCN.workspaces.loadAllSessions}</Text>
-                            <ChevronDown size={17} color={colors.primary} />
-                          </Pressable>
-                        )}
-                      </>)}
-                </View>
-              )
-            })}</View>}
-      </Screen>
+                )
+              })}</View>}
+        </Screen>
+      </BlurHeaderFrame>
 
       <CreateWorkspaceModal
         visible={createOpen}
         codexAvailable={codexAvailable}
+        cursorAvailable={cursorAvailable}
+        antigravityAvailable={antigravityAvailable}
+        piAvailable={piAvailable}
+        opencodeAvailable={opencodeAvailable}
+        claudeAvailable={claudeAvailable}
         initialBackend={activeBackend}
-        busy={busy === 'create-workspace' || busy === 'create-codex-workspace'}
+        busy={busy === 'create-workspace' || busy === 'create-codex-workspace' || busy === 'create-cursor-workspace' || busy === 'create-antigravity-workspace' || busy === 'create-pi-workspace' || busy === 'create-opencode-workspace' || busy === 'create-claude-workspace'}
         onClose={() => setCreateOpen(false)}
         onCreate={workspaceCreate}
         onCreated={workspace => void createInWorkspace(workspace.workspaceId)}
@@ -470,9 +643,10 @@ function WorkspaceActionsModal({ target, canMoveUp, canMoveDown, busy, onClose, 
 }) {
   const { colors } = useTheme()
   const styles = useThemedStyles(createStyles)
+  const { sheetMaxHeight } = useResponsiveLayout()
   return (
-    <Modal visible={target !== undefined} transparent animationType="fade" onRequestClose={onClose}>
-      <WorkspaceModalSurface onClose={onClose} backdropStyle={styles.backdrop} sheetStyle={styles.sheet}>
+    <Modal visible={target !== undefined} transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
+      <WorkspaceModalSurface onClose={onClose} backdropStyle={styles.backdrop} sheetStyle={[styles.sheet, { maxHeight: sheetMaxHeight }]}>
           <View style={styles.sheetHeader}>
             <View style={styles.workspaceActionHeading}>
               <Text style={styles.sheetTitle}>{zhCN.workspaces.options}</Text>
@@ -480,15 +654,24 @@ function WorkspaceActionsModal({ target, canMoveUp, canMoveDown, busy, onClose, 
             </View>
             <IconButton label={zhCN.common.close} icon={X} onPress={onClose} />
           </View>
-          {target !== undefined && <Text style={styles.workspaceActionPath} numberOfLines={2}>{target.path}</Text>}
-          <View style={styles.workspaceActionButtons}>
-            <Button label={zhCN.workspaces.rename} icon={Pencil} variant="secondary" onPress={onRename} disabled={busy} />
-            <View style={styles.workspaceMoveActions}>
-              <View style={styles.workspaceMoveButton}><Button label={zhCN.workspaces.moveUp} icon={ArrowUp} variant="secondary" onPress={onMoveUp} disabled={busy || !canMoveUp} /></View>
-              <View style={styles.workspaceMoveButton}><Button label={zhCN.workspaces.moveDown} icon={ArrowDown} variant="secondary" onPress={onMoveDown} disabled={busy || !canMoveDown} /></View>
+          {/* Header stays put and the actions scroll inside the capped sheet, so
+              every action remains reachable in a short landscape window. */}
+          <ScrollView
+            style={styles.sheetScroll}
+            contentContainerStyle={styles.sheetScrollContent}
+            nestedScrollEnabled
+            showsVerticalScrollIndicator={false}
+          >
+            {target !== undefined && <Text style={styles.workspaceActionPath} numberOfLines={2}>{target.path}</Text>}
+            <View style={styles.workspaceActionButtons}>
+              <Button label={zhCN.workspaces.rename} icon={Pencil} variant="secondary" onPress={onRename} disabled={busy} />
+              <View style={styles.workspaceMoveActions}>
+                <View style={styles.workspaceMoveButton}><Button label={zhCN.workspaces.moveUp} icon={ArrowUp} variant="secondary" onPress={onMoveUp} disabled={busy || !canMoveUp} /></View>
+                <View style={styles.workspaceMoveButton}><Button label={zhCN.workspaces.moveDown} icon={ArrowDown} variant="secondary" onPress={onMoveDown} disabled={busy || !canMoveDown} /></View>
+              </View>
+              <Button label={zhCN.workspaces.delete} icon={Trash2} variant="danger" onPress={onDelete} disabled={busy} />
             </View>
-            <Button label={zhCN.workspaces.delete} icon={Trash2} variant="danger" onPress={onDelete} disabled={busy} />
-          </View>
+          </ScrollView>
       </WorkspaceModalSurface>
     </Modal>
   )
@@ -497,18 +680,9 @@ function WorkspaceActionsModal({ target, canMoveUp, canMoveDown, busy, onClose, 
 function resolveSessionTitle(session: RemoteSession): string {
   const resolvedTitle = resolveSessionDisplayTitle(session)
   if (resolvedTitle !== undefined) return resolvedTitle
-  if (session.blank && session.parentSessionId === undefined) return zhCN.sessions.untitled
-  return session.parentSessionId === undefined ? zhCN.sessions.untitled : zhCN.sessions.child
+  return isSubagentSession(session) ? zhCN.sessions.child : zhCN.sessions.untitled
 }
 
-function workspaceParentPath(path: string): string {
-  const normalized = path.replace(/[\\/]+$/, '')
-  const segments = normalized.split(/[\\/]+/).filter(Boolean)
-  const parentSegments = segments.slice(0, -1)
-  if (parentSegments.length === 0) return normalized.startsWith('/') ? '/' : path
-  const rootPrefix = normalized.startsWith('/') ? '/' : ''
-  return `${rootPrefix}${parentSegments.join('/')}`
-}
 
 function relativeTime(timestamp: number): string {
   const delta = Math.max(0, Date.now() - timestamp)
@@ -518,43 +692,76 @@ function relativeTime(timestamp: number): string {
   return new Date(timestamp).toLocaleDateString(zhCN.time.locale)
 }
 
-function initialWorkspaceBackend(workspaces: readonly WorkspaceView[], codexAvailable: boolean): 'harness' | 'codex' {
-  if (!codexAvailable) return 'harness'
-  const hasHarnessWorkspace = workspaces.some(workspace => workspace.backend !== 'codex')
+function matchesWorkspaceBackend(workspace: WorkspaceView, backend: 'harness' | 'codex' | 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude'): boolean {
+  if (backend === 'codex') return workspace.backend === 'codex'
+  if (backend === 'cursor') return workspace.backend === 'cursor'
+  if (backend === 'antigravity') return workspace.backend === 'antigravity'
+  if (backend === 'pi') return workspace.backend === 'pi'
+  if (backend === 'claude') return workspace.backend === 'claude'
+  if (backend === 'opencode') return workspace.backend === 'opencode'
+  return workspace.backend !== 'codex' && workspace.backend !== 'cursor' && workspace.backend !== 'antigravity' && workspace.backend !== 'pi' && workspace.backend !== 'opencode' && workspace.backend !== 'claude'
+}
+
+function initialWorkspaceBackend(
+  workspaces: readonly WorkspaceView[],
+  codexAvailable: boolean,
+  cursorAvailable: boolean,
+  antigravityAvailable: boolean,
+  piAvailable: boolean,
+  opencodeAvailable: boolean,
+  claudeAvailable: boolean,
+): 'harness' | 'codex' | 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' {
+  const hasHarnessWorkspace = workspaces.some(workspace => workspace.backend !== 'codex' && workspace.backend !== 'cursor' && workspace.backend !== 'antigravity' && workspace.backend !== 'pi' && workspace.backend !== 'opencode' && workspace.backend !== 'claude')
   const hasCodexWorkspace = workspaces.some(workspace => workspace.backend === 'codex')
-  return !hasHarnessWorkspace && hasCodexWorkspace ? 'codex' : 'harness'
+  const hasCursorWorkspace = workspaces.some(workspace => workspace.backend === 'cursor')
+  const hasAntigravityWorkspace = workspaces.some(workspace => workspace.backend === 'antigravity')
+  const hasOpencodeWorkspace = workspaces.some(workspace => workspace.backend === 'opencode')
+  if (!hasHarnessWorkspace && hasCodexWorkspace && codexAvailable) return 'codex'
+  if (!hasHarnessWorkspace && !hasCodexWorkspace && hasCursorWorkspace && cursorAvailable) return 'cursor'
+  if (!hasHarnessWorkspace && !hasCodexWorkspace && !hasCursorWorkspace && hasAntigravityWorkspace && antigravityAvailable) return 'antigravity'
+  if (!hasHarnessWorkspace && piAvailable && workspaces.some(workspace => workspace.backend === 'pi')) return 'pi'
+  if (!hasHarnessWorkspace && opencodeAvailable && workspaces.some(workspace => workspace.backend === 'opencode')) return 'opencode'
+  if (!hasHarnessWorkspace && claudeAvailable && workspaces.some(workspace => workspace.backend === 'claude')) return 'claude'
+  return 'harness'
 }
 
-/** Compact connection type for the workspace header: the transport name, not its description. */
-function workspaceConnectionStatus(phase: ConnectionPhase, mode: string | undefined): string {
-  if (phase === 'connecting' || phase === 'reconnecting') return zhCN.status.waiting
-  if (phase === 'offline') return zhCN.status.offline
-  if (phase !== 'connected') return zhCN.status.disconnected
-  if (mode === 'LAN') return zhCN.devices.connectionProbeDetails.lan
-  if (mode === 'P2P' || mode === 'WebRTC') return zhCN.devices.connectionProbeDetails.p2p
-  if (mode === 'TURN') return zhCN.devices.connectionProbeDetails.turn
-  if (mode === 'Relay') return zhCN.devices.connectionProbeDetails.relay
-  return zhCN.status.online
-}
-
-function CreateWorkspaceModal({ visible, codexAvailable, initialBackend, busy, onClose, onCreate, onCreated }: {
+function CreateWorkspaceModal({ visible, codexAvailable, cursorAvailable, antigravityAvailable, piAvailable, opencodeAvailable, claudeAvailable, initialBackend, busy, onClose, onCreate, onCreated }: {
   visible: boolean
   codexAvailable: boolean
-  initialBackend: 'harness' | 'codex'
+  cursorAvailable: boolean
+  antigravityAvailable: boolean
+  piAvailable: boolean
+  opencodeAvailable: boolean
+  claudeAvailable: boolean
+  initialBackend: 'harness' | 'codex' | 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude'
   busy: boolean
   onClose: () => void
-  onCreate: (path: string, backend: 'harness' | 'codex') => Promise<WorkspaceView | undefined>
+  onCreate: (path: string, backend: 'harness' | 'codex' | 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude') => Promise<WorkspaceView | undefined>
   onCreated: (workspace: WorkspaceView) => void
 }) {
-  const [backend, setBackend] = useState<'harness' | 'codex'>('harness')
+  const [backend, setBackend] = useState<'harness' | 'codex' | 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude'>('harness')
   const [path, setPath] = useState('')
   const [browseOpen, setBrowseOpen] = useState(false)
   const { colors } = useTheme()
   const styles = useThemedStyles(createStyles)
+  const { sheetMaxHeight } = useResponsiveLayout()
+  // A capped landscape sheet can be scrolled; reopening starts at the header.
+  const sheetScrollRef = useRef<ScrollView>(null)
 
   useEffect(() => {
-    if (visible) setBackend(codexAvailable ? initialBackend : 'harness')
-  }, [codexAvailable, initialBackend, visible])
+    if (visible) sheetScrollRef.current?.scrollTo({ y: 0, animated: false })
+  }, [visible])
+
+  useEffect(() => {
+    if (!visible) return
+    if (initialBackend === 'codex' && codexAvailable) setBackend('codex')
+    else if (initialBackend === 'cursor' && cursorAvailable) setBackend('cursor')
+    else if (initialBackend === 'pi' && piAvailable) setBackend('pi')
+    else if (initialBackend === 'antigravity' && antigravityAvailable) setBackend('antigravity')
+    else if (initialBackend === 'opencode' && opencodeAvailable) setBackend('opencode')
+    else if (initialBackend === 'claude' && claudeAvailable) setBackend('claude')
+    else setBackend('harness')
+  }, [codexAvailable, cursorAvailable, antigravityAvailable, piAvailable, opencodeAvailable, claudeAvailable, initialBackend, visible])
 
   const create = async () => {
     const trimmed = path.trim()
@@ -574,65 +781,173 @@ function CreateWorkspaceModal({ visible, codexAvailable, initialBackend, busy, o
 
   return (
     <>
-      <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-        <WorkspaceModalSurface onClose={onClose} backdropStyle={styles.backdrop} sheetStyle={styles.sheet}>
+      <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
+        <WorkspaceModalSurface onClose={onClose} backdropStyle={styles.backdrop} sheetStyle={[styles.sheet, { maxHeight: sheetMaxHeight }]}>
             <View style={styles.sheetHeader}>
               <Text style={styles.sheetTitle}>{zhCN.workspaces.create}</Text>
               <IconButton label={zhCN.common.close} icon={X} onPress={onClose} />
             </View>
-            <Text style={styles.fieldLabel}>{zhCN.workspaces.type}</Text>
-            <View style={styles.backendOptions}>
-              <Pressable
-                accessibilityRole="radio"
-                accessibilityState={{ selected: backend === 'harness', disabled: busy }}
-                disabled={busy}
-                onPress={() => setBackend('harness')}
-                style={({ pressed }) => [
-                  styles.backendOption,
-                  backend === 'harness' && styles.backendOptionSelected,
-                  pressed && !busy && styles.workspaceRowPressed,
-                  busy && styles.disabled,
-                ]}
-              >
-                <View style={[styles.radioIndicator, backend === 'harness' && styles.radioIndicatorSelected]}>
-                  {backend === 'harness' && <View style={styles.radioIndicatorDot} />}
-                </View>
-                <Text style={[styles.backendOptionText, backend === 'harness' && styles.backendOptionTextSelected]}>{zhCN.workspaces.dsh}</Text>
-              </Pressable>
-              {codexAvailable && <Pressable
-                accessibilityRole="radio"
-                accessibilityState={{ selected: backend === 'codex', disabled: busy }}
-                disabled={busy}
-                onPress={() => setBackend('codex')}
-                style={({ pressed }) => [
-                  styles.backendOption,
-                  backend === 'codex' && styles.backendOptionSelected,
-                  pressed && !busy && styles.workspaceRowPressed,
-                  busy && styles.disabled,
-                ]}
-              >
-                <View style={[styles.radioIndicator, backend === 'codex' && styles.radioIndicatorSelected]}>
-                  {backend === 'codex' && <View style={styles.radioIndicatorDot} />}
-                </View>
-                <Text style={[styles.backendOptionText, backend === 'codex' && styles.backendOptionTextSelected]}>{zhCN.workspaces.codex}</Text>
-              </Pressable>}
-            </View>
-            <Text style={styles.fieldLabel}>{zhCN.workspaces.deviceDirectory}</Text>
-            <View style={styles.pathRow}>
-              <TextInput
-                style={styles.pathInput}
-                value={path}
-                onChangeText={setPath}
-                placeholder="/home/user/project"
-                placeholderTextColor={colors.muted}
-                autoCapitalize="none"
-                autoCorrect={false}
-                editable={!busy}
-              />
-              <Button label={zhCN.workspaces.browse} variant="secondary" onPress={openBrowser} disabled={busy} />
-            </View>
-            <Text style={styles.fieldHint}>{backend === 'codex' ? zhCN.workspaces.codexDirectoryHint : zhCN.workspaces.directoryHint}</Text>
-            <Button label={zhCN.workspaces.create} onPress={() => void create()} loading={busy} disabled={path.trim().length === 0} />
+            {/* Header stays pinned; the fields and the Create action scroll
+                inside the capped sheet so a short landscape window (or the
+                IME) cannot push the action off screen. */}
+            <ScrollView
+              ref={sheetScrollRef}
+              style={styles.sheetScroll}
+              contentContainerStyle={styles.sheetScrollContent}
+              keyboardShouldPersistTaps="handled"
+              nestedScrollEnabled
+              showsVerticalScrollIndicator={false}
+            >
+              <Text style={styles.fieldLabel}>{zhCN.workspaces.type}</Text>
+              <View style={styles.backendOptions}>
+                <Pressable
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: backend === 'harness', disabled: busy }}
+                  disabled={busy}
+                  onPress={() => setBackend('harness')}
+                  style={({ pressed }) => [
+                    styles.backendOption,
+                    backend === 'harness' && styles.backendOptionSelected,
+                    pressed && !busy && styles.workspaceRowPressed,
+                    busy && styles.disabled,
+                  ]}
+                >
+                  <View style={[styles.radioIndicator, backend === 'harness' && styles.radioIndicatorSelected]}>
+                    {backend === 'harness' && <View style={styles.radioIndicatorDot} />}
+                  </View>
+                  <Text style={[styles.backendOptionText, backend === 'harness' && styles.backendOptionTextSelected]}>{zhCN.workspaces.dsh}</Text>
+                </Pressable>
+                {codexAvailable && <Pressable
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: backend === 'codex', disabled: busy }}
+                  disabled={busy}
+                  onPress={() => setBackend('codex')}
+                  style={({ pressed }) => [
+                    styles.backendOption,
+                    backend === 'codex' && styles.backendOptionSelected,
+                    pressed && !busy && styles.workspaceRowPressed,
+                    busy && styles.disabled,
+                  ]}
+                >
+                  <View style={[styles.radioIndicator, backend === 'codex' && styles.radioIndicatorSelected]}>
+                    {backend === 'codex' && <View style={styles.radioIndicatorDot} />}
+                  </View>
+                  <Text style={[styles.backendOptionText, backend === 'codex' && styles.backendOptionTextSelected]}>{zhCN.workspaces.codex}</Text>
+                </Pressable>}
+                {cursorAvailable && <Pressable
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: backend === 'cursor', disabled: busy }}
+                  disabled={busy}
+                  onPress={() => setBackend('cursor')}
+                  style={({ pressed }) => [
+                    styles.backendOption,
+                    backend === 'cursor' && styles.backendOptionSelected,
+                    pressed && !busy && styles.workspaceRowPressed,
+                    busy && styles.disabled,
+                  ]}
+                >
+                  <View style={[styles.radioIndicator, backend === 'cursor' && styles.radioIndicatorSelected]}>
+                    {backend === 'cursor' && <View style={styles.radioIndicatorDot} />}
+                  </View>
+                  <Text style={[styles.backendOptionText, backend === 'cursor' && styles.backendOptionTextSelected]}>{zhCN.workspaces.cursor}</Text>
+                </Pressable>}
+                {antigravityAvailable && <Pressable
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: backend === 'antigravity', disabled: busy }}
+                  disabled={busy}
+                  onPress={() => setBackend('antigravity')}
+                  style={({ pressed }) => [
+                    styles.backendOption,
+                    backend === 'antigravity' && styles.backendOptionSelected,
+                    pressed && !busy && styles.workspaceRowPressed,
+                    busy && styles.disabled,
+                  ]}
+                >
+                  <View style={[styles.radioIndicator, backend === 'antigravity' && styles.radioIndicatorSelected]}>
+                    {backend === 'antigravity' && <View style={styles.radioIndicatorDot} />}
+                  </View>
+                  <Text style={[styles.backendOptionText, backend === 'antigravity' && styles.backendOptionTextSelected]}>{zhCN.workspaces.antigravity}</Text>
+                </Pressable>}
+                {piAvailable && <Pressable
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: backend === 'pi', disabled: busy }}
+                  disabled={busy}
+                  onPress={() => setBackend('pi')}
+                  style={({ pressed }) => [
+                    styles.backendOption,
+                    backend === 'pi' && styles.backendOptionSelected,
+                    pressed && !busy && styles.workspaceRowPressed,
+                    busy && styles.disabled,
+                  ]}
+                >
+                  <View style={[styles.radioIndicator, backend === 'pi' && styles.radioIndicatorSelected]}>
+                    {backend === 'pi' && <View style={styles.radioIndicatorDot} />}
+                  </View>
+                  <Text style={[styles.backendOptionText, backend === 'pi' && styles.backendOptionTextSelected]}>{zhCN.workspaces.pi}</Text>
+                </Pressable>}
+                {opencodeAvailable && <Pressable
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: backend === 'opencode', disabled: busy }}
+                  disabled={busy}
+                  onPress={() => setBackend('opencode')}
+                  style={({ pressed }) => [
+                    styles.backendOption,
+                    backend === 'opencode' && styles.backendOptionSelected,
+                    pressed && !busy && styles.workspaceRowPressed,
+                    busy && styles.disabled,
+                  ]}
+                >
+                  <View style={[styles.radioIndicator, backend === 'opencode' && styles.radioIndicatorSelected]}>
+                    {backend === 'opencode' && <View style={styles.radioIndicatorDot} />}
+                  </View>
+                  <Text style={[styles.backendOptionText, backend === 'opencode' && styles.backendOptionTextSelected]}>{zhCN.workspaces.opencode}</Text>
+                </Pressable>}
+                {claudeAvailable && <Pressable
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: backend === 'claude', disabled: busy }}
+                  disabled={busy}
+                  onPress={() => setBackend('claude')}
+                  style={({ pressed }) => [
+                    styles.backendOption,
+                    backend === 'claude' && styles.backendOptionSelected,
+                    pressed && !busy && styles.workspaceRowPressed,
+                    busy && styles.disabled,
+                  ]}
+                >
+                  <View style={[styles.radioIndicator, backend === 'claude' && styles.radioIndicatorSelected]}>
+                    {backend === 'claude' && <View style={styles.radioIndicatorDot} />}
+                  </View>
+                  <Text style={[styles.backendOptionText, backend === 'claude' && styles.backendOptionTextSelected]}>{zhCN.workspaces.claude}</Text>
+                </Pressable>}
+              </View>
+              <Text style={styles.fieldLabel}>{zhCN.workspaces.deviceDirectory}</Text>
+              <View style={styles.pathRow}>
+                <TextInput
+                  style={styles.pathInput}
+                  value={path}
+                  onChangeText={setPath}
+                  placeholder="/home/user/project"
+                  placeholderTextColor={colors.muted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  editable={!busy}
+                />
+                <Button label={zhCN.workspaces.browse} variant="secondary" onPress={openBrowser} disabled={busy} />
+              </View>
+              <Text style={styles.fieldHint}>{
+                backend === 'codex'
+                  ? zhCN.workspaces.codexDirectoryHint
+                  : backend === 'cursor'
+                    ? zhCN.workspaces.cursorDirectoryHint
+                    : backend === 'pi' ? zhCN.workspaces.piDirectoryHint
+                     : backend === 'antigravity'
+                      ? zhCN.workspaces.antigravityDirectoryHint
+                      : backend === 'opencode'
+                        ? zhCN.workspaces.opencodeDirectoryHint
+                        : zhCN.workspaces.directoryHint
+              }</Text>
+              <Button label={zhCN.workspaces.create} onPress={() => void create()} loading={busy} disabled={path.trim().length === 0} />
+            </ScrollView>
         </WorkspaceModalSurface>
       </Modal>
       <DirectoryBrowserModal
@@ -653,6 +968,7 @@ function RenameWorkspaceModal({ target, busy, onClose, onRename }: {
   const [title, setTitle] = useState('')
   const { colors } = useTheme()
   const styles = useThemedStyles(createStyles)
+  const { sheetMaxHeight } = useResponsiveLayout()
 
   useEffect(() => {
     if (target !== undefined) setTitle(target.title)
@@ -665,22 +981,32 @@ function RenameWorkspaceModal({ target, busy, onClose, onRename }: {
   }
 
   return (
-    <Modal visible={target !== undefined} transparent animationType="fade" onRequestClose={onClose}>
-      <WorkspaceModalSurface onClose={onClose} backdropStyle={styles.backdrop} sheetStyle={styles.sheet}>
+    <Modal visible={target !== undefined} transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
+      <WorkspaceModalSurface onClose={onClose} backdropStyle={styles.backdrop} sheetStyle={[styles.sheet, { maxHeight: sheetMaxHeight }]}>
           <View style={styles.sheetHeader}>
             <Text style={styles.sheetTitle}>{zhCN.workspaces.renameTitle}</Text>
             <IconButton label={zhCN.common.close} icon={X} onPress={onClose} />
           </View>
-          <TextInput
-            style={styles.titleInput}
-            value={title}
-            onChangeText={setTitle}
-            placeholder={zhCN.workspaces.namePlaceholder}
-            placeholderTextColor={colors.muted}
-            autoFocus
-            editable={!busy}
-          />
-          <Button label={zhCN.workspaces.saveName} onPress={() => void rename()} loading={busy} disabled={title.trim().length === 0} />
+          {/* The input autofocuses, so the IME can shrink a landscape window
+              below the sheet content; scroll it instead of clipping. */}
+          <ScrollView
+            style={styles.sheetScroll}
+            contentContainerStyle={styles.sheetScrollContent}
+            keyboardShouldPersistTaps="handled"
+            nestedScrollEnabled
+            showsVerticalScrollIndicator={false}
+          >
+            <TextInput
+              style={styles.titleInput}
+              value={title}
+              onChangeText={setTitle}
+              placeholder={zhCN.workspaces.namePlaceholder}
+              placeholderTextColor={colors.muted}
+              autoFocus
+              editable={!busy}
+            />
+            <Button label={zhCN.workspaces.saveName} onPress={() => void rename()} loading={busy} disabled={title.trim().length === 0} />
+          </ScrollView>
       </WorkspaceModalSurface>
     </Modal>
   )
@@ -698,6 +1024,8 @@ function DirectoryBrowserModal({ visible, onClose, onChoose }: {
   const [error, setError] = useState<string | undefined>(undefined)
   const { colors } = useTheme()
   const styles = useThemedStyles(createStyles)
+  const { height: windowHeight, landscape, compactHeight } = useResponsiveLayout()
+  const browserSheetHeight = Math.round(windowHeight * (landscape || compactHeight ? DIRECTORY_SHEET_COMPACT_RATIO : DIRECTORY_SHEET_RATIO))
 
   useEffect(() => {
     if (!visible) return
@@ -724,8 +1052,8 @@ function DirectoryBrowserModal({ visible, onClose, onChoose }: {
   const entries = listing === undefined ? [] : listing.entries.filter(entry => showHidden || !entry.hidden)
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <WorkspaceModalSurface onClose={onClose} backdropStyle={styles.backdrop} sheetStyle={styles.browserSheet}>
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
+      <WorkspaceModalSurface onClose={onClose} backdropStyle={styles.backdrop} sheetStyle={[styles.browserSheet, { height: browserSheetHeight }]}>
           <View style={styles.sheetHeader}>
             <Text style={styles.sheetTitle}>{zhCN.workspaces.chooseFolder}</Text>
             <IconButton label={zhCN.common.close} icon={X} onPress={onClose} />
@@ -807,7 +1135,6 @@ function WorkspaceModalSurface({ onClose, backdropStyle, sheetStyle, children }:
 function createStyles(colors: ThemeColors) {
   return StyleSheet.create({
   flex: { flex: 1, backgroundColor: colors.background },
-  topBarActions: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
   contentTop: { marginTop: spacing.md },
   backendTabs: { flexDirection: 'row', padding: spacing.xxs, borderRadius: radius.md, backgroundColor: colors.surfaceStrong, marginBottom: spacing.md },
   backendTab: { flex: 1, minHeight: 48, alignItems: 'center', justifyContent: 'center', borderRadius: radius.sm, paddingHorizontal: spacing.xs },
@@ -818,7 +1145,7 @@ function createStyles(colors: ThemeColors) {
   searchInput: { flex: 1, ...type.body, color: colors.ink, paddingVertical: spacing.sm },
   clearSearch: { width: 32, height: 32, alignItems: 'center', justifyContent: 'center', borderRadius: radius.pill },
   workspaceRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.xxs, paddingVertical: spacing.md, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.separator },
-  workspaceRowActions: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
+  workspaceRowActions: { flexDirection: 'row', alignItems: 'center' },
   workspaceToggle: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
   workspaceRowPressed: { opacity: 0.7 },
   disabled: { opacity: 0.55 },
@@ -827,20 +1154,30 @@ function createStyles(colors: ThemeColors) {
   workspaceTitle: { ...type.bodyStrong, color: colors.ink },
   workspacePath: { ...type.caption, color: colors.muted, fontFamily: 'monospace', writingDirection: 'ltr' },
   workspaceMeta: { ...type.caption, color: colors.muted },
-  workspaceGroup: { marginBottom: spacing.lg, backgroundColor: colors.surface, borderRadius: radius.lg, paddingHorizontal: spacing.sm },
-  workspaceGroupFocused: { borderWidth: 1, borderColor: colors.primary },
-  sessionRow: { minHeight: 58, marginLeft: 50, paddingVertical: spacing.sm, paddingRight: spacing.xs, flexDirection: 'row', alignItems: 'center', gap: spacing.sm, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.separator },
-  sessionCopy: { flex: 1 },
-  sessionTitle: { ...type.smallStrong, color: colors.ink },
-  sessionMeta: { ...type.caption, color: colors.muted, marginTop: 2 },
-  noSessions: { minHeight: 48, marginLeft: 50, justifyContent: 'center', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.separator },
+  workspaceGroup: {
+    marginBottom: spacing.lg,
+    backgroundColor: colors.surface,
+    borderRadius: radius.lg,
+    overflow: 'hidden',
+    paddingHorizontal: spacing.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.separator,
+  },
+  workspaceGroupFocused: { borderColor: colors.primary },
+  noSessions: { minHeight: 48, paddingHorizontal: spacing.sm, justifyContent: 'center', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.separator },
   noSessionsText: { ...type.small, color: colors.primary },
-  loadAllSessions: { minHeight: 48, marginLeft: 50, paddingVertical: spacing.sm, paddingRight: spacing.xs, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: spacing.xs, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.separator },
+  loadAllSessions: { minHeight: 48, paddingVertical: spacing.sm, paddingHorizontal: spacing.sm, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: spacing.xs, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.separator },
   loadAllSessionsText: { ...type.smallStrong, color: colors.primary },
   primaryArea: { marginTop: spacing.xxl },
   backdrop: { flex: 1, backgroundColor: colors.modalBackdrop, justifyContent: 'flex-end' },
   sheet: { backgroundColor: colors.background, borderTopLeftRadius: radius.lg, borderTopRightRadius: radius.lg, padding: spacing.lg, paddingBottom: spacing.xxl, gap: spacing.md },
-  browserSheet: { height: '75%', backgroundColor: colors.background, borderTopLeftRadius: radius.lg, borderTopRightRadius: radius.lg, padding: spacing.lg, paddingBottom: spacing.lg },
+  // The sheet is capped by the live window height; the body scrolls inside it
+  // so fixed header/footer rows stay reachable on short landscape windows.
+  // flexGrow 0 keeps the body content-sized in portrait and only shrinks when
+  // the capped sheet cannot fit it.
+  sheetScroll: { flexGrow: 0, flexShrink: 1 },
+  sheetScrollContent: { gap: spacing.md },
+  browserSheet: { backgroundColor: colors.background, borderTopLeftRadius: radius.lg, borderTopRightRadius: radius.lg, padding: spacing.lg, paddingBottom: spacing.lg },
   sheetHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   sheetTitle: { ...type.heading, color: colors.ink },
   workspaceActionHeading: { flex: 1, minWidth: 0 },

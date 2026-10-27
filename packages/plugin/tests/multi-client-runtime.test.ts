@@ -1,7 +1,7 @@
+import { runScenarios, scenarioName } from '../../../scripts/test-scenarios.mjs'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
-import { RpcId, type ApiProxy } from '@deepseek-ai/dsh-host-apiproxy/api'
 import { createRpcRequest, type LoopbackRead, type LoopbackWsRead, type RemoteMessage, type RpcErrorPayload, type RpcResponsePayload } from '@dsh-remote/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import { WebSocketServer } from 'ws'
@@ -9,50 +9,226 @@ import type { ResolvedConfig } from '../src/config.js'
 import type { HostIdentity, IdentityStore } from '../src/identity-store.js'
 import type { SafeLogger } from '../src/logging.js'
 import { HostPluginRuntime } from '../src/service.js'
+import { HostServerConnection } from '../src/server-connection.js'
+import { CodexRemoteDomain } from '../src/codex/domain.js'
+import { CodexAppServerError, type CodexAppServerLike } from '../src/codex/app-server.js'
 import type { AuthenticatedPeerChannel } from '../src/types.js'
 import type { LocalTypertGateway } from '../src/typert-gateway-contract.js'
 
 describe('HostPluginRuntime multi-Client routing', () => {
-  it.each(['0.1.5-rc.1', '0.2.0-rc.1'])('advertises ApiProxy alongside Session V3 on %s', async version => {
-    const runtime = new HostPluginRuntime(
-      config(),
-      identities(),
-      apiProxy({}),
-      logger(),
-      localGateway(),
-    )
-    await runtime.start()
-    ;(runtime as unknown as { harnessVersion: string }).harnessVersion = version
+  it('does not start inbound Host authorization when control is disabled at startup', async () => {
+    const start = vi.spyOn(HostServerConnection.prototype, 'start').mockImplementation(() => undefined)
+    try {
+      await runScenarios([false, true].map(enabled => ({ name: 'hostControl=' + enabled, run: async () => {
+        start.mockClear()
+        const runtime = new HostPluginRuntime({ ...config(), serverUrl: 'https://server.example', hostControl: { enabled } }, Object.assign(identities(), { directory: '/fixture/host-identity' }), logger())
+        try {
+          await runtime.start()
+          expect(start).toHaveBeenCalledTimes(enabled ? 1 : 0)
+          if (!enabled) expect(runtime.hostStatus()).toMatchObject({ online: false, authorized: false, accountRequired: false })
+        } finally { await runtime.close() }
+      } })))
+    } finally { start.mockRestore() }
+  })
 
-    expect(runtime.diagnostics()).toMatchObject({
-      capabilities: expect.arrayContaining([
-        'harness.remote.v3',
-        'harness.remote.transfer.v1',
-        'harness.api.v1',
-        'harness.api.transfer.v1',
-      ]),
-    })
-    await runtime.close()
+  it('advertises CodeX readiness over the authenticated channel', async () => {
+    const rows = [
+      'ready',
+      'disabled',
+      'protocol-failure',
+      'permission-denied',
+      'signed-out',
+      'account-failure',
+      'not-ready',
+    ] as const
+    await runScenarios(
+      rows.map((row, index) => {
+        const scenario = row
+        return {
+          name: scenarioName(
+            'advertises CodeX workspace types over the authenticated channel only when %s',
+            row,
+            index,
+          ),
+          run: async () => {
+            const settings = { ...config(), codex: { enabled: scenario !== 'disabled', binary: '/test/codex' } }
+            const runtime = new HostPluginRuntime(settings, identities(), logger())
+            let ready = false
+            const app: CodexAppServerLike = {
+              start: vi.fn(async () => {
+                if (scenario === 'protocol-failure' || scenario === 'permission-denied') {
+                  throw new CodexAppServerError('CODEX_START_FAILED', scenario)
+                }
+                ready = scenario !== 'not-ready'
+              }),
+              isReady: () => ready,
+              call: vi.fn(async (method) => {
+                if (method !== 'account/read')
+                  throw new Error('Capability discovery must not query projects or sessions.')
+                if (scenario === 'account-failure')
+                  throw new CodexAppServerError('CODEX_REQUEST_TIMEOUT', 'account unavailable')
+                return {
+                  requiresOpenaiAuth: true,
+                  account: scenario === 'signed-out' ? null : { type: 'chatgpt' },
+                  projectPath: '/private/workspace',
+                  prompt: 'private prompt',
+                  fileContent: 'private source',
+                  toolOutput: 'private output',
+                }
+              }),
+              respond: vi.fn(async () => undefined),
+              respondError: vi.fn(async () => undefined),
+              onInbound: () => () => undefined,
+              onUnavailable: () => () => undefined,
+              close: vi.fn(async () => {
+                ready = false
+              }),
+            }
+            const factory = vi.fn(() => app)
+            // Exercise the real domain startup/auth state machine with a controlled upstream.
+            ;(runtime as unknown as { codex: CodexRemoteDomain }).codex = new CodexRemoteDomain(
+              settings.codex,
+              logger(),
+              factory,
+            )
+            const channel = fakeChannel('workspace-types', 'client-phone')
+            const describe = async () => {
+              const request = createRpcRequest('harness.transport.describe', {})
+              channel.push(request)
+              let response: RemoteMessage | undefined
+              await vi.waitFor(() => {
+                response = channel
+                  .sent()
+                  .find(
+                    (message) =>
+                      message.type === 'rpc.response' &&
+                      (message.payload as RpcResponsePayload).requestId === request.id,
+                  )
+                expect(response).toBeDefined()
+              })
+              return (response!.payload as RpcResponsePayload).result as {
+                capabilities: string[]
+                workspaceTypes: unknown[]
+              }
+            }
+            try {
+              await runtime.start()
+              await runtime.acceptAuthenticatedPeer(channel)
+              const result = await describe()
+              expect(result.capabilities).toEqual(
+                scenario === 'ready'
+                  ? [
+                      'workspace.upload.v1',
+                                  'codex.appserver.v1',
+                      'codex.appserver.transfer.v1',
+                      'remote.history.compact.v1',
+                    ]
+                  : ['workspace.upload.v1', 'remote.history.compact.v1'],
+              )
+              expect(result.workspaceTypes).toEqual(
+                scenario === 'ready'
+                  ? [{ id: 'codex', name: 'CodeX', capability: 'codex.appserver.v1', available: true }]
+                  : [],
+              )
+              expect(JSON.stringify(result)).not.toMatch(/private|projectPath|prompt|fileContent|toolOutput/)
+              if (scenario === 'disabled') expect(factory).not.toHaveBeenCalled()
+              if (scenario === 'ready') {
+                expect(app.call).toHaveBeenCalledWith('account/read', { refreshToken: false }, 15_000)
+                // The advertisement must reflect a lost upstream immediately, without cached readiness.
+                ready = false
+                const disconnected = await describe()
+                expect(disconnected.workspaceTypes).toEqual([])
+                expect(disconnected.capabilities).not.toContain('codex.appserver.v1')
+                expect(disconnected.capabilities).not.toContain('codex.appserver.transfer.v1')
+              }
+            } finally {
+              await runtime.close()
+            }
+          },
+        }
+      }),
+    )
+  })
+
+  it('starts the Harness Host without waiting for ACP and advertises enabled backend support during warmup', async () => {
+    const settings = { ...config(), serverUrl: 'https://example.invalid', acp: { enabled: true, backends: [
+      { id: 'antigravity', enabled: true, command: 'agy', args: [] },
+      { id: 'cursor', enabled: false, command: 'agent', args: ['acp'] },
+    ] } }
+    const runtime = new HostPluginRuntime(settings, { ...identities(), directory: '/tmp/dsh-remote-startup-test' } as IdentityStore, logger(), localGateway())
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    const start = vi.fn()
+    const stop = vi.fn(async () => undefined)
+    const internal = runtime as unknown as {
+      acp: { start(): Promise<void> }
+      readHarnessVersion(): Promise<string>
+      createServerConnection(): unknown
+    }
+    vi.spyOn(internal.acp, 'start').mockReturnValue(pending)
+    vi.spyOn(internal, 'readHarnessVersion').mockResolvedValue('0.2.0-rc.1')
+    vi.spyOn(internal, 'createServerConnection').mockReturnValue({ start, stop, isOnline: () => true, lastError: () => undefined })
+    try {
+      await runtime.start()
+      expect(start).toHaveBeenCalledTimes(1)
+      const capabilities = runtime.diagnostics().capabilities
+      expect(capabilities).toContain('harness.remote.v3')
+      expect(capabilities).toContain('agent.acp.antigravity.v1')
+      expect(capabilities).not.toContain('agent.acp.cursor.v1')
+      expect(runtime.diagnostics().workspaceTypes).toEqual([{
+        id: 'antigravity', name: 'Antigravity', capability: 'agent.acp.antigravity.v1', available: false,
+      }])
+    } finally {
+      await runtime.close()
+      release()
+      await pending
+    }
+    expect(stop).toHaveBeenCalledTimes(1)
+  })
+
+  it('advertises ApiProxy alongside compatible Session V3 versions', async () => {
+    const rows = ['0.1.5-rc.1', '0.2.0-rc.1'] as const
+    await runScenarios(
+      rows.map((row, index) => {
+        const version = row
+        return {
+          name: scenarioName('advertises ApiProxy alongside Session V3 on %s', row, index),
+          run: async () => {
+            const runtime = new HostPluginRuntime(
+              config(),
+              identities(),
+              logger(),
+              localGateway(),
+            )
+            await runtime.start()
+            ;(runtime as unknown as { harnessVersion: string }).harnessVersion = version
+
+            expect(runtime.diagnostics()).toMatchObject({
+              capabilities: expect.arrayContaining([
+                'harness.remote.v3',
+                'harness.remote.transfer.v1',
+              ]),
+            })
+            await runtime.close()
+          },
+        }
+      }),
+    )
   })
 
   it('allows identical stream ids on different Client connections without crossing frames', async () => {
     const streamSignals: AbortSignal[] = []
-    const mux: ApiProxy['events']['mux'] = async function* (request, signal) {
+    const gateway = localGateway()
+    gateway.open = async (_endpoint, payload, signal) => (async function* () {
       streamSignals.push(signal)
-      yield {
-        rpcId: RpcId(`frame-for-${String(request.rpcId)}`),
-        payload: { type: 'session/subscribed', sessionId: 'session-1' as never, lastSeq: 0 },
-      }
+      yield { marker: (payload as { args: { sessionId: string } }).args.sessionId }
       await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
-    }
-    const api = apiProxy({
-      mux,
-    })
+    })()
     const runtime = new HostPluginRuntime(
       config(),
       identities(),
-      api,
       logger(),
+      gateway,
     )
     await runtime.start()
 
@@ -68,8 +244,8 @@ describe('HostPluginRuntime multi-Client routing', () => {
       expect(streamSignals).toHaveLength(2)
       expect(phone.sent()).toContainEqual(expect.objectContaining({ type: 'rpc.response' }))
       expect(desktop.sent()).toContainEqual(expect.objectContaining({ type: 'rpc.response' }))
-      expect(streamFrameRpcIds(phone.sent())).toEqual(['frame-for-phone-open'])
-      expect(streamFrameRpcIds(desktop.sent())).toEqual(['frame-for-desktop-open'])
+      expect(streamFrameRpcIds(phone.sent())).toEqual(['phone-open'])
+      expect(streamFrameRpcIds(desktop.sent())).toEqual(['desktop-open'])
     })
     expect(runtime.diagnostics()).toMatchObject({
       online: true,
@@ -97,7 +273,7 @@ describe('HostPluginRuntime multi-Client routing', () => {
     const port = (server.address() as { port: number }).port
     const settings = config()
     settings.loopback.ports = [port]
-    const runtime = new HostPluginRuntime(settings, identities(), apiProxy({}), logger())
+    const runtime = new HostPluginRuntime(settings, identities(), logger())
     try {
       await runtime.start()
       const phone = fakeChannel('connection-phone', 'client-phone')
@@ -137,7 +313,7 @@ describe('HostPluginRuntime multi-Client routing', () => {
     const port = (server.address() as { port: number }).port
     const settings = config()
     settings.loopback.ports = [port]
-    const runtime = new HostPluginRuntime(settings, identities(), apiProxy({}), logger())
+    const runtime = new HostPluginRuntime(settings, identities(), logger())
     try {
       await runtime.start()
       const phone = fakeChannel('connection-phone', 'client-phone')
@@ -170,7 +346,7 @@ describe('HostPluginRuntime multi-Client routing', () => {
   it('applies changed preview ports to current and reconnected Clients', async () => {
     const settings = config()
     settings.loopback.ports = [5173]
-    const runtime = new HostPluginRuntime(settings, identities(), apiProxy({}), logger())
+    const runtime = new HostPluginRuntime(settings, identities(), logger())
     try {
       await runtime.start()
       const phone = fakeChannel('connection-phone', 'client-phone')
@@ -198,7 +374,7 @@ describe('HostPluginRuntime multi-Client routing', () => {
   it('revokes preview ports for every connected Client while retaining allowed sockets', async () => {
     const servers = [createServer(), createServer()]
     const upstreams = servers.map(server => new WebSocketServer({ server }))
-    const runtime = new HostPluginRuntime(config(), identities(), apiProxy({}), logger())
+    const runtime = new HostPluginRuntime(config(), identities(), logger())
     try {
       const ports = await Promise.all(servers.map(async server => {
         await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -263,21 +439,20 @@ async function peerRpc<T = unknown>(channel: ReturnType<typeof fakeChannel>, par
 }
 
 function streamRequest(rpcId: string): RemoteMessage {
-  return createRpcRequest('harness.api.stream.open', {
+  return createRpcRequest('harness.remote.stream.open', {
     streamId: 'same-client-stream-id',
-    stream: 'mux',
-    rpcId,
-    payload: {},
+    endpoint: 'session/follow',
+    payload: { args: { sessionId: rpcId } },
   })
 }
 
 function streamFrameRpcIds(messages: RemoteMessage[]): unknown[] {
   return messages
     .filter(message => message.type === 'event'
-      && (message.payload as { event?: string }).event === 'harness.api.frame')
+      && (message.payload as { event?: string }).event === 'harness.remote.frame')
     .map(message => (
-      message.payload as { data: { frame: { rpcId: unknown } } }
-    ).data.frame.rpcId)
+      message.payload as { data: { value: { marker: unknown } } }
+    ).data.value.marker)
 }
 
 function identities(): IdentityStore {
@@ -299,28 +474,6 @@ function identities(): IdentityStore {
     listTrustedPeers: vi.fn(() => [...peers.values()]),
     trustedPeer: vi.fn((deviceId: string) => peers.get(deviceId)),
   } as unknown as IdentityStore
-}
-
-function apiProxy(events: Partial<ApiProxy['events']>): ApiProxy {
-  const empty = {}
-  return {
-    sessions: empty,
-    subagents: empty,
-    host: empty,
-    workspace: empty,
-    skills: empty,
-    agentPresets: empty,
-    goals: empty,
-    settings: empty,
-    credentials: empty,
-    llm: empty,
-    events: {
-      mux: events.mux ?? (async function* () { return }),
-      host: events.host ?? (async function* () { return }),
-    },
-    downloads: empty,
-    respond: async () => ({ accepted: true }),
-  } as unknown as ApiProxy
 }
 
 function localGateway(): LocalTypertGateway {
@@ -363,8 +516,11 @@ function config(): ResolvedConfig {
     deviceName: 'Host',
     forceRelay: true,
     logLevel: 'error',
+    autoConnect: false,
+    autoConnectDelayMs: 10_000,
     reconnect: { enabled: false, initialDelayMs: 100, maxDelayMs: 1_000, jitter: 0 },
     codex: { enabled: false, binary: 'codex' },
+    cursor: { enabled: false, binary: 'agent' },
   }
 }
 

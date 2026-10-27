@@ -10,6 +10,7 @@ import type { PeerConnectionContext } from '../connection-controller.js'
 import type { SafeLogger } from '../logging.js'
 import { RpcError } from '../safe-error.js'
 import {
+  CODEX_THREAD_UNMATERIALIZED,
   CodexAppServerClient,
   CodexAppServerError,
   type CodexAppServerInbound,
@@ -91,13 +92,20 @@ export class CodexRemoteDomain {
   private unavailableCode?: string
 
   constructor(
-    readonly config: ResolvedCodexConfig,
+    public config: ResolvedCodexConfig,
     private readonly logger: SafeLogger,
     private readonly createAppServer: AppServerFactory = (binary, targetLogger) => new CodexAppServerClient(binary, targetLogger),
     private readonly restartDelaysMs: readonly number[] = DEFAULT_RESTART_DELAYS_MS,
   ) {}
 
-  async start(): Promise<void> {
+  private startPromise?: Promise<void>
+
+  start(): Promise<void> {
+    this.startPromise ??= this.startOnce().finally(() => { this.startPromise = undefined })
+    return this.startPromise
+  }
+
+  private async startOnce(): Promise<void> {
     if (this.closed) throw new RpcError('CODEX_CLOSED', 'The Codex Remote domain is closed.')
     if (!this.config.enabled) return
     try {
@@ -134,7 +142,9 @@ export class CodexRemoteDomain {
   async resolveThreadWorkspace(connectionId: string, threadId: string): Promise<string | undefined> {
     if (!this.peers.has(connectionId)) throw new RpcError('CODEX_THREAD_UNAVAILABLE', 'The CodeX thread is not available on this connection.')
     try {
+      const assertCurrent = this.captureCallScope(connectionId)
       const known = await this.readKnownThread(threadId)
+      assertCurrent()
       return known.cwd
     } catch (error) {
       if (error instanceof RpcError && error.code === 'CODEX_THREAD_NOT_ALLOWED') {
@@ -145,7 +155,6 @@ export class CodexRemoteDomain {
   }
 
   createPeer(context: PeerConnectionContext, publish: PublishCodexFrame): CodexPeerBridge | undefined {
-    if (!this.config.enabled) return undefined
     const bridge = new CodexPeerBridge(this, context, publish, this.logger)
     this.peers.set(context.connectionId, bridge)
     this.peerDeviceIds.set(context.connectionId, context.peerDeviceId)
@@ -155,7 +164,27 @@ export class CodexRemoteDomain {
   async call(connectionId: string, input: unknown): Promise<unknown> {
     const envelope = parseCallEnvelope(input)
     const call = parseCodexCall(envelope.method, envelope.params)
-    this.requireAppServer()
+    const assertCurrent = this.captureCallScope(connectionId)
+    const result = await this.callInternal(connectionId, call, assertCurrent)
+    assertCurrent()
+    return result
+  }
+
+  private captureCallScope(connectionId: string): () => void {
+    const appServer = this.requireAppServer()
+    const peer = this.peers.get(connectionId)
+    return () => {
+      if (this.closed || this.appServer !== appServer || !this.isAvailable()) {
+        throw new RpcError('CODEX_UNAVAILABLE', 'The Codex App Server changed while handling the request.')
+      }
+      if (peer !== undefined && this.peers.get(connectionId) !== peer) {
+        throw new RpcError('CODEX_CONNECTION_CLOSED', 'The Codex connection is closed.')
+      }
+    }
+  }
+
+  private async callInternal(connectionId: string, call: ReturnType<typeof parseCodexCall>, assertCurrent: () => void): Promise<unknown> {
+    assertCurrent()
 
     if (call.method === 'account/read') {
       return sanitizeAccount(await this.callUpstream(call.method, call.params))
@@ -166,6 +195,7 @@ export class CodexRemoteDomain {
     if (call.method === 'project/create') {
       const roots = call.params.roots as Array<{ path: string }>
       const path = await this.requireNewCodexProjectPath(roots[0]!.path)
+      assertCurrent()
       return sanitizeProjectCreate(await this.callUpstream(call.method, {
         name: call.params.name,
         roots: [{ path }],
@@ -183,6 +213,7 @@ export class CodexRemoteDomain {
     }
     if (call.method === 'thread/start') {
       const cwd = await this.requireCodexWorkspacePath(call.params.cwd as string)
+      assertCurrent()
       const permission = codexPermission(call.params, 'workspace-write')
       const result = await this.callUpstream(call.method, {
         ...permission.params,
@@ -190,6 +221,7 @@ export class CodexRemoteDomain {
         ...codexThreadPermissionParams(permission),
         serviceName: 'deepseek_harness_remote',
       })
+      assertCurrent()
       if (extractThread(result)?.id === undefined) {
         throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex App Server returned an invalid thread.')
       }
@@ -218,18 +250,29 @@ export class CodexRemoteDomain {
         permissionPreset: this.permissionPresets.get(threadId!) ?? null,
       }
     }
+    if (call.method === 'dsh/sessionAttachment') {
+      const attachmentId = call.params.attachmentId as string
+      const thread = await this.readThreadForHistory(connectionId, threadId!)
+      const history = projectCodexNativeHistory(thread, `codex:${threadId}`)
+      const found = findProjectedImageAttachment(history.entries, attachmentId)
+      if (found === undefined) {
+        throw new RpcError('CODEX_ATTACHMENT_NOT_FOUND', 'The CodeX image is not available in this Session.')
+      }
+      return found
+    }
     if (call.method === 'dsh/directoryList') {
       return this.listCodexDirectory(call.params.path as string)
     }
 
     const allowedThread = threadId === undefined ? undefined : await this.readKnownThread(threadId)
+    assertCurrent()
 
     if (call.method === 'thread/resume' && call.params.permissionPreset !== undefined) {
       const owner = this.turnOwners.get(threadId!)
       if (owner !== undefined && owner.connectionId !== connectionId) {
         throw new RpcError('CODEX_THREAD_BUSY', 'Another Remote client is writing to this CodeX thread.')
       }
-      return this.changeThreadPermission(threadId!, call.params, allowedThread!)
+      return this.changeThreadPermission(threadId!, call.params, allowedThread!, assertCurrent)
     }
 
     if (call.method === 'thread/read') {
@@ -246,6 +289,7 @@ export class CodexRemoteDomain {
 
     let claimed = false
     let previousOwner: ActiveTurnOwner | undefined
+    let claimedOwner: ActiveTurnOwner | undefined
     if (isThreadMutation(call.method) && threadId !== undefined) {
       const claim = this.claimTurn(
         threadId,
@@ -255,6 +299,7 @@ export class CodexRemoteDomain {
       )
       claimed = claim.claimed
       previousOwner = claim.previous
+      claimedOwner = this.turnOwners.get(threadId)
     }
     try {
       const permission = codexPermission(call.params)
@@ -282,20 +327,23 @@ export class CodexRemoteDomain {
       try {
         result = await this.callUpstream(call.method, upstreamParams)
       } catch (error) {
+        assertCurrent()
         // App Server rejects thread/resume when this process already has the
         // thread loaded. Remote callers should be able to resume defensively
         // before every turn, including immediately after thread/start.
         if (call.method === 'thread/resume'
           && allowedThread !== undefined
           && error instanceof RpcError
-          && error.code === 'CODEX_UPSTREAM_ERROR'
+          && (error.code === 'CODEX_UPSTREAM_ERROR' || error.code === CODEX_THREAD_UNMATERIALIZED)
           && call.params.permissionPreset === undefined) {
           return { thread: allowedThread.thread }
         }
         throw error
       }
+      assertCurrent()
       if (call.method === 'thread/resume' || call.method === 'thread/fork' || call.method === 'thread/unarchive') {
         await this.assertResultThreadAllowed(result)
+        assertCurrent()
       }
       if (call.method === 'thread/resume' || call.method === 'thread/fork') {
         const resultId = extractThread(result)?.id
@@ -312,7 +360,7 @@ export class CodexRemoteDomain {
       }
       return result
     } catch (error) {
-      if (claimed && threadId !== undefined) {
+      if (claimed && threadId !== undefined && this.turnOwners.get(threadId) === claimedOwner) {
         if (previousOwner === undefined) this.turnOwners.delete(threadId)
         else this.turnOwners.set(threadId, previousOwner)
       }
@@ -347,6 +395,28 @@ export class CodexRemoteDomain {
       await appServer?.respond(approval.upstreamId, { decision: 'decline' }).catch(() => undefined)
     }
     this.scheduleApprovalExpiry()
+  }
+
+  async reconfigure(config: ResolvedCodexConfig): Promise<void> {
+    if (this.closed) throw new RpcError('CODEX_CLOSED', 'The Codex Remote domain is closed.')
+    if (JSON.stringify(this.config) === JSON.stringify(config)) return
+    this.config = config
+    this.available = false
+    if (this.restartTimer !== undefined) clearTimeout(this.restartTimer)
+    this.restartTimer = undefined
+    await this.startPromise?.catch(() => undefined)
+    this.available = false
+    await Promise.all([...this.peers.values()].map(peer => peer.failStreams('failed')))
+    this.turnOwners.clear()
+    this.permissionPresets.clear()
+    this.approvals.clear()
+    if (this.approvalExpiryTimer !== undefined) clearTimeout(this.approvalExpiryTimer)
+    this.approvalExpiryTimer = undefined
+    await this.disposeAppServer(this.appServer)
+    this.restartAttempt = 0
+    this.unavailableCode = undefined
+    this.state = 'disabled'
+    await this.start()
   }
 
   async close(): Promise<void> {
@@ -390,6 +460,7 @@ export class CodexRemoteDomain {
     const appServer = this.createAppServer(binary, this.logger)
     this.appServer = appServer
     this.unsubscribeInbound = appServer.onInbound(message => {
+      if (this.appServer !== appServer) return
       void this.handleInbound(message).catch(error => {
         this.logger.warn('Codex inbound handling failed', { code: errorCode(error) })
       })
@@ -516,6 +587,7 @@ export class CodexRemoteDomain {
     threadId: string,
     params: Record<string, unknown>,
     allowed: { thread: Record<string, unknown>; cwd?: string },
+    assertCurrent: () => void,
   ): Promise<unknown> {
     const permission = codexPermission(params)
     const settings: Record<string, unknown> = {
@@ -526,18 +598,40 @@ export class CodexRemoteDomain {
     try {
       // Loaded threads can reject resume or ignore its configuration overrides.
       await this.callUpstream('thread/settings/update', { threadId, ...settings })
+      assertCurrent()
       result = { thread: allowed.thread, ...settings, sandbox: settings.sandboxPolicy }
-    } catch {
+    } catch (error) {
+      assertCurrent()
+      // Threads created in this App Server process may not be persisted yet;
+      // the resume contract rejects them even though the thread is usable.
+      // Treating that as a loaded thread keeps new-session permission changes
+      // working while genuine upstream failures still fail closed.
+      if (isUnpersistedThreadError(error)) {
+        return { thread: allowed.thread, ...settings, sandbox: settings.sandboxPolicy }
+      }
       // Unloaded threads and older App Servers still use the resume contract.
-      result = await this.callUpstream('thread/resume', {
-        ...permission.params,
-        ...(allowed.cwd === undefined ? {} : { cwd: allowed.cwd }),
-        ...codexThreadPermissionParams(permission),
-        excludeTurns: true,
-      })
+      // The resume contract also rejects threads created in this App Server
+      // process before their rollout file exists; those threads are usable.
+      try {
+        result = await this.callUpstream('thread/resume', {
+          ...permission.params,
+          ...(allowed.cwd === undefined ? {} : { cwd: allowed.cwd }),
+          ...codexThreadPermissionParams(permission),
+          excludeTurns: true,
+        })
+        assertCurrent()
+      } catch (resumeError) {
+        assertCurrent()
+        if (isUnpersistedThreadError(resumeError)) {
+          return { thread: allowed.thread, ...settings, sandbox: settings.sandboxPolicy }
+        }
+        throw resumeError
+      }
       await this.assertResultThreadAllowed(result)
+      assertCurrent()
       if (codexPermissionPresetFromResponse(result) !== params.permissionPreset) {
         await this.callUpstream('thread/settings/update', { threadId, ...settings })
+        assertCurrent()
         result = { ...(isRecord(result) ? result : {}), ...settings, sandbox: settings.sandboxPolicy }
       }
     }
@@ -554,6 +648,7 @@ export class CodexRemoteDomain {
   private async handleServerRequest(message: Extract<CodexAppServerInbound, { kind: 'request' }>): Promise<void> {
     const appServer = this.requireAppServer()
     await this.expireApprovals()
+    if (this.appServer !== appServer || !this.isAvailable()) return
     if (message.method !== 'item/commandExecution/requestApproval'
       && message.method !== 'item/fileChange/requestApproval') {
       await appServer.respondError(message.id, -32601, 'This Remote client does not support the server request.')
@@ -613,26 +708,38 @@ export class CodexRemoteDomain {
     try {
       return { ...metadata, turns: await this.readThreadTurns(connectionId, threadId, 'full') }
     } catch (fullError) {
-      if (!isHistoryReadRecoverable(fullError)) throw fullError
+      if (!isHistoryFormatFallback(fullError)) throw fullError
       this.logHistoryFallback(connectionId, 'turns-full', fullError)
     }
     try {
       return { ...metadata, turns: await this.readThreadTurns(connectionId, threadId, 'summary') }
     } catch (summaryError) {
-      if (!isHistoryReadRecoverable(summaryError)) throw summaryError
+      if (!isHistoryFormatFallback(summaryError)) throw summaryError
       this.logHistoryFallback(connectionId, 'turns-summary', summaryError)
     }
     try {
       const legacyResult = await this.callUpstream('thread/read', { threadId, includeTurns: true })
       const legacyThread = extractThread(legacyResult)
-      if (legacyThread === undefined || legacyThread.id !== threadId) {
+      if (legacyThread === undefined || legacyThread.id !== threadId || !Array.isArray(legacyThread.turns)) {
         throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex App Server returned an invalid Thread history.')
+      }
+      if (legacyThread.turns.some(turn => !isRecord(turn) || typeof turn.id !== 'string'
+        || !Array.isArray(turn.items) || turn.items.some(item => !isRecord(item)))) {
+        throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex App Server returned invalid Thread history content.')
       }
       return legacyThread
     } catch (legacyError) {
+      // Only a single legacy read happened here, so there is no earlier
+      // baseline to protect: an unmaterialized Thread is empty history.
+      if (isUnmaterializedThreadError(legacyError)) {
+        this.logEmptyUnmaterializedHistory(connectionId, 'thread-read-full')
+        return { ...metadata, turns: [] }
+      }
       if (!isHistoryReadRecoverable(legacyError)) throw legacyError
       this.logHistoryFallback(connectionId, 'thread-read-full', legacyError)
-      return { ...metadata, turns: [] }
+      // A failed read is not an empty conversation. Let clients retry instead
+      // of replacing a previously populated baseline with a successful blank.
+      throw legacyError
     }
   }
 
@@ -644,62 +751,74 @@ export class CodexRemoteDomain {
     const turns: Record<string, unknown>[] = []
     let cursor: string | undefined
     for (let page = 0; page < MAX_CODEX_HISTORY_PAGES; page += 1) {
-      const result = await this.callUpstream('thread/turns/list', {
-        threadId,
-        limit: CODEX_HISTORY_PAGE_LIMIT,
-        sortDirection: 'asc',
-        itemsView,
-        ...(cursor === undefined ? {} : { cursor }),
-      })
-      const pageResult = isRecord(result) ? result : {}
-      for (const rawTurn of array(pageResult.data)) {
-        if (!isRecord(rawTurn)) continue
-        const turnId = typeof rawTurn.id === 'string' ? rawTurn.id : undefined
-        const items = rawTurn.itemsView === 'full' || turnId === undefined
-          ? array(rawTurn.items)
-          : await this.readThreadItems(connectionId, threadId, turnId, array(rawTurn.items))
-        turns.push({ ...rawTurn, items })
-      }
-      cursor = typeof pageResult.nextCursor === 'string' && pageResult.nextCursor.length > 0
-        ? pageResult.nextCursor
-        : undefined
-      if (cursor === undefined) break
-    }
-    return turns
-  }
-
-  private async readThreadItems(
-    connectionId: string,
-    threadId: string,
-    turnId: string,
-    fallbackItems: unknown[],
-  ): Promise<unknown[]> {
-    const items: unknown[] = []
-    let cursor: string | undefined
-    try {
-      for (let page = 0; page < MAX_CODEX_HISTORY_PAGES; page += 1) {
-        const result = await this.callUpstream('thread/items/list', {
+      let result: unknown
+      try {
+        result = await this.callUpstream('thread/turns/list', {
           threadId,
-          turnId,
           limit: CODEX_HISTORY_PAGE_LIMIT,
           sortDirection: 'asc',
+          itemsView,
           ...(cursor === undefined ? {} : { cursor }),
         })
-        const pageResult = isRecord(result) ? result : {}
-        for (const entry of array(pageResult.data)) {
-          if (isRecord(entry) && entry.item !== undefined) items.push(entry.item)
+      } catch (error) {
+        // A Thread created in this App Server process has no turns until its
+        // first user message materializes it. Only an empty first page is that
+        // state; a later failure must not replace turns already read.
+        if (page === 0 && isUnmaterializedThreadError(error)) {
+          this.logEmptyUnmaterializedHistory(connectionId, `turns-${itemsView}`)
+          return []
         }
-        cursor = typeof pageResult.nextCursor === 'string' && pageResult.nextCursor.length > 0
-          ? pageResult.nextCursor
-          : undefined
-        if (cursor === undefined) break
+        throw error
       }
-    } catch (error) {
-      if (!isHistoryReadRecoverable(error)) throw error
-      this.logHistoryFallback(connectionId, 'items', error)
-      return fallbackItems
+      if (!isRecord(result) || !Array.isArray(result.data)) {
+        throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex App Server returned an invalid Turn page.')
+      }
+      const pageResult = result
+      for (const rawTurn of result.data) {
+        if (!isRecord(rawTurn) || typeof rawTurn.id !== 'string' || rawTurn.id.length === 0
+          || rawTurn.itemsView === 'full' && !Array.isArray(rawTurn.items)) {
+          throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex App Server returned an invalid history Turn.')
+        }
+        const inlineFull = rawTurn.itemsView === 'full'
+          || rawTurn.itemsView === undefined && itemsView === 'full' && Array.isArray(rawTurn.items)
+        const items = inlineFull ? rawTurn.items as unknown[] : await this.readThreadItems(threadId, rawTurn.id)
+        if (items.some(item => !isRecord(item))) {
+          throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex App Server returned an invalid history Item.')
+        }
+        turns.push({ ...rawTurn, items })
+      }
+      cursor = historyNextCursor(pageResult.nextCursor)
+      if (cursor === undefined) return turns
     }
-    return items
+    throw new RpcError('PAYLOAD_TOO_LARGE', 'Codex history exceeds the Turn page limit.')
+  }
+
+  private async readThreadItems(threadId: string, turnId: string): Promise<unknown[]> {
+    const items: unknown[] = []
+    let cursor: string | undefined
+    for (let page = 0; page < MAX_CODEX_HISTORY_PAGES; page += 1) {
+      const result = await this.callUpstream('thread/items/list', {
+        threadId,
+        turnId,
+        limit: CODEX_HISTORY_PAGE_LIMIT,
+        sortDirection: 'asc',
+        ...(cursor === undefined ? {} : { cursor }),
+      })
+      if (!isRecord(result) || !Array.isArray(result.data)) {
+        throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex App Server returned an invalid Item page.')
+      }
+      for (const entry of result.data) {
+        if (!isRecord(entry) || !isRecord(entry.item)) {
+          throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex App Server returned an invalid history Item.')
+        }
+        items.push(entry.item)
+      }
+      cursor = historyNextCursor(result.nextCursor)
+      if (cursor === undefined) return items
+    }
+    // Summary inline Items cannot replace a failed full read: tool output and
+    // message content may be omitted. Never publish a truncated baseline.
+    throw new RpcError('PAYLOAD_TOO_LARGE', 'Codex history exceeds the Item page limit.')
   }
 
   private logHistoryFallback(connectionId: string, stage: string, error: unknown): void {
@@ -707,6 +826,15 @@ export class CodexRemoteDomain {
       connectionId: maskId(connectionId),
       stage,
       code: errorCode(error),
+    })
+  }
+
+  private logEmptyUnmaterializedHistory(connectionId: string, stage: string): void {
+    // Empty history is a normal state for a new Thread; keep this at debug so
+    // the reason is still observable without warning noise on every open.
+    this.logger.debug('Codex history projected as empty unmaterialized thread', {
+      connectionId: maskId(connectionId),
+      stage,
     })
   }
 
@@ -799,15 +927,20 @@ export class CodexRemoteDomain {
   }
 
   private requireAppServer(): CodexAppServerLike {
-    if (!this.isAvailable() || this.appServer === undefined) {
+    if (!this.config.enabled || !this.isAvailable() || this.appServer === undefined) {
       throw new RpcError('CODEX_UNAVAILABLE', 'Codex Remote is disabled or unavailable on this Host.')
     }
     return this.appServer
   }
 
   private async callUpstream(method: string, params: unknown): Promise<unknown> {
+    const appServer = this.requireAppServer()
     try {
-      return await this.requireAppServer().call(method, params)
+      const result = await appServer.call(method, params)
+      if (this.closed || this.appServer !== appServer || !this.isAvailable()) {
+        throw new RpcError('CODEX_UNAVAILABLE', 'The Codex App Server changed while handling the request.')
+      }
+      return result
     } catch (error) {
       throw mapAppServerError(error)
     }
@@ -993,6 +1126,40 @@ export class CodexRemoteDomain {
     for (const root of authority.roots) paths.set(normalizeCodexPathForCompare(root), root)
     return paths
   }
+}
+
+function findProjectedImageAttachment(
+  entries: Array<{ event: { data: unknown } }>,
+  attachmentId: string,
+): { attachment: Record<string, unknown>; data: string } | undefined {
+  for (const entry of entries) {
+    const found = findImageBlock(entry.event.data, attachmentId)
+    if (found !== undefined) return found
+  }
+  return undefined
+}
+
+function findImageBlock(
+  value: unknown,
+  attachmentId: string,
+): { attachment: Record<string, unknown>; data: string } | undefined {
+  if (Array.isArray(value)) {
+    for (const child of value) {
+      const found = findImageBlock(child, attachmentId)
+      if (found !== undefined) return found
+    }
+    return undefined
+  }
+  if (!isRecord(value)) return undefined
+  if (value.type === 'image' && isRecord(value.attachment)
+    && value.attachment.attachmentId === attachmentId && typeof value.data === 'string') {
+    return { attachment: value.attachment, data: value.data }
+  }
+  for (const child of Object.values(value)) {
+    const found = findImageBlock(child, attachmentId)
+    if (found !== undefined) return found
+  }
+  return undefined
 }
 
 export type CodexDomainFrame = CodexAppFrameData | CodexAppStreamClosedData
@@ -1299,6 +1466,21 @@ function isHistoryReadRecoverable(error: unknown): boolean {
     && ['METHOD_NOT_ALLOWED', 'METHOD_NOT_FOUND', 'CODEX_UPSTREAM_ERROR', 'CODEX_REQUEST_TIMEOUT', 'CODEX_THREAD_BUSY'].includes(error.code)
 }
 
+function historyNextCursor(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined
+  if (typeof value !== 'string') {
+    throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex App Server returned an invalid history cursor.')
+  }
+  return value
+}
+
+// Only try another history API for version/format compatibility. Busy and
+// timeout failures must remain errors, not successful empty/partial baselines.
+function isHistoryFormatFallback(error: unknown): boolean {
+  return error instanceof RpcError
+    && ['METHOD_NOT_ALLOWED', 'METHOD_NOT_FOUND', 'CODEX_UPSTREAM_ERROR'].includes(error.code)
+}
+
 function isProjectListFallbackError(error: unknown): boolean {
   return error instanceof RpcError
     && ['METHOD_NOT_ALLOWED', 'METHOD_NOT_FOUND', 'CODEX_UPSTREAM_ERROR'].includes(error.code)
@@ -1322,4 +1504,16 @@ function maskId(value: string): string {
 
 function isActiveWriterMessage(message: string): boolean {
   return message.toLowerCase().includes('active writer')
+}
+
+function isUnpersistedThreadError(error: unknown): boolean {
+  return error instanceof RpcError
+    && error.code === 'CODEX_UPSTREAM_ERROR'
+    && error.message.toLowerCase().includes('not persisted yet')
+}
+
+/** A new Thread is materialized by its first user message; before that its
+ * turn list is unavailable and must be projected as an empty history. */
+function isUnmaterializedThreadError(error: unknown): boolean {
+  return error instanceof RpcError && error.code === CODEX_THREAD_UNMATERIALIZED
 }

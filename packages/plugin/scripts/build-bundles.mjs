@@ -1,24 +1,58 @@
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { build } from 'esbuild'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 
-await build({
+// tsc does not remove outputs for deleted sources. Keep retired rc.2 modules
+// out of npm's dist directory when rebuilding an existing checkout.
+await Promise.all(
+  ['api-proxy-switch', 'harness-api-bridge', 'harness-api-history', 'remote-api-proxy']
+    .flatMap(name => ['.js', '.js.map', '.d.ts', '.d.ts.map'].map(extension =>
+      rm(join(root, 'dist', `${name}${extension}`), { force: true }),
+    )),
+)
+
+async function buildBundle(options) {
+  const result = await build({ ...options, write: false })
+  for (const file of result.outputFiles) {
+    // esbuild includes physical dependency locations in module headers and
+    // CommonJS wrapper keys (used only to find the module's initializer).
+    // Keep committed JS identical across pnpm isolated and hoisted installs;
+    // source maps retain the actual paths used by this build for debugging.
+    const content = file.path.endsWith('.js')
+      ? file.text
+        .replace(/^([ \t]*\/\/ )(?:.*\/)?node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?(.+)$/gm, '$1node_modules/$2')
+        .replace(/^([ \t]*")(?:[^"\r\n]*\/)?node_modules\/(?:\.pnpm\/[^/"\r\n]+\/node_modules\/)?([^"\r\n]+)("\([^\r\n)]*\) \{)$/gm, '$1node_modules/$2$3')
+      : file.contents
+    await mkdir(dirname(file.path), { recursive: true })
+    await writeFile(file.path, content)
+  }
+}
+
+await buildBundle({
   entryPoints: [join(root, 'src/index.ts')],
   bundle: true,
   platform: 'node',
   format: 'esm',
   sourcemap: true,
   outfile: join(root, 'dist/index.js'),
-  external: ['@deepseek-ai/*', '@roamhq/wrtc', 'qrcode', 'werift', 'ws'],
+  // Inline werift so Desktop's generation validator never walks its `buffer`
+  // dependency (Node resolves that name to a builtin id rather than a path).
+  external: ['@deepseek-ai/*', '@roamhq/wrtc', 'qrcode', 'ws'],
+  // Inlined CommonJS dependencies require Node builtins lazily. A lexical
+  // require keeps esbuild's __require working in pure ESM without a global shim.
+  banner: {
+    js: 'import { createRequire as __dshCreateRequire } from "node:module";\nconst require = __dshCreateRequire(import.meta.url);',
+  },
 })
 
 for (const [moduleId, outfile] of [
   ['ds-harness-remote', 'client.js'],
   ['ds-harness-remote', 'client.github.js'],
 ]) {
-  await build({
+  await buildBundle({
     entryPoints: [join(root, 'src/client.ts')],
     bundle: true,
     platform: 'browser',

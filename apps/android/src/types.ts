@@ -2,7 +2,7 @@ import type { TransportStats } from '@dsh-remote/protocol'
 import type { AdaptiveConnectionDetails } from '@dsh-remote/webrtc'
 import { strings as zhCN } from './locales/i18n'
 
-export type AgentBackend = 'harness' | 'codex'
+export type AgentBackend = 'harness' | 'codex' | 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude'
 
 export type ConnectionPhase =
   | 'disconnected'
@@ -20,9 +20,9 @@ export type ConnectionStage =
 
 export type ConnectionProbeTransport = 'lan' | 'p2p' | 'turn' | 'relay'
 
-export type LoginMethod = 'oauth' | 'github-oauth' | 'password'
+export type LoginMethod = 'oauth' | 'github-oauth' | 'google-oauth' | 'password'
 
-export type RedirectLoginMethod = Extract<LoginMethod, 'oauth' | 'github-oauth'>
+export type RedirectLoginMethod = Exclude<LoginMethod, 'password'>
 
 export interface ServerConfig {
   baseUrl: string
@@ -169,7 +169,41 @@ export interface SessionModels {
   failures: ModelCatalogFailure[]
 }
 
-/** Native ApiProxy session row projection (mirrors @deepseek-ai/dsh-host-apiproxy). */
+/** Native Harness session row projection. */
+/** One durable roster row from the session's `agentTeam` projection. */
+export interface TeamMemberSnapshot {
+  id: string
+  /** Present on wire rows for real members; the Lead pseudo-row may omit it. */
+  name?: string
+  /** Role description shown as the member's identity in the team list. */
+  description?: string
+  provider?: string
+  context?: 'fresh' | 'fork'
+  phase?: 'provisioning' | 'active' | 'failed'
+  error?: string
+}
+
+/** One durable task row from the session's `agentTeam` projection. */
+export interface TeamTaskSnapshot {
+  id: string
+  revision: number
+  subject: string
+  description: string
+  status: 'pending' | 'in_progress' | 'completed' | 'deleted'
+  /** Owning member's session id; absent = unassigned. */
+  ownerId?: string
+  blockedBy: string[]
+  writeScopes: string[]
+}
+
+/** Team state published through the `agentTeam` session projection. */
+export interface AgentTeamState {
+  id: string
+  members: TeamMemberSnapshot[]
+  tasks: TeamTaskSnapshot[]
+  failure?: string
+}
+
 export interface RemoteSession {
   sessionId: string
   backend?: AgentBackend
@@ -209,6 +243,9 @@ export interface PermissionSelect {
 
 export type CodexPermissionPreset = 'workspace-write' | 'danger-full-access'
 
+/** Shared presets supported by both Harness and CodeX; default preserves backend behavior. */
+export type DefaultPermissionPreset = 'default' | CodexPermissionPreset
+
 export interface HistoryEntry {
   event: NativeSessionEvent
   view?: { for: 'call' | 'result'; view: unknown }
@@ -234,7 +271,7 @@ export interface ChatItemBase {
   nativeRevisionSeq?: number
   turn?: string
   /** Authoritative turn/end evidence; no reply sequence is replaced by this event. */
-  turnEnd?: { reason: 'completed' | 'stopped' | 'failed'; time: number }
+  turnEnd?: { reason: 'completed' | 'stopped' | 'failed'; time: number; detail?: string }
 }
 
 export interface ChatMessage extends ChatItemBase {
@@ -249,12 +286,42 @@ export interface ChatMessage extends ChatItemBase {
   streamingPhase?: 'reasoning' | 'text'
   /** Native session.prompt rpcId used to reconcile an optimistic user message. */
   requestRpcId?: string
+  /**
+   * Delivery state of a local optimistic user message.
+   * `queued`: the Host accepted the prompt into its queue (authoritative via
+   * the `inbox` projection) — hidden from the timeline and shown in the queue
+   * dock until an inbox update releases it or a `user/message` echo replaces it.
+   * `failed`: the Host rejected the prompt — kept with a retry affordance.
+   * `unconfirmed`: timeout/disconnect, or leaving the inbox without an echo,
+   * left the outcome unknown — visible until a
+   * history/inbox reconciliation decides its fate (never judged by timers).
+   * `canceled`: reconciliation found the queued prompt neither echoed nor in
+   * the inbox (removed remotely); kept quiet in the timeline, and a late echo
+   * still replaces it.
+   */
+  sendState?: 'queued' | 'failed' | 'unconfirmed' | 'canceled'
+  /** Human-readable delivery failure reason kept on the row (single error surface). */
+  sendError?: string
+  /** The Host inbox adopted this local prompt — it must never re-enter the local queue fallback. */
+  queuedAdopted?: boolean
+  /** Original prompt image payloads kept for retries (the row's `images` are display-only). */
+  promptImages?: PromptImage[]
   context?: boolean
   feedback?: 'positive' | 'negative'
   usage?: { inputTokens: number; outputTokens: number; totalTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; reasoningTokens?: number }
 }
 
 export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+
+/**
+ * Outcome of one send attempt.
+ * `sent`: the Host accepted the prompt (or the command ran).
+ * `kept`: delivery failed but the message row (and its retry material) is kept
+ * in the timeline with an inline state — the caller must not restore the draft.
+ * `rejected`: nothing was persisted (command failure / empty input) — the
+ * caller should restore the draft.
+ */
+export type SendMessageResult = 'sent' | 'kept' | 'rejected'
 
 /** Temporary image bytes carried only in one native session.prompt request. */
 export interface PromptImage {
@@ -267,10 +334,15 @@ export interface PromptImage {
   name?: string
 }
 
-/** Image presentation retained in the local optimistic chat row. */
+/** Image presentation; durable references remain bound to their owning session. */
 export interface ChatImage {
+  attachmentId?: string
+  sessionId?: string
   uri?: string
   name?: string
+  mediaType?: string
+  width?: number
+  height?: number
 }
 
 export interface ImageAttachmentLimits {
@@ -283,6 +355,7 @@ export interface ImageAttachmentLimits {
 }
 
 export interface ToolActivity extends ChatItemBase {
+  remoteDetail?: {threadId: string; detailId: string}
   kind: 'tool'
   toolName: string
   /** Original official tool name, separate from its localized display title. */
@@ -292,6 +365,8 @@ export interface ToolActivity extends ChatItemBase {
   summary?: string
   callDetail?: ToolDisplayDetail
   resultDetail?: ToolDisplayDetail
+  /** Complete native tool-result metadata; never truncated into ToolDisplayDetail. */
+  uiResultMeta?: unknown
   state: 'running' | 'finished' | 'failed'
 }
 
@@ -314,9 +389,12 @@ export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unava
 
 export interface QuestionActivity extends ChatItemBase {
   kind: 'question'
+  callId?: string
+  questionState?: 'open' | 'continued'
+  deadline?: number
   frameRpcId?: string
   questions: AskUserQuestionItem[]
-  outcome?: 'answered' | 'cancelled'
+  outcome?: 'answered' | 'cancelled' | 'queued'
 }
 
 export type ChatItem = ChatMessage | ToolActivity | ApprovalActivity | QuestionActivity
@@ -370,6 +448,8 @@ export interface MuxFrame {
   reason?: string
   outcome?: string
   questions?: AskUserQuestionItem[]
+  questionState?: 'open' | 'continued'
+  deadline?: number
   questionRpcId?: string
   error?: unknown
 }
@@ -389,6 +469,8 @@ export interface ConnectionSnapshot {
   phase: ConnectionPhase
   stats: TransportStats
   error?: string
+  /** False for protocol/security refusals or a replaced connection. */
+  retryable?: boolean
 }
 
 /** Diagnostics for the currently selected network path. Kept in memory only. */
@@ -414,3 +496,12 @@ export function transportPreferenceOptions(): TransportPreferenceOption[] {
     { value: 'relay', name: zhCN.transport.relay, description: zhCN.transport.relayDescription },
   ]
 }
+
+export type {
+  ScheduleCatalogEntry,
+  ScheduleDeleteResult,
+  ScheduleDeliveryHistoryResult,
+  ScheduleDeliveryReceipt,
+  ScheduleDeliveryRecord,
+  ScheduleKind,
+} from '@dsh-remote/client-core'
