@@ -15,6 +15,14 @@ export interface Config {
   loopback?: { ports?: number[] }
   forceRelay?: boolean
   logLevel?: 'debug' | 'info' | 'warn' | 'error'
+  /** Fork S3: on startup, silently reconnect to the remote Host using stored credentials. */
+  autoConnect?: boolean
+  /** Fork S3: pin the auto-connect target by device id; omit to auto-pick the single online foreign Host. */
+  autoConnectTarget?: string
+  /** Fork S3: wait this long after Host start before auto-connecting, so the page finishes booting first. */
+  autoConnectDelayMs?: number
+  /** Fork S3: after connecting, pre-select this remote workspace (exact title, then path, then id, then substring). */
+  defaultWorkspace?: string
   reconnect?: boolean | {
     initialDelayMs?: number
     maxDelayMs?: number
@@ -49,6 +57,10 @@ export interface ResolvedConfig {
   terminal: { enabled: boolean }
   hostControl?: { enabled: boolean }
   loopback: { ports: number[] }
+  autoConnect: boolean
+  autoConnectTarget?: string
+  autoConnectDelayMs: number
+  defaultWorkspace?: string
   codex: ResolvedCodexConfig
   acp?: { enabled: boolean; backends: Array<{ id:string; enabled:boolean; command:string; args:string[]; cwd?:string }> }
 }
@@ -77,6 +89,10 @@ const entryConfigSchema = s.object({
   loopback: s.object({ ports: s.array(s.number()) }),
   forceRelay: s.boolean(),
   logLevel: s.union(['debug', 'info', 'warn', 'error'] as const),
+  autoConnect: s.boolean(),
+  autoConnectTarget: s.string(),
+  autoConnectDelayMs: s.number(),
+  defaultWorkspace: s.string(),
   reconnect: s.union([
     s.boolean(),
     s.object({
@@ -126,6 +142,10 @@ const configSchema = z.object({
   loopback: z.object({ ports: z.array(z.number().int().min(1024).max(65535)).max(16).optional() }).strict().optional(),
   forceRelay: z.boolean().optional(),
   logLevel: z.enum(['debug', 'info', 'warn', 'error']).optional(),
+  autoConnect: z.boolean().optional(),
+  autoConnectTarget: z.string().trim().max(128).optional(),
+  autoConnectDelayMs: z.number().int().min(0).max(120_000).optional(),
+  defaultWorkspace: z.string().trim().max(512).optional(),
   reconnect: reconnectSchema.optional(),
   codex: z.object({
     enabled: z.boolean().optional(),
@@ -154,6 +174,18 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
     loopback: { ports: [...new Set(parsed.loopback?.ports ?? [])] },
     forceRelay: parsed.forceRelay ?? false,
     logLevel: parsed.logLevel ?? 'info',
+    // Fork S3: env fallbacks survive the settings service rewriting the patch
+    // entry from its own snapshot (which drops manually inserted keys).
+    autoConnect: parsed.autoConnect ?? env.DSH_REMOTE_AUTOCONNECT === 'true',
+    autoConnectDelayMs: parsed.autoConnectDelayMs ?? 10_000,
+    ...(() => {
+      const target = parsed.autoConnectTarget ?? env.DSH_REMOTE_AUTOCONNECT_TARGET
+      return target === undefined || target.trim() === '' ? {} : { autoConnectTarget: target.trim() }
+    })(),
+    ...(() => {
+      const ws = parsed.defaultWorkspace ?? env.DSH_REMOTE_DEFAULT_WORKSPACE
+      return ws === undefined || ws.trim() === '' ? {} : { defaultWorkspace: ws.trim() }
+    })(),
     reconnect: {
       enabled: parsed.reconnect !== false,
       initialDelayMs,

@@ -1,4 +1,7 @@
 import { LoopbackPreview } from './loopback-preview.js'
+import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import type { ApiProxy, RpcResult } from '@deepseek-ai/dsh-host-apiproxy/api'
 import type { CodexAppFrameData, CodexAppStreamClosedData } from '@dsh-remote/protocol'
 import { CodexRemoteClient, RemoteClientCore } from '@dsh-remote/client-core'
@@ -20,6 +23,7 @@ import type { SafeLogger } from './logging.js'
 import { harnessSessionGeneration } from './harness-version.js'
 import { RemoteHarnessApiProxy } from './remote-api-proxy.js'
 import { RemoteTypertGateway } from './remote-typert-gateway.js'
+import { MergedHarnessTarget } from './merged-harness.js'
 import {
   codexProjectWorkspaceId,
   CodexVirtualHarness,
@@ -71,6 +75,33 @@ const REMOTE_COMMAND_LIST_MIN_VERSION = [0, 3, 16] as const
 const REMOTE_FILE_VIEWER_MIN_VERSION = [0, 3, 17] as const
 const DIRECT_WEBRTC_NEGOTIATE_TIMEOUT_MS = 12_000
 const DIRECT_LAN_PROGRESS_DISPLAY_MS = 1_400
+/**
+ * Fork S5 liveness: a laptop that slept leaves a half-open tunnel whose close
+ * never arrives, so the runtime probes the tunnel and declares it dead.
+ */
+const TUNNEL_HEARTBEAT_INTERVAL_MS = 20_000
+const TUNNEL_PROBE_TIMEOUT_MS = 8_000
+/** Reconnect backoff after an unexpected loss (was connected, then lost it). */
+const RECONNECT_DELAYS_MS = [2_000, 5_000, 10_000, 20_000, 30_000]
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.() })
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('probe timed out')), ms)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
 const HOST_AUTHORIZATION_ERRORS = new Set([
   'ACCOUNT_AUTH_REQUIRED',
   'AUTH_INVALID',
@@ -179,6 +210,20 @@ export interface HostAuthorizationControl {
   codexCloseStream?(input: unknown): Promise<unknown>
 }
 
+/** The slice of the local dsh-sync service this plugin calls (fork S4). */
+export interface SyncBindServiceLike {
+  bind(args: { remotePath: string; localPath: string; title?: string; slug?: string; workspacePath?: string }): Promise<{ ok?: boolean; slug?: string; text?: string }>
+  /** Every binding in the shared registry (used to classify + order workspaces). */
+  list?(): Promise<Array<{ slug: string; remotePath: string; nodes?: string[] }>>
+  /** Force an immediate sync cycle so staged uploads leave within seconds. */
+  now?(): Promise<unknown>
+}
+
+/** The slice of the Host directory-picker seam this plugin calls (fork S6). */
+export interface DirectoryPickServiceLike {
+  capability(): { kind: string; pick?(signal: AbortSignal): Promise<string | null> }
+}
+
 export class ClientModeRuntime {
   private preview?: LoopbackPreview
   private identity?: HostIdentity
@@ -191,6 +236,18 @@ export class ClientModeRuntime {
   private connectionProgress?: ConnectionProgressState
   private connectionProgressRun = 0
   private closed = false
+  /** Fork S3: merged (local+remote) gateway target, kept for diagnostics. */
+  private mergedTarget?: MergedHarnessTarget
+  private autoConnectTimer?: ReturnType<typeof setTimeout>
+  private autoConnectInFlight = false
+  /** Fork S5: tunnel liveness. A slept laptop leaves a half-open TCP whose close never fires. */
+  private heartbeatTimer?: ReturnType<typeof setInterval>
+  private heartbeatInFlight = false
+  private heartbeatFailures = 0
+  private reconnectTimer?: ReturnType<typeof setTimeout>
+  private reconnectAttempts = 0
+  private lastTargetDeviceId?: string
+  private readonly connectionDiagPath: string
 
   constructor(
     private readonly config: ResolvedConfig,
@@ -200,10 +257,33 @@ export class ClientModeRuntime {
     typertGateway: TypertGatewayLike,
     private readonly logger: SafeLogger,
     private readonly host?: HostAuthorizationControl,
+    /** Fork S4: the local dsh-sync service, resolved lazily so plugin order never matters. */
+    private readonly syncService?: () => SyncBindServiceLike | undefined,
+    /** Fork S6: the Host's native folder chooser, so a local folder is picked, not typed. */
+    private readonly pickerService?: () => DirectoryPickServiceLike | undefined,
     private readonly rtcFactoryProvider: (options?: WeriftFactoryOptions) => Promise<RtcPeerConnectionFactory | undefined> = loadNodeRtcFactory,
+    /** Client-only builds have no Host runtime; this resolves the local Harness version instead. */
+    private readonly localHarnessVersionProvider?: () => string | undefined,
   ) {
     this.proxySwitch = apiProxy === undefined ? undefined : new ApiProxySwitch(apiProxy)
     this.gatewaySwitch = new TypertGatewaySwitch(typertGateway)
+    this.connectionDiagPath = join(identities.directory, 'connection-diag.json')
+  }
+
+  /** Local Harness version used for session-format negotiation. */
+  private currentLocalHarnessVersion(): string | undefined {
+    return this.host?.localHarnessVersion?.() ?? this.localHarnessVersionProvider?.()
+  }
+
+  /** Append one connection-lifecycle event for headless verification. */
+  private diag(event: string, data: Record<string, unknown> = {}): void {
+    try {
+      const previous = existsSync(this.connectionDiagPath)
+        ? (JSON.parse(readFileSync(this.connectionDiagPath, 'utf8')) as unknown[])
+        : []
+      const entries = [...(Array.isArray(previous) ? previous : []), { at: new Date().toISOString(), event, ...data }].slice(-300)
+      writeFileSync(this.connectionDiagPath, JSON.stringify(entries, null, 2))
+    } catch { /* diagnostics never break the connection */ }
   }
 
   async start(): Promise<void> {
@@ -230,6 +310,98 @@ export class ClientModeRuntime {
       } catch (error) {
         this.logger.warn('automatic Host authorization failed', { code: safeErrorCode(error) })
       }
+    }
+    // Fork S3: silently reconnect to the remote Host on startup so the user
+    // never re-enters credentials. The first attempt is time-boxed so a dead
+    // network cannot stall Desktop boot; the retry loop keeps trying after.
+    if (this.config.autoConnect) {
+      await Promise.race([
+        this.tryAutoConnect(true),
+        new Promise<void>((resolve) => { const t = setTimeout(resolve, 8000); t.unref?.() }),
+      ])
+      this.scheduleAutoConnect()
+    }
+  }
+
+  private async tryAutoConnect(initial = false): Promise<boolean> {
+    if (this.closed || this.connected || this.autoConnectInFlight) return this.connected !== undefined
+    this.autoConnectInFlight = true
+    try {
+      const targetDeviceId = await this.resolveAutoConnectTarget()
+      if (targetDeviceId === undefined) {
+        if (initial) this.logger.info('auto-connect: no single online foreign Host yet; will retry')
+        return false
+      }
+      await this.setMode('remote', targetDeviceId)
+      this.logger.info('auto-connected to remote Host', { targetDeviceId: shortId(targetDeviceId) })
+      await this.applyDefaultWorkspace(targetDeviceId)
+      return true
+    } catch (error) {
+      this.logger.warn('auto-connect attempt failed', { code: safeErrorCode(error) })
+      return false
+    } finally {
+      this.autoConnectInFlight = false
+    }
+  }
+
+  private scheduleAutoConnect(): void {
+    if (this.closed || this.connected || this.autoConnectTimer !== undefined) return
+    this.autoConnectTimer = setTimeout(() => {
+      this.autoConnectTimer = undefined
+      void this.tryAutoConnect().then((done) => { if (!done) this.scheduleAutoConnect() })
+    }, 15000)
+    this.autoConnectTimer.unref?.()
+  }
+
+  /**
+   * Pick the auto-connect target: the pinned `autoConnectTarget` device, else
+   * the single online Host that is not this machine's own Host/Client identity.
+   * Ambiguity (0 or 2+ online foreign Hosts) refuses to guess.
+   */
+  private async resolveAutoConnectTarget(): Promise<string | undefined> {
+    const pinned = this.config.autoConnectTarget?.trim()
+    const devices = await this.server.listDevices()
+    const ownHostId = this.host?.hostStatus().deviceId
+    const ownClientId = this.identity?.deviceId
+    if (pinned !== undefined && pinned.length > 0) {
+      if (!devices.some((d) => d.deviceId === pinned)) {
+        this.logger.warn('autoConnectTarget is not a member device; check the id')
+        return undefined
+      }
+      const presence = await this.server.presenceFor(pinned).catch(() => ({ online: false }))
+      return presence.online ? pinned : undefined
+    }
+    const candidates = devices.filter(
+      (d) => (d as { role?: string }).role === 'host' && d.deviceId !== ownHostId && d.deviceId !== ownClientId,
+    )
+    const online: string[] = []
+    for (const candidate of candidates) {
+      const presence = await this.server.presenceFor(candidate.deviceId).catch(() => ({ online: false }))
+      if (presence.online) online.push(candidate.deviceId)
+    }
+    if (online.length === 1) return online[0]
+    if (online.length > 1) this.logger.warn('auto-connect: multiple online Hosts; set autoConnectTarget to choose one')
+    return undefined
+  }
+
+  /** Pre-select the configured default workspace so the booted page lands in it directly. */
+  private async applyDefaultWorkspace(targetDeviceId: string): Promise<void> {
+    const spec = this.config.defaultWorkspace?.trim()
+    if (spec === undefined || spec.length === 0) return
+    try {
+      const workspaces = await this.listRemoteWorkspaces(targetDeviceId)
+      const match = workspaces.find((w) => w.title === spec)
+        ?? workspaces.find((w) => w.path === spec)
+        ?? workspaces.find((w) => w.workspaceId === spec)
+        ?? workspaces.find((w) => (w.title ?? '').includes(spec) || (w.path ?? '').includes(spec))
+      if (match === undefined) {
+        this.logger.warn('defaultWorkspace matched no remote workspace', { spec })
+        return
+      }
+      this.pendingWorkspaceSelection = { targetDeviceId, workspaceId: match.workspaceId }
+      this.logger.info('default workspace pre-selected', { title: match.title })
+    } catch (error) {
+      this.logger.warn('defaultWorkspace resolution failed', { code: safeErrorCode(error) })
     }
   }
 
@@ -399,8 +571,25 @@ export class ClientModeRuntime {
     return this.status()
   }
 
+  /**
+   * All mode changes (startup autoConnect, the reconnect watchdog, manual panel
+   * clicks) share one device identity: concurrent connects REPLACE each other at
+   * the relay (WebSocket 4003 CONNECTION_REPLACED) and can leave the modal and
+   * the link dead. Serialize them through one promise chain.
+   */
+  private modeLock: Promise<unknown> = Promise.resolve()
   async setMode(mode: HarnessMode, targetDeviceId?: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const run = this.modeLock.then(() => this.setModeInner(mode, targetDeviceId, signal))
+    this.modeLock = run.catch(() => undefined)
+    return run
+  }
+
+  private async setModeInner(mode: HarnessMode, targetDeviceId?: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
     if (mode === 'local') {
+      // A deliberate switch to local must not be undone by the liveness watchdog.
+      this.stopHeartbeat()
+      this.clearReconnect()
+      this.lastTargetDeviceId = undefined
       await this.closeCodexVirtual()
       this.proxySwitch?.selectLocal()
       await this.closePreview()
@@ -409,6 +598,7 @@ export class ClientModeRuntime {
       this.connected = undefined
       this.connectionProgress = undefined
       this.pendingWorkspaceSelection = undefined
+      this.mergedTarget = undefined
       await this.closeCodexStreams(previous?.client)
       await previous?.client.close().catch(() => undefined)
       this.logger.info('Harness target switched', { mode: 'local' })
@@ -522,7 +712,7 @@ export class ClientModeRuntime {
     const virtual = CodexVirtualHarness.remote(remote.client, {
       deviceId: remote.target.deviceId,
       name: remote.target.name,
-    }, harnessSessionGeneration(this.host?.localHarnessVersion?.()), new RemoteTypertGateway(remote.client))
+    }, harnessSessionGeneration(this.currentLocalHarnessVersion()), new RemoteTypertGateway(remote.client))
     let workspace: CodexVirtualWorkspaceView
     try {
       workspace = await virtual.selectWorkspace(workspaceId, signal)
@@ -579,10 +769,165 @@ export class ClientModeRuntime {
     return this.status()
   }
 
+  /**
+   * Fork S5: probe the tunnel periodically. Sleep/network-move leaves a
+   * half-open connection that never emits `close`, so the runtime would keep
+   * claiming "connected" while every call hangs.
+   */
+  private startHeartbeat(client: RemoteClientCore, targetDeviceId: string): void {
+    this.stopHeartbeat()
+    this.heartbeatFailures = 0
+    const timer = setInterval(() => { void this.checkTunnel(client) }, TUNNEL_HEARTBEAT_INTERVAL_MS)
+    timer.unref?.()
+    this.heartbeatTimer = timer
+    this.diag('heartbeat.start', { targetDeviceId: shortId(targetDeviceId) })
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== undefined) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = undefined
+    }
+    this.heartbeatInFlight = false
+    this.heartbeatFailures = 0
+  }
+
+  private async probeTunnel(client: RemoteClientCore): Promise<boolean> {
+    try {
+      await withTimeout(client.rpc('harness.transport.describe', {}), TUNNEL_PROBE_TIMEOUT_MS)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private async checkTunnel(client: RemoteClientCore): Promise<void> {
+    if (this.closed || this.connected?.client !== client || this.heartbeatInFlight) return
+    this.heartbeatInFlight = true
+    try {
+      let alive = await this.probeTunnel(client)
+      // One retry inside the same tick separates a slow moment from a dead tunnel.
+      if (!alive) {
+        await delay(2_000)
+        if (this.connected?.client !== client) return
+        alive = await this.probeTunnel(client)
+      }
+      if (alive) { this.heartbeatFailures = 0; return }
+      this.heartbeatFailures++
+      this.diag('heartbeat.failed', { failures: this.heartbeatFailures })
+      this.logger.warn('remote Harness tunnel did not answer the liveness probe', { failures: this.heartbeatFailures })
+      this.handleConnectionLost(client, 'heartbeat-timeout')
+    } finally {
+      this.heartbeatInFlight = false
+    }
+  }
+
+  /** Shared teardown for both a real close and a watchdog verdict. */
+  private handleConnectionLost(client: RemoteClientCore, reason: string): void {
+    if (this.connected?.client !== client) return
+    const deviceId = this.connected.target.deviceId
+    this.stopHeartbeat()
+    void this.closePreview()
+    this.connected = undefined
+    this.connectionProgress = undefined
+    this.pendingWorkspaceSelection = undefined
+    this.mergedTarget = undefined
+    void this.closeCodexVirtual()
+    this.proxySwitch?.selectLocal()
+    this.gatewaySwitch.selectLocal()
+    void client.close().catch(() => undefined)
+    this.diag('connection.lost', { reason, targetDeviceId: shortId(deviceId) })
+    this.logger.warn('remote Harness connection lost; falling back to local mode and reconnecting', {
+      reason,
+      targetDeviceId: shortId(deviceId),
+    })
+    this.scheduleReconnect()
+  }
+
+  private clearReconnect(): void {
+    if (this.reconnectTimer !== undefined) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = undefined
+    }
+    this.reconnectAttempts = 0
+  }
+
+  /** Restore a lost connection regardless of the startup autoConnect setting. */
+  private scheduleReconnect(): void {
+    if (this.closed || this.reconnectTimer !== undefined || this.connected !== undefined) return
+    const delayMs = RECONNECT_DELAYS_MS[Math.min(this.reconnectAttempts, RECONNECT_DELAYS_MS.length - 1)]!
+    this.reconnectAttempts++
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined
+      void this.runReconnect()
+    }, delayMs)
+    this.reconnectTimer.unref?.()
+    this.diag('reconnect.scheduled', { attempt: this.reconnectAttempts, delayMs })
+  }
+
+  private async runReconnect(): Promise<void> {
+    if (this.closed || this.connected !== undefined) return
+    const target = this.lastTargetDeviceId ?? this.config.autoConnectTarget
+    if (target === undefined || target.length === 0) {
+      this.scheduleAutoConnect()
+      return
+    }
+    try {
+      await this.setMode('remote', target)
+      this.reconnectAttempts = 0
+      this.diag('reconnect.done', { targetDeviceId: shortId(target) })
+      this.logger.info('remote Harness reconnected after a connection loss', { targetDeviceId: shortId(target) })
+    } catch (error) {
+      const raw = (error as { raw?: unknown })?.raw
+      this.diag('reconnect.failed', {
+        code: safeErrorCode(error),
+        message: String((error as Error)?.message ?? error).slice(0, 300),
+        // The transport's raw handshake failure is where the truth lives
+        // (Noise rejection, relay frame error), and it is credential-free.
+        raw: typeof raw === 'string' ? raw.slice(0, 300) : (raw === undefined ? undefined : String(raw).slice(0, 300)),
+      })
+      this.scheduleReconnect()
+    }
+  }
+
+  /** Bindings on this machine: the service when reachable, else dsh-sync's file mirror. */
+  private async readBoundPaths(): Promise<Array<{ title?: string; remotePath: string; localPath: string }>> {
+    // The file mirror wins: it carries each node's localPath (the service list()
+    // on older dsh-sync builds does not, and may be absent across fibers).
+    try {
+      const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+      const rows = JSON.parse(readFileSync(join(home, 'dsh-sync', 'bindings.json'), 'utf8')) as Array<{ title?: string; remotePath?: string; nodes?: Record<string, { localPath?: string } | string> }>
+      const mapped = rows
+        .filter((row) => Object.keys(row.nodes ?? {}).length > 0 && String(row.remotePath ?? '').length > 0)
+        .map((row) => {
+          const first = Object.values(row.nodes ?? {})[0]
+          const localPath = typeof first === 'string' ? first : first?.localPath ?? ''
+          return { title: row.title, remotePath: String(row.remotePath), localPath }
+        })
+      if (mapped.length > 0) return mapped
+    } catch { /* fall through to the service */ }
+    const service = this.syncService?.()
+    if (service?.list !== undefined) {
+      try {
+        const rows = await service.list()
+        return rows
+          .filter((row) => (row.nodes?.length ?? 0) > 0)
+          .map((row) => ({ title: row.slug, remotePath: row.remotePath, localPath: '' }))
+      } catch { return [] }
+    }
+    return []
+  }
+
   async close(): Promise<void> {
     await this.closePreview()
     if (this.closed) return
     this.closed = true
+    this.stopHeartbeat()
+    this.clearReconnect()
+    if (this.autoConnectTimer !== undefined) {
+      clearTimeout(this.autoConnectTimer)
+      this.autoConnectTimer = undefined
+    }
     this.proxySwitch?.selectLocal()
     await this.closePreview()
     this.gatewaySwitch.selectLocal()
@@ -770,7 +1115,29 @@ export class ClientModeRuntime {
   private selectRemoteTarget(remote: ConnectedRemote, transport = this.selectHarnessRemoteTransport(remote)): void {
     const target = { deviceId: remote.target.deviceId, name: remote.target.name }
     if (transport === 'remoteGateway') {
-      this.gatewaySwitch.selectRemote(this.remoteTypertGateway(remote), undefined, target)
+      // Fork S1: present local + remote hosts as ONE merged workspace list.
+      // Remote entries carry `remote:<deviceId>:` id tags and a [远端] title
+      // marker; every call is routed by id ownership. Local entries stay raw,
+      // so local workspaces/sessions run on this machine even while the UI is
+      // connected to the remote host.
+      const merged = new MergedHarnessTarget(
+        this.remoteTypertGateway(remote),
+        this.gatewaySwitch.local(),
+        remote.target.deviceId,
+        join(this.identities.directory, 'merged-debug.json'),
+        async () => (await this.readBoundPaths())
+          .map((row) => ({ remotePath: row.remotePath, localPath: row.localPath }))
+          .filter((row) => row.remotePath.length > 0),
+        join(this.identities.directory, 'workspace-order.json'),
+        {
+          rows: async () => (await this.readBoundPaths())
+            .filter((row) => row.remotePath.length > 0 && row.localPath.length > 0)
+            .map((row) => ({ remotePath: row.remotePath, localPath: row.localPath, title: row.title })),
+          forceCycle: async () => { await this.syncService?.()?.now?.() },
+        },
+      )
+      this.mergedTarget = merged
+      this.gatewaySwitch.selectRemote(merged, undefined, target)
       return
     }
     this.proxySwitch?.selectRemote(new RemoteHarnessApiProxy(remote.client, remote.harnessVersion).api, target)
@@ -781,7 +1148,7 @@ export class ClientModeRuntime {
   }
 
   private remoteTypertGateway(remote: ConnectedRemote): RemoteTypertGateway {
-    const localSessionGeneration = harnessSessionGeneration(this.host?.localHarnessVersion?.())
+    const localSessionGeneration = harnessSessionGeneration(this.currentLocalHarnessVersion())
     return new RemoteTypertGateway(
       remote.client,
       localSessionGeneration === 'v3' && remote.features.sessionFormat !== 3 ? 'legacy-to-v3' : undefined,
@@ -811,7 +1178,7 @@ export class ClientModeRuntime {
 
   private selectHarnessRemoteTransport(remote: ConnectedRemote): HarnessRemoteTransport {
     const localRemoteGateway = this.gatewaySwitch.supportsCarrier()
-    const localSessionGeneration = harnessSessionGeneration(this.host?.localHarnessVersion?.())
+    const localSessionGeneration = harnessSessionGeneration(this.currentLocalHarnessVersion())
     if (localRemoteGateway && remote.features.remoteGateway) {
       if (localSessionGeneration === 'v3' || remote.features.sessionFormat !== 3) return 'remoteGateway'
       throw new ClientModeError(
@@ -929,20 +1296,10 @@ export class ClientModeRuntime {
         'connected',
         connectedPreference === undefined ? undefined : [connectedPreference],
       )
-      connectedClient.onClose(() => {
-        if (this.connected?.client !== connectedClient) return
-        void this.closePreview()
-        this.connected = undefined
-        this.connectionProgress = undefined
-        this.pendingWorkspaceSelection = undefined
-        void this.closeCodexVirtual()
-        this.proxySwitch?.selectLocal()
-        this.gatewaySwitch.selectLocal()
-        void connectedClient.close().catch(() => undefined)
-        this.logger.warn('remote Harness transport closed; falling back to local mode', {
-          targetDeviceId: shortId(target.deviceId),
-        })
-      })
+      this.lastTargetDeviceId = target.deviceId
+      this.reconnectAttempts = 0
+      connectedClient.onClose(() => { this.handleConnectionLost(connectedClient, 'transport-closed') })
+      this.startHeartbeat(connectedClient, target.deviceId)
       const connectionDetails = await connectedTransport.connectionDetails().catch(() => undefined)
       this.logger.info('remote Harness transport ready', {
         targetDeviceId: shortId(target.deviceId),
@@ -974,6 +1331,24 @@ export class ClientModeRuntime {
       await client?.close().catch(() => undefined)
       throw error
     }
+  }
+
+  /**
+   * Manually reconnect the Remote client to its current or last target.
+   *
+   * The UI's Reconnect control is the host reconnect path in a Host build. A
+   * client-only build has no Host runtime, so the same control has to drive the
+   * client connection instead of throwing METHOD_NOT_ALLOWED.
+   */
+  async reconnectClient(): Promise<Record<string, unknown>> {
+    const target = this.connected?.target.deviceId ?? this.lastTargetDeviceId
+    if (target === undefined) {
+      throw new ClientModeError('INVALID_MESSAGE', 'No Remote Host has been selected yet.')
+    }
+    // Exactly the startup path: switch the Harness target to this Host. The
+    // auto-connect at startup goes through the same call, so a manual reconnect
+    // behaves identically instead of taking a separate code path.
+    return this.setMode('remote', target)
   }
 
   private async ensureConnected(targetDeviceId: string, signal?: AbortSignal): Promise<ConnectedRemote> {
@@ -1025,6 +1400,7 @@ export class ClientModeRuntime {
   async handleControl(endpoint: string, payload: unknown, signal: AbortSignal): Promise<RpcResult<unknown>> {
     try {
       if (endpoint === 'status') return ok(await this.detailedStatus())
+      if (endpoint === 'reconnect') return ok(await this.reconnectClient())
       if (endpoint === 'devices') return ok(await this.devices())
       if (endpoint === 'client.account.login') {
         const value = record(payload)
@@ -1079,6 +1455,98 @@ export class ClientModeRuntime {
           throw new ClientModeError('INVALID_MESSAGE', 'A Host and working directory are required.')
         }
         return ok(await this.openRemoteWorkspace(value.targetDeviceId, value.path, signal))
+      }
+      if (endpoint === 'merged.debug') {
+        // Fork S3 diagnostics: what the merged gateway target actually saw.
+        return ok({
+          mode: this.connected === undefined ? 'local' : 'remote',
+          targetDeviceId: this.connected?.target.deviceId,
+          autoConnect: this.config.autoConnect,
+          defaultWorkspace: this.config.defaultWorkspace,
+          pendingSelection: this.pendingWorkspaceSelection,
+          merged: this.mergedTarget?.debugSnapshot() ?? null,
+        })
+      }
+      if (endpoint === 'ui.diag') {
+        // The page reports what it actually injected / clicked; written next to
+        // the merged diagnostics so a headless `node_exec` can read it.
+        try {
+          const value = record(payload)
+          const path = join(this.identities.directory, 'ui-diag.json')
+          const previous = existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as unknown[]) : []
+          const entries = [...(Array.isArray(previous) ? previous : []), { at: new Date().toISOString(), ...value }].slice(-300)
+          writeFileSync(path, JSON.stringify(entries, null, 2))
+        } catch { /* diagnostics must never break the UI */ }
+        return ok({ written: true })
+      }
+      if (endpoint === 'sync.binding') {
+        // Fork S7: what is this workspace already bound to on THIS machine?
+        const value = record(payload)
+        const wanted = typeof value.workspaceTitle === 'string' ? value.workspaceTitle.trim() : ''
+        if (wanted.length === 0) throw new ClientModeError('INVALID_MESSAGE', 'A workspace title is required.')
+        const rows = await this.readBoundPaths()
+        const stripped = (text: string | undefined): string => (text ?? '').replace(/(?:\[云端\]|\[远端\])\s*/, '')
+        const match = rows.find((row) => stripped(String(row.title ?? '')) === wanted)
+          ?? rows.find((row) => String(row.title ?? '') === wanted)
+          ?? rows.find((row) => String(row.remotePath ?? '').endsWith(wanted))
+        return ok({ bound: match !== undefined, remotePath: match?.remotePath, localPath: match?.localPath })
+      }
+      if (endpoint === 'directory.pick') {
+        // Fork S6: open the LOCAL Host's OS folder chooser for the sync dialog.
+        const capability = this.pickerService?.()?.capability()
+        if (capability?.kind !== 'native' || capability.pick === undefined) {
+          throw new ClientModeError('UNSUPPORTED', 'This Host has no native folder chooser; type the path instead.')
+        }
+        const picked = await capability.pick(new AbortController().signal)
+        return ok({ path: picked })
+      }
+      if (endpoint === 'file.stage') {
+        // Fork S10: chat attachments in merged mode hit the LOCAL web server
+        // (apiProxy is not switched on the remoteGateway carrier), so the remote
+        // session never sees the bytes. Stage the upload into the bound sync
+        // folder's uploads/ dir, force a cycle, and hand back the REMOTE path.
+        const value = record(payload)
+        const name = typeof value.name === 'string' ? value.name.replace(/[\\/:*?"<>|]/g, '_') : ''
+        const b64 = typeof value.base64 === 'string' ? value.base64 : ''
+        if (name.length === 0 || b64.length === 0) throw new ClientModeError('INVALID_MESSAGE', 'name and base64 are required.')
+        const bytes = Buffer.from(b64, 'base64')
+        if (bytes.length === 0 || bytes.length > 16 * 1024 * 1024) throw new ClientModeError('INVALID_MESSAGE', 'File must be between 1 byte and 16 MB.')
+        const rows = await this.readBoundPaths()
+        const wanted = typeof value.title === 'string' ? value.title.replace(/^\s*\[[^\]]*\]\s*/, '').replace(/^\s*云端Harness\s*/i, '').trim() : ''
+        const row = (wanted.length > 0 ? rows.find((r) => String(r.title ?? '').replace(/^\s*\[[^\]]*\]\s*/, '').trim() === wanted) : undefined)
+          ?? rows.find((r) => String(r.localPath ?? '').length > 0 && String(r.remotePath ?? '').length > 0 && !/bible/i.test(String(r.title ?? '')))
+        if (row === undefined || String(row.localPath).length === 0) throw new ClientModeError('NOT_FOUND', 'No synced workspace is bound for staging.')
+        const dir = join(String(row.localPath), 'uploads')
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(join(dir, name), bytes)
+        void this.syncService?.()?.now?.().catch?.(() => undefined)
+        return ok({ staged: true, remotePath: `${String(row.remotePath).replace(/\/+$/, '')}/uploads/${name}`, localPath: join(dir, name), size: bytes.length })
+      }
+      if (endpoint === 'sync.bind') {
+        // Fork S4: a workspace menu entry asks THIS machine to bind one of the
+        // connected Host's workspaces to a local folder.
+        const value = record(payload)
+        const wanted = typeof value.workspaceTitle === 'string' ? value.workspaceTitle.trim() : ''
+        const localPath = typeof value.localPath === 'string' ? value.localPath.trim() : ''
+        if (wanted.length === 0 || localPath.length === 0) {
+          throw new ClientModeError('INVALID_MESSAGE', 'A workspace title and a local path are required.')
+        }
+        const connected = this.connected
+        if (connected === undefined) throw new ClientModeError('HOST_OFFLINE', 'Not connected to a Host; connect first.')
+        const service = this.syncService?.()
+        if (service === undefined) {
+          throw new ClientModeError('UNSUPPORTED', 'dsh-sync is not installed in this Host, so nothing can be bound.')
+        }
+        const workspaces = await this.listRemoteWorkspaces(connected.target.deviceId)
+        const stripped = (text: string | undefined): string => (text ?? '').replace(/(?:\[云端\]|\[远端\])\s*/, '')
+        const match = workspaces.find((w) => w.title === wanted)
+          ?? workspaces.find((w) => stripped(w.title) === wanted)
+          ?? workspaces.find((w) => (w.title ?? '').includes(wanted) || (w.path ?? '').includes(wanted))
+        if (match === undefined) {
+          throw new ClientModeError('NOT_FOUND', `No workspace on the connected Host matches “${wanted}”.`)
+        }
+        const result = await service.bind({ remotePath: match.path, workspacePath: match.path, localPath, title: stripped(match.title) })
+        return ok(result)
       }
       if (endpoint === 'codex.workspace.open') {
         const value = record(payload)
@@ -1174,6 +1642,7 @@ export class ClientModeRuntime {
         if (value.mode !== 'local' && value.mode !== 'remote') throw new ClientModeError('INVALID_MESSAGE', 'Mode must be local or remote.')
         return ok(await this.setMode(value.mode, typeof value.targetDeviceId === 'string' ? value.targetDeviceId : undefined, signal))
       }
+      this.diag('control.unknown', { endpoint, plane: 'client' })
       throw new ClientModeError('METHOD_NOT_FOUND', 'The remote-mode control method does not exist.')
     } catch (error) {
       return fail(error)

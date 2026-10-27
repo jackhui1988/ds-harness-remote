@@ -45,6 +45,23 @@ export interface TypertGatewayLike {
   wireStream?: TypertGatewayWireStreamLike
 }
 
+/**
+ * Host-side Peer a release's Gateway may require for carrier calls.
+ *
+ * dsh ≥0.2.1 made `dispatchRpc`/`openWireStream` dereference their `peer`
+ * argument (`assertPeerLive(peer, endpoint)` reads `peer.signal`); passing
+ * `undefined` there aborts every forwarded Remote call with `gateway/internal`.
+ * The shape matches `PeerScope` in `@deepseek-ai/dsh-typert-protocol`.
+ */
+export interface LocalCarrierPeer {
+  readonly id: string
+  readonly ctx: unknown
+  readonly principal: { readonly kind: 'owner' }
+  readonly signal: AbortSignal
+  readonly interactions: 'answer'
+  dispose(): Promise<void>
+}
+
 /** Carrier-level face captured from the alpha Gateway before target switching. */
 export interface LocalTypertGateway extends TypertGatewayLike {
   dispatch(endpoint: string, payload: unknown, signal: AbortSignal): Promise<TypertRpcResult>

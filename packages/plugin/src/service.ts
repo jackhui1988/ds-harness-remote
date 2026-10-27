@@ -390,26 +390,7 @@ export class HostPluginRuntime {
   }
 
   private async readHarnessVersion(): Promise<string | undefined> {
-    let reportedVersion: string | undefined
-    let errorCode: string | undefined
-    try {
-      const response = await this.apiProxy?.host.describe({ rpcId: randomUUID() as never, payload: {} })
-      if (response === undefined) throw new Error('ApiProxy is unavailable')
-      if (!response.result.ok) {
-        errorCode = response.result.error.code
-      } else {
-        reportedVersion = normalizeHarnessVersion(response.result.value.version)
-      }
-    } catch {
-      // Older Harness builds may not expose host.describe.
-    }
-    const distributionVersion = reportedVersion === undefined || reportedVersion === '0.0.1'
-      ? await readHarnessDistributionVersion()
-      : undefined
-    const version = selectHarnessVersion(reportedVersion, distributionVersion)
-    if (version !== undefined) return version
-    this.logger.warn('Harness version is unavailable', errorCode === undefined ? undefined : { code: errorCode })
-    return undefined
+    return readLocalHarnessVersion(this.apiProxy, (message, data) => this.logger.warn(message, data))
   }
 
   private hostCapabilities(): string[] {
@@ -457,4 +438,44 @@ function shortId(value: string): string { return value.length <= 12 ? value : `$
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+
+/**
+ * Read the local Harness CLI version without a Host runtime.
+ *
+ * The Remote client needs this to pick the Typert session generation
+ * (v1 vs v3) it presents to a peer. Host builds read it from the running
+ * HostPluginRuntime; the client-only artifact has no Host runtime, so it
+ * resolves the same fact directly from the ApiProxy (falling back to the
+ * distribution manifest).
+ *
+ * @param apiProxy - Harness ApiProxy, when the profile exposes one.
+ * @param warn - Diagnostics sink for an unresolvable version.
+ * @returns The normalized Harness version, or undefined when unknown.
+ */
+export async function readLocalHarnessVersion(
+  apiProxy: ApiProxy | undefined,
+  warn?: (message: string, data?: Record<string, unknown>) => void,
+): Promise<string | undefined> {
+  let reportedVersion: string | undefined
+  let errorCode: string | undefined
+  try {
+    const response = await apiProxy?.host.describe({ rpcId: randomUUID() as never, payload: {} })
+    if (response === undefined) throw new Error('ApiProxy is unavailable')
+    if (!response.result.ok) {
+      errorCode = response.result.error.code
+    } else {
+      reportedVersion = normalizeHarnessVersion(response.result.value.version)
+    }
+  } catch {
+    // Older Harness builds may not expose host.describe.
+  }
+  const distributionVersion = reportedVersion === undefined || reportedVersion === '0.0.1'
+    ? await readHarnessDistributionVersion()
+    : undefined
+  const version = selectHarnessVersion(reportedVersion, distributionVersion)
+  if (version !== undefined) return version
+  warn?.('Harness version is unavailable', errorCode === undefined ? undefined : { code: errorCode })
+  return undefined
 }

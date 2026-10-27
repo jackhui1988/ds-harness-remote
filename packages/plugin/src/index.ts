@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ApiProxy } from '@deepseek-ai/dsh-host-apiproxy/api'
 // Type-only: pulls the `ctx.settings` Context merge and the rc.1 forms type.
 import type { SettingsForms } from '@deepseek-ai/dsh-settings'
-import { ClientModeRuntime, type HostConnectionHandle } from './client-runtime.js'
+import { ClientModeRuntime, type DirectoryPickServiceLike, type HostConnectionHandle, type SyncBindServiceLike } from './client-runtime.js'
+import { CLIENT_ONLY_BUILD } from './build-flags.js'
+import { harnessSessionGeneration } from './harness-version.js'
 import {
   Config,
   DEFAULT_REMOTE_SERVER_URL,
@@ -16,10 +19,10 @@ import { PluginControlRuntime, type PluginSettingsBinding } from './control-runt
 import type { HostWebServerLike } from './control-route.js'
 import { IdentityStore, serverStorageDirectory } from './identity-store.js'
 import { SafeLogger } from './logging.js'
-import { HostPluginRuntime } from './service.js'
+import { HostPluginRuntime, readLocalHarnessVersion } from './service.js'
 import { ClientServerApi } from './server-api.js'
 import { ServerCredentialStore } from './server-credentials.js'
-import type { TypertGatewayLike } from './typert-gateway-contract.js'
+import type { LocalCarrierPeer, TypertGatewayLike } from './typert-gateway-contract.js'
 import { subprocessTerminalSpawner, type HostSubprocessLike } from './codex-workspace-bridge.js'
 import { TypertGatewaySwitch } from './typert-gateway-switch.js'
 import type { FileViewerHostServiceLike } from './file-viewer-bridge.js'
@@ -34,6 +37,33 @@ declare module '@deepseek-ai/cordis' {
     dshRemote: HostPluginRuntime
     dshRemoteClient: ClientModeRuntime
     typertGateway: TypertGatewayLike
+  }
+}
+
+/**
+ * Build the Host-side Peer every forwarded Remote call speaks for.
+ *
+ * dsh ≥0.2.1 hands `peer` to the carrier and dereferences it
+ * (`assertPeerLive` reads `peer.signal`), so the Host bridge must supply one.
+ * All relayed clients share this single owner Principal; per-connection
+ * authorization still happens inside the plugin's own channel.
+ * @param ctx - plugin Context owning the Peer lifetime.
+ * @returns a Peer whose signal aborts when the plugin unloads.
+ */
+function createHostCarrierPeer(ctx: Context): LocalCarrierPeer {
+  const lifetime = new AbortController()
+  ctx.effect(() => () => {
+    lifetime.abort(new Error('ds-harness-remote carrier Peer disposed'))
+  }, 'ds-harness-remote: carrier Peer lifetime')
+  return {
+    id: randomUUID(),
+    ctx,
+    principal: { kind: 'owner' },
+    signal: lifetime.signal,
+    interactions: 'answer',
+    dispose: async () => {
+      lifetime.abort(new Error('ds-harness-remote carrier Peer disposed'))
+    },
   }
 }
 
@@ -172,9 +202,15 @@ async function activate(
   const resolvedConfig = resolveConfig(settingsBinding?.get() ?? readConfig())
   // dsh-TUI has no settings UI or browser connection. In that profile the
   // QR-authorized Host is enabled against the hosted Server by default.
-  const config: ResolvedConfig = connection === undefined && resolvedConfig.serverUrl === undefined
+  const seeded: ResolvedConfig = connection === undefined && resolvedConfig.serverUrl === undefined
     ? { ...resolvedConfig, serverUrl: DEFAULT_REMOTE_SERVER_URL }
     : resolvedConfig
+  // Client-only artifact: the profile may still carry `role: host`/`both`, but
+  // this build never registers a Host, so force the client role and drop the
+  // host-control switch from the effective view.
+  const config: ResolvedConfig = CLIENT_ONLY_BUILD
+    ? { ...seeded, role: 'client', hostControl: { enabled: false } }
+    : seeded
   const defaultIdentityDirectory = new IdentityStore().directory
   if (!config.enabled) {
     if (connection !== undefined) {
@@ -192,30 +228,35 @@ async function activate(
     warn: message => { ctx.logger.warn(message); console.warn(message) },
     error: message => { ctx.logger.error(message); console.error(message) },
   }, config.logLevel)
-  const hostIdentities = new IdentityStore({
-    directory: config.serverUrl === undefined
-      ? defaultIdentityDirectory
-      : serverStorageDirectory(defaultIdentityDirectory, config.serverUrl, 'host'),
-  })
+  // Client-only artifact: never advertise this machine as a Remote Host.
+  const hostIdentities = CLIENT_ONLY_BUILD
+    ? undefined
+    : new IdentityStore({
+      directory: config.serverUrl === undefined
+        ? defaultIdentityDirectory
+        : serverStorageDirectory(defaultIdentityDirectory, config.serverUrl, 'host'),
+    })
   const apiProxy = ctx.get('apiProxy') as ApiProxy | undefined
   // The official Typert gateway (`typertGateway` from dsh-api-gateway) is the
   // dispatch path behind `/api/commands/*` on the host. It is an explicit
   // activation dependency so a peer bridge never silently omits commands.
   const nativeTypertGateway = ctx.get('typertGateway') as TypertGatewayLike
-  const localTypertGateway = new TypertGatewaySwitch(nativeTypertGateway).local()
+  const localTypertGateway = new TypertGatewaySwitch(nativeTypertGateway).local(createHostCarrierPeer(ctx))
   // The Host `subprocess` service owns PTY allocation, containment, and process
   // termination for remote terminals. Profiles without it fall back to the plain
   // pipe spawner inside the bridge.
   const subprocess = ctx.get('subprocess', false) as HostSubprocessLike | undefined
-  const runtime = new HostPluginRuntime(
-    config,
-    hostIdentities,
-    apiProxy,
-    logger,
-    localTypertGateway,
-    () => ctx.get('fileViewerHost') as FileViewerHostServiceLike | undefined,
-    subprocess === undefined ? undefined : subprocessTerminalSpawner(subprocess),
-  )
+  const runtime = CLIENT_ONLY_BUILD || hostIdentities === undefined
+    ? undefined
+    : new HostPluginRuntime(
+      config,
+      hostIdentities,
+      apiProxy,
+      logger,
+      localTypertGateway,
+      () => ctx.get('fileViewerHost') as FileViewerHostServiceLike | undefined,
+      subprocess === undefined ? undefined : subprocessTerminalSpawner(subprocess),
+    )
 
   let clientRuntime: ClientModeRuntime | undefined
   const hostControl = runtime
@@ -223,6 +264,18 @@ async function activate(
     const clientIdentities = new IdentityStore({
       directory: serverStorageDirectory(defaultIdentityDirectory, config.serverUrl, 'client'),
     })
+    // Session-format negotiation needs the local Harness version. Host builds
+    // read it from the Host runtime they start; the client-only artifact has no
+    // Host runtime, so it resolves the same fact from the ApiProxy directly.
+    const localHarnessVersion = CLIENT_ONLY_BUILD
+      ? await readLocalHarnessVersion(apiProxy, (message, data) => logger.warn(message, data))
+      : undefined
+    if (CLIENT_ONLY_BUILD) {
+      logger.info('client-only build: local Harness session generation', {
+        version: localHarnessVersion ?? null,
+        generation: harnessSessionGeneration(localHarnessVersion),
+      })
+    }
     clientRuntime = new ClientModeRuntime(
       config,
       clientIdentities,
@@ -231,6 +284,10 @@ async function activate(
       nativeTypertGateway,
       logger,
       hostControl,
+      () => ctx.get('dshSync') as SyncBindServiceLike | undefined,
+      () => ctx.get('directoryPicker') as DirectoryPickServiceLike | undefined,
+      undefined,
+      () => localHarnessVersion,
     )
   }
 
@@ -238,15 +295,15 @@ async function activate(
     ? undefined
     : new PluginControlRuntime(config, defaultIdentityDirectory, settingsBinding, clientRuntime, hostControl)
 
-  ctx.provide('dshRemote', runtime)
+  if (runtime !== undefined) ctx.provide('dshRemote', runtime)
   if (clientRuntime !== undefined) ctx.provide('dshRemoteClient', clientRuntime)
-  const tuiTarget: TuiRemoteTarget = { runtime, config }
+  const tuiTarget: TuiRemoteTarget | undefined = runtime === undefined ? undefined : { runtime, config }
   if (tuiBinding !== undefined) tuiBinding.target = tuiTarget
   await disableLegacyLoaderEntries(ctx, logger)
   await ctx.effect(async () => {
     const disposeControl = controlRuntime?.register(connection!, webServer)
     try {
-      await runtime.start()
+      if (runtime !== undefined) await runtime.start()
       if (clientRuntime !== undefined) {
         await clientRuntime.start()
       } else {
@@ -258,17 +315,17 @@ async function activate(
         })
       }
     } catch (error) {
-      if (tuiBinding?.target === tuiTarget) tuiBinding.target = undefined
+      if (tuiTarget !== undefined && tuiBinding?.target === tuiTarget) tuiBinding.target = undefined
       await disposeControl?.()
       await clientRuntime?.close()
-      await runtime.close()
+      await runtime?.close()
       throw error
     }
     return async () => {
-      if (tuiBinding?.target === tuiTarget) tuiBinding.target = undefined
+      if (tuiTarget !== undefined && tuiBinding?.target === tuiTarget) tuiBinding.target = undefined
       await disposeControl?.()
       await clientRuntime?.close()
-      await runtime.close()
+      await runtime?.close()
     }
   }, 'dsh-remote lifecycle')
 }
