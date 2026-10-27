@@ -218,12 +218,23 @@ export interface SessionHistoryPage {
   events: HistoryEntry[]
   hasMore: boolean
   activeTurnId?: string
+  throughSeq?: number
 }
 
 export interface ChatItemBase {
   id: string
   sessionId: string
   createdAt: number
+  /** Authoritative event coordinates; absent on optimistic/non-timestamped frames. */
+  nativeSeq?: number
+  nativeTime?: number
+  /** First event position, retained when a tool result updates the same row. */
+  nativeOrderSeq?: number
+  /** Latest update, including the carrier's fractional transient chunk positions. */
+  nativeRevisionSeq?: number
+  turn?: string
+  /** Authoritative turn/end evidence; no reply sequence is replaced by this event. */
+  turnEnd?: { reason: 'completed' | 'stopped' | 'failed'; time: number }
 }
 
 export interface ChatMessage extends ChatItemBase {
@@ -238,6 +249,9 @@ export interface ChatMessage extends ChatItemBase {
   streamingPhase?: 'reasoning' | 'text'
   /** Native session.prompt rpcId used to reconcile an optimistic user message. */
   requestRpcId?: string
+  context?: boolean
+  feedback?: 'positive' | 'negative'
+  usage?: { inputTokens: number; outputTokens: number; totalTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; reasoningTokens?: number }
 }
 
 export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
@@ -271,6 +285,8 @@ export interface ImageAttachmentLimits {
 export interface ToolActivity extends ChatItemBase {
   kind: 'tool'
   toolName: string
+  /** Original official tool name, separate from its localized display title. */
+  toolKey?: string
   images?: ChatImage[]
   arguments?: string
   summary?: string
@@ -341,6 +357,10 @@ export interface NativeSessionEvent {
 export interface MuxFrame {
   type: string
   sessionId?: string
+  turn?: string | number
+  key?: string
+  value?: unknown
+  seq?: number
   event?: NativeSessionEvent
   view?: unknown
   lastSeq?: number

@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest'
 import type { ChatItem, MuxStreamFrame, NativeSessionEvent } from '../src/types'
 import { applyMuxFrame, applyMuxFrameToMessages, foldHistory, sessionRunningForMuxFrame } from '../src/state/event-reducer'
 
+let syntheticSeq = 0
 function sessionEvent(event: Partial<NativeSessionEvent> & { type: string; data: Record<string, unknown> }): NativeSessionEvent {
+  const seq = event.seq ?? syntheticSeq
+  syntheticSeq = Math.max(syntheticSeq, seq + 1)
   return {
-    seq: 0,
+    seq,
     time: 1786000000000,
     ...event,
   } as NativeSessionEvent
@@ -15,6 +18,16 @@ function frame(rpcId: string, payload: { type: string } & Record<string, unknown
 }
 
 describe('remote mux frame reducer', () => {
+  it('retains real system and injected context only when trajectory capture is requested', () => {
+    const events = [sessionEvent({ type: 'system/message', seq: 1, data: { message: { id: 'sys', content: [{ type: 'text', text: 'system' }] } } }), sessionEvent({ type: 'user/message', seq: 2, data: { message: { id: 'ctx', source: { kind: 'plugin' }, content: [{ type: 'text', text: 'context' }] } } })]
+    expect(foldHistory(events.map(event => ({ event })), 's1', true)).toMatchObject([{ role: 'system', context: false, text: 'system' }, { role: 'system', context: true, text: 'context' }])
+  })
+  it('retains native timestamp, exact fork sequence and usage without guessing missing totals', () => {
+    const event = sessionEvent({ type: 'assistant/message', seq: 42, time: 123456, data: { turn: 3, step: 2, usage: { inputTokens: 10, outputTokens: 5, totalTokens: 20 }, message: { id: 'm1', content: [{ type: 'text', text: 'answer' }] } } })
+    expect(foldHistory([{ event }], 's1')[0]).toMatchObject({ createdAt: 123456, nativeTime: 123456, nativeSeq: 42, turn: '3', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 20 } })
+    const missing = sessionEvent({ ...event, data: { ...event.data, usage: undefined } })
+    expect(foldHistory([{ event: missing }], 's1')[0]).not.toHaveProperty('usage')
+  })
   it('projects Harness turn lifecycle into the session running state', () => {
     const start = frame('', {
       type: 'session/event',
@@ -36,6 +49,37 @@ describe('remote mux frame reducer', () => {
     })
     expect(sessionRunningForMuxFrame(step)).toBeUndefined()
   })
+
+  it('settles an older stream at turn/start without changing its reply anchor', () => {
+    const original: ChatItem[] = [{ kind: 'message', id: 'old', sessionId: 's1', role: 'assistant',
+      text: 'partial', streaming: true, turn: '3', createdAt: 1000, nativeSeq: 10, nativeTime: 1000 }]
+    const start = sessionEvent({ type: 'turn/start', seq: 20, time: 2000, data: { turn: 4 } })
+    expect(applyMuxFrame(original, frame('', { type: 'session/event', sessionId: 's1', event: start }))[0])
+      .toMatchObject({ streaming: false, nativeSeq: 10, nativeTime: 1000, turn: '3' })
+  })
+
+  it.each([
+    ['completed', 'completed'], ['aborted', 'stopped'], ['interrupted', 'stopped'],
+    ['error', 'failed'], ['blocked', 'failed'], ['max-tokens', 'failed'], ['forked', 'failed'],
+  ] as const)(
+    'retains %s turn-end evidence without moving message and tool sequence anchors', (kind, reason) => {
+      const events = [
+        sessionEvent({ type: 'assistant/message', seq: 10, time: 1000, data: { turn: 3, step: 1, message: { id: 'reply', content: [{ type: 'text', text: 'Working' }] } } }),
+        sessionEvent({ type: 'tool/call', seq: 11, time: 1100, data: { turn: 3, name: 'bash', callId: 'call', arguments: '{"command":"true"}' } }),
+        sessionEvent({ type: 'assistant/message', seq: 12, time: 1200, data: { turn: 4, step: 1, message: { id: 'other', content: [{ type: 'text', text: 'Another turn' }] } } }),
+      ]
+      const original = foldHistory(events.map(event => ({ event })), 's1')
+      const end = sessionEvent({ type: 'turn/end', seq: 13, time: 1300, data: { turn: 3, reason: { kind } } })
+      const live = applyMuxFrame(original, frame('', { type: 'session/event', sessionId: 's1', event: end }))
+      const history = foldHistory([...events, end].map(event => ({ event })), 's1')
+      expect(live).toEqual(history)
+      expect(live.slice(0, 2).map(item => item.turnEnd)).toEqual([{ reason, time: 1300 }, { reason, time: 1300 }])
+      expect(live.map(item => item.nativeSeq)).toEqual([10, 11, 12])
+      expect(live.map(item => item.nativeTime)).toEqual([1000, 1100, 1200])
+      expect(live[2]).toBe(original[2])
+      expect(live[1]).toMatchObject({ toolKey: 'bash', state: 'failed' })
+    },
+  )
 
   it('assembles streaming assistant chunks into a finalized message', () => {
     const chunk: MuxStreamFrame = frame('', {
@@ -380,5 +424,26 @@ describe('remote mux frame reducer', () => {
     expect(items).toMatchObject([{ kind: 'question', frameRpcId: 'rpc-question-1', questions: [{ id: 'q1' }] }])
     items = applyMuxFrame(items, resolved)
     expect(items).toMatchObject([{ kind: 'question', outcome: 'answered' }])
+  })
+
+  it('settles approval and question requests when their owning turn ends', () => {
+    const tool = sessionEvent({ type: 'tool/call', seq: 10, data: { turn: 3, name: 'bash', callId: 'call' } })
+    const current = foldHistory([{ event: tool }], 's1')
+    const approval = frame('rpc-approval-2', {
+      type: 'approval/requested', sessionId: 's1', approvalId: 'a2', toolName: 'bash',
+    })
+    const question = frame('rpc-question-2', {
+      type: 'question/requested', sessionId: 's1', questions: [{ id: 'q2', question: 'Continue?' }],
+    })
+    const end = frame('', {
+      type: 'session/event', sessionId: 's1',
+      event: sessionEvent({ type: 'turn/end', seq: 13, data: { turn: 3, reason: { kind: 'aborted' } } }),
+    })
+    const items = applyMuxFrame(applyMuxFrame(applyMuxFrame(current, approval), question), end)
+    expect(items).toMatchObject([
+      { kind: 'tool', state: 'failed' },
+      { kind: 'approval', turn: '3', outcome: 'unavailable' },
+      { kind: 'question', turn: '3', outcome: 'cancelled' },
+    ])
   })
 })
