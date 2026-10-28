@@ -47,6 +47,7 @@ const ALL_REMOTE_COMMANDS: RemoteCommandSupport = { execute: true, list: true }
 /** Keeps the official Gateway object stable while its selected Host changes. */
 export class TypertGatewaySwitch {
   private readonly gateway: TypertGatewayLike
+  private borrowedLocal?: LocalTypertGateway
   private readonly runtime: RuntimeGateway
   private readonly originalInvoke: TypertGatewayLike['invoke']
   private readonly localInvoke: TypertGatewayLike['invoke']
@@ -77,6 +78,20 @@ export class TypertGatewaySwitch {
 
   /** Original local dispatcher, used by the Host bridge without switch recursion. */
   local(peer?: unknown): LocalTypertGateway {
+    // dsh >= 0.2.1 dereferences the calling Peer inside the local carrier
+    // (`assertPeerLive` reads `peer.signal`). Callers that legitimately have no
+    // peer of their own (the merged view's local half) can borrow the Host's
+    // peer factory, which index.ts registers on the native gateway.
+    if (peer === undefined) {
+      if (this.borrowedLocal !== undefined) return this.borrowedLocal
+      const factory = (this.gateway as { createPeer?: () => LocalTypertGateway }).createPeer
+      if (typeof factory === 'function') {
+        try {
+          this.borrowedLocal = factory()
+          return this.borrowedLocal
+        } catch { /* fall through to the peerless path */ }
+      }
+    }
     const invoke: RemoteInvoke = request => this.localInvoke({ ...request, ...(peer === undefined ? {} : { peer }) })
     const dispatch: CarrierDispatch = this.localDispatch === undefined ? (async (endpoint, payload, signal) => {
       try {

@@ -1,4 +1,4 @@
-import * as DshConnection from '@deepseek-ai/dsh-client-connection'
+import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only: pulls the `ctx.settings` Context merge and the rc.1 forms type.
 import type { SettingsForms } from '@deepseek-ai/dsh-settings'
@@ -163,6 +163,27 @@ export function apply(ctx: Context, entry: EntryConfig | ConfigShape | undefined
   }
 }
 
+type PeerInstanceLike = { dispose?(): unknown }
+type PeerConstructorLike = new (ctx: Context, options?: unknown) => PeerInstanceLike
+
+/**
+ * Resolve the harness Peer constructor without a hard dependency on the
+ * `@deepseek-ai/dsh-client-connection` package. A pnpm-installed plugin can see
+ * it, but a hand-extracted Desktop artifact cannot: its module resolution stops
+ * at the profile's node_modules, while the harness lives inside app.asar. A
+ * static import there fails the whole plugin (the Desktop host then cannot
+ * start, and the shell reports "desktop welcome: Web authentication failed").
+ */
+async function loadPeerConstructor(): Promise<PeerConstructorLike | undefined> {
+  try {
+    const mod = await import('@deepseek-ai/dsh-client-connection') as Record<string, unknown>
+    const candidate = typeof mod.Peer === 'function' ? mod.Peer : mod.OperatorPeer
+    return typeof candidate === 'function' ? candidate as PeerConstructorLike : undefined
+  } catch {
+    return undefined
+  }
+}
+
 async function activate(
   ctx: Context,
   readConfig: () => ConfigInput,
@@ -212,12 +233,9 @@ async function activate(
   const localTypertGateway = hostGateway.local()
   // Only the authenticated ConnectionController callback creates these owner
   // peers. Never share a browser Peer or accept a principal from the tunnel.
-  const connectionExports = DshConnection as Record<string, unknown>
-  const PeerConstructor = (typeof connectionExports.Peer === 'function'
-    ? connectionExports.Peer
-    : connectionExports.OperatorPeer) as (new (ctx: Context, options?: unknown) => { dispose(): unknown }) | undefined
-  if (typeof PeerConstructor === 'function') {
-    localTypertGateway.createPeer = () => {
+  const PeerConstructor = await loadPeerConstructor()
+  localTypertGateway.createPeer = () => {
+    if (PeerConstructor !== undefined) {
       const peer = new PeerConstructor(ctx, { principal: { kind: 'owner' } })
       return {
         ...hostGateway.local(peer),
@@ -226,7 +244,31 @@ async function activate(
         },
       }
     }
+    // Fallback for builds whose harness packages are not resolvable from the
+    // plugin directory (a manually installed Desktop artifact): a plain Peer
+    // with the same shape `assertPeerLive` expects.
+    const lifetime = new AbortController()
+    ctx.effect(() => () => lifetime.abort(new Error('ds-harness-remote carrier Peer disposed')), 'ds-harness-remote: carrier Peer lifetime')
+    const peer = {
+      id: randomUUID(),
+      ctx,
+      principal: { kind: 'owner' } as const,
+      signal: lifetime.signal,
+      interactions: 'answer' as const,
+      dispose: async () => { lifetime.abort(new Error('ds-harness-remote carrier Peer disposed')) },
+    }
+    return {
+      ...hostGateway.local(peer),
+      dispose: async () => { lifetime.abort(new Error('ds-harness-remote carrier Peer disposed')) },
+    }
   }
+  // Other fibers (the Remote client's own TypertGatewaySwitch, which drives the
+  // merged view's local half) have no Peer of their own. Expose the Host's peer
+  // factory on the native gateway so their local carrier calls satisfy
+  // dsh >= 0.2.1's `assertPeerLive` instead of failing with
+  // "Cannot read properties of undefined (reading 'signal')".
+  ;(nativeTypertGateway as unknown as Record<string, unknown>).createPeer = () => localTypertGateway.createPeer?.()
+
   // The Host `subprocess` service owns PTY allocation, containment, and process
   // termination for remote terminals. Profiles without it fall back to the plain
   // pipe spawner inside the bridge.

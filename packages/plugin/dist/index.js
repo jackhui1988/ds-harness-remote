@@ -54699,7 +54699,7 @@ var require_addon_serialize = __commonJS({
 });
 
 // src/index.ts
-import * as DshConnection from "@deepseek-ai/dsh-client-connection";
+import { randomUUID as randomUUID18 } from "node:crypto";
 
 // src/client-runtime.ts
 import { existsSync as existsSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync2, writeFileSync as writeFileSync2 } from "node:fs";
@@ -76855,6 +76855,7 @@ var LOCAL_ONLY_NAMESPACES = /* @__PURE__ */ new Set(["dynamicCordisRunner"]);
 var ALL_REMOTE_COMMANDS = { execute: true, list: true };
 var TypertGatewaySwitch = class {
   gateway;
+  borrowedLocal;
   runtime;
   originalInvoke;
   localInvoke;
@@ -76883,6 +76884,17 @@ var TypertGatewaySwitch = class {
   }
   /** Original local dispatcher, used by the Host bridge without switch recursion. */
   local(peer) {
+    if (peer === void 0) {
+      if (this.borrowedLocal !== void 0) return this.borrowedLocal;
+      const factory = this.gateway.createPeer;
+      if (typeof factory === "function") {
+        try {
+          this.borrowedLocal = factory();
+          return this.borrowedLocal;
+        } catch {
+        }
+      }
+    }
     const invoke = (request) => this.localInvoke({ ...request, ...peer === void 0 ? {} : { peer } });
     const dispatch = this.localDispatch === void 0 ? (async (endpoint, payload, signal) => {
       try {
@@ -91519,6 +91531,15 @@ function apply(ctx, entry = void 0) {
     ctx.inject(["settings", "connection", "typertGateway"], activateWhenCarrierReady);
   }
 }
+async function loadPeerConstructor() {
+  try {
+    const mod3 = await import("@deepseek-ai/dsh-client-connection");
+    const candidate = typeof mod3.Peer === "function" ? mod3.Peer : mod3.OperatorPeer;
+    return typeof candidate === "function" ? candidate : void 0;
+  } catch {
+    return void 0;
+  }
+}
 async function activate(ctx, readConfig, entryId, tuiBinding) {
   const settings = ctx.get("settings");
   const settingsBinding = await createSettingsBinding(ctx, settings, readConfig, entryId);
@@ -91556,19 +91577,37 @@ async function activate(ctx, readConfig, entryId, tuiBinding) {
   const nativeTypertGateway = ctx.get("typertGateway");
   const hostGateway = new TypertGatewaySwitch(nativeTypertGateway);
   const localTypertGateway = hostGateway.local();
-  const connectionExports = DshConnection;
-  const PeerConstructor = typeof connectionExports.Peer === "function" ? connectionExports.Peer : connectionExports.OperatorPeer;
-  if (typeof PeerConstructor === "function") {
-    localTypertGateway.createPeer = () => {
-      const peer = new PeerConstructor(ctx, { principal: { kind: "owner" } });
+  const PeerConstructor = await loadPeerConstructor();
+  localTypertGateway.createPeer = () => {
+    if (PeerConstructor !== void 0) {
+      const peer2 = new PeerConstructor(ctx, { principal: { kind: "owner" } });
       return {
-        ...hostGateway.local(peer),
+        ...hostGateway.local(peer2),
         dispose: async () => {
-          await peer.dispose?.();
+          await peer2.dispose?.();
         }
       };
+    }
+    const lifetime = new AbortController();
+    ctx.effect(() => () => lifetime.abort(new Error("ds-harness-remote carrier Peer disposed")), "ds-harness-remote: carrier Peer lifetime");
+    const peer = {
+      id: randomUUID18(),
+      ctx,
+      principal: { kind: "owner" },
+      signal: lifetime.signal,
+      interactions: "answer",
+      dispose: async () => {
+        lifetime.abort(new Error("ds-harness-remote carrier Peer disposed"));
+      }
     };
-  }
+    return {
+      ...hostGateway.local(peer),
+      dispose: async () => {
+        lifetime.abort(new Error("ds-harness-remote carrier Peer disposed"));
+      }
+    };
+  };
+  nativeTypertGateway.createPeer = () => localTypertGateway.createPeer?.();
   const subprocess = ctx.get("subprocess", false);
   const createRuntimes = async (config2) => {
     const hostIdentities = CLIENT_ONLY_BUILD ? void 0 : new IdentityStore({
