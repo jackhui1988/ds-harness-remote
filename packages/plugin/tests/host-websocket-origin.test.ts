@@ -384,6 +384,8 @@ function hostConnection(
       deviceName: 'Host',
       forceRelay: true,
       rotatePinnedPeerKey: false,
+      autoConnect: false,
+      autoConnectDelayMs: 10_000,
       logLevel: 'error',
       reconnect: reconnect ?? { enabled: false, initialDelayMs: 10, maxDelayMs: 20, jitter: 0 },
       codex: { enabled: false, binary: 'codex' },

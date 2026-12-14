@@ -2131,6 +2131,8 @@ function config(): ResolvedConfig {
     deviceName: 'Local Harness',
     forceRelay: false,
     rotatePinnedPeerKey: false,
+    autoConnect: false,
+    autoConnectDelayMs: 10_000,
     logLevel: 'error',
     reconnect: { enabled: true, initialDelayMs: 100, maxDelayMs: 1_000, jitter: 0 },
     codex: { enabled: false, binary: 'codex' },

@@ -8959,6 +8959,206 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
   init_page_globals();
   var hostcPageCookie = "__Host-dsh-remote-hostc-page=1";
 
+  // packages/plugin/src/workspace-extras.ts
+  init_page_globals();
+  var REMOTE_TITLE_MARKER = "[\u4E91\u7AEF] ", ADD_WORKSPACE_LABELS = ["\u6DFB\u52A0\u5DE5\u4F5C\u533A", "Add workspace"], ADD_WORKSPACE_MENU_LABELS = ["\u6DFB\u52A0\u5DE5\u4F5C\u533A\u2026", "Add workspace\u2026"];
+  function isAddWorkspaceLabel(label) {
+    return !!(ADD_WORKSPACE_MENU_LABELS.includes(label) || /^(添加|新建|新)\s*工作区[.…]?$/.test(label) || /^(Add|New)\s+workspace[.…]?$/i.test(label));
+  }
+  var WORKSPACE_ARIA_PATTERNS = [/^工作区“(.+)”的操作$/, /^Workspace actions for (.+)$/], SYNC_ITEM_LABEL = "\u8BBE\u5B9A\u672C\u5730\u540C\u6B65\u76EE\u5F55", LOCAL_ITEM_LABEL = "\u6DFB\u52A0\u672C\u5730\u5DE5\u4F5C\u533A", REMOTE_ITEM_LABEL = "\u6DFB\u52A0\u8FDC\u7AEF\u5DE5\u4F5C\u533A";
+  function workspaceNameFromAria(label) {
+    for (let pattern of WORKSPACE_ARIA_PATTERNS) {
+      let match = label.match(pattern);
+      if (match?.[1] !== void 0) return match[1];
+    }
+  }
+  function isRemoteWorkspace(name) {
+    return name.startsWith(REMOTE_TITLE_MARKER);
+  }
+  function mountDialog(build) {
+    let overlay = pageDocument.createElement("div");
+    overlay.className = "dshWsExtOverlay";
+    let close = () => {
+      overlay.remove();
+    };
+    overlay.append(build(close)), overlay.addEventListener("mousedown", (event) => {
+      event.target === overlay && close();
+    }), pageDocument.body.append(overlay);
+  }
+  function fieldRow(label, value) {
+    let row = pageDocument.createElement("label");
+    row.className = "dshWsExtField";
+    let caption = pageDocument.createElement("span");
+    caption.textContent = label;
+    let input = pageDocument.createElement("input");
+    return input.type = "text", input.value = value, input.spellcheck = !1, row.append(caption, input), { row, input };
+  }
+  function installWorkspaceExtras(options) {
+    let { control, diag } = options;
+    if (typeof pageDocument > "u" || typeof page > "u" || typeof MutationObserver > "u" || pageDocument.body === void 0 || pageDocument.head === void 0 || typeof pageDocument.createElement != "function" || typeof pageDocument.querySelector != "function" || typeof pageDocument.querySelectorAll != "function" || typeof pageDocument.head.append != "function" || typeof pageDocument.body.append != "function") return () => {
+    };
+    let disposers = [], injected = /* @__PURE__ */ new Set(), style = pageDocument.createElement("style");
+    style.dataset.pluginCss = "dsh-remote-workspace-extras", style.textContent = [
+      ".dshWsExtOverlay{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.32)}",
+      ".dshWsExtDialog{box-sizing:border-box;width:min(520px,calc(100vw - 32px));display:flex;flex-direction:column;gap:14px;padding:18px;border-radius:12px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l1);box-shadow:0 12px 40px rgba(0,0,0,.28)}",
+      ".dshWsExtDialog h2{margin:0;font-size:14px}",
+      ".dshWsExtDialog p{margin:0;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary)}",
+      ".dshWsExtField{display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--dsw-alias-label-secondary)}",
+      ".dshWsExtField input{box-sizing:border-box;width:100%;height:32px;padding:0 9px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-primary);font:inherit}",
+      ".dshWsExtActions{display:flex;justify-content:flex-end;gap:8px}",
+      ".dshWsExtActions button{height:30px;padding:0 14px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2);background:transparent;color:inherit;font:inherit;cursor:pointer}",
+      ".dshWsExtActions button.isPrimary{background:var(--dsw-alias-brand-primary);border-color:transparent;color:#fff}",
+      ".dshWsExtActions button:disabled{opacity:.5;cursor:default}",
+      ".dshWsExtBrowse{align-self:flex-start;height:28px;padding:0 12px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2);background:transparent;color:inherit;font:inherit;font-size:12px;cursor:pointer}",
+      ".dshWsExtError{margin:0;font-size:12px;color:var(--dsw-alias-state-danger-primary)}",
+      ".dshWsExtOk{margin:0;font-size:12px;color:var(--dsw-alias-state-success-primary)}",
+      ".dshRemoteSidebarEntry.isWide .dshRemoteModeButton.dshRemoteModeButton{padding-right:96px}",
+      ".dshWsExtRefresh{position:absolute;top:50%;right:56px;transform:translateY(-50%);z-index:1;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;cursor:pointer}",
+      ".dshWsExtRefresh:hover{color:var(--dsw-alias-label-primary);text-decoration:underline}"
+    ].join(""), pageDocument.head.append(style), disposers.push(() => style.remove());
+    let targetDeviceId = async () => {
+      let status = await control("status").catch(() => {
+      });
+      return status?.targetDeviceId ?? status?.connectedTargetDeviceId ?? status?.target?.deviceId;
+    }, openSyncDialog = (workspaceName) => {
+      let name = workspaceName.startsWith(REMOTE_TITLE_MARKER) ? workspaceName.slice(REMOTE_TITLE_MARKER.length) : workspaceName, suggested = `D:\\dsh-sync\\${name.replace(/[\\/:*?"<>|]+/g, "-").trim() || "workspace"}`;
+      mountDialog((close) => {
+        let dialog = pageDocument.createElement("div");
+        dialog.className = "dshWsExtDialog";
+        let title = pageDocument.createElement("h2");
+        title.textContent = `\u8BBE\u5B9A\u672C\u5730\u540C\u6B65\u76EE\u5F55 \u2014 ${name}`;
+        let hint = pageDocument.createElement("p");
+        hint.textContent = "\u8FD9\u4E2A\u8FDC\u7AEF\u5DE5\u4F5C\u533A\u7684\u5185\u5BB9\u4F1A\u81EA\u52A8\u540C\u6B65\u5230\u672C\u673A\u76EE\u5F55\uFF1B\u5728\u672C\u673A\u76EE\u5F55\u91CC\u653E\u7684\u6587\u4EF6\u4E5F\u4F1A\u81EA\u52A8\u56DE\u4F20\u5230\u8FDC\u7AEF\u5DE5\u4F5C\u533A\u3002";
+        let { row, input } = fieldRow("\u672C\u673A\u76EE\u5F55\uFF08\u8FD9\u53F0\u7535\u8111\u4E0A\uFF09", suggested), browse = pageDocument.createElement("button");
+        browse.type = "button", browse.className = "dshWsExtBrowse", browse.textContent = "\u9009\u62E9\u6587\u4EF6\u5939\u2026", browse.addEventListener("click", () => {
+          browse.disabled = !0, control("directory.pick", {}).then((picked) => {
+            let value = picked?.path;
+            typeof value == "string" && value !== "" && (input.value = value);
+          }).catch((reason) => {
+            error.textContent = String(reason?.message ?? reason);
+          }).finally(() => {
+            browse.disabled = !1;
+          });
+        });
+        let error = pageDocument.createElement("p");
+        error.className = "dshWsExtError";
+        let ok = pageDocument.createElement("p");
+        ok.className = "dshWsExtOk";
+        let actions = pageDocument.createElement("div");
+        actions.className = "dshWsExtActions";
+        let cancel = pageDocument.createElement("button");
+        cancel.type = "button", cancel.textContent = "\u53D6\u6D88", cancel.addEventListener("click", close);
+        let commit = pageDocument.createElement("button");
+        return commit.type = "button", commit.className = "isPrimary", commit.textContent = "\u5F00\u59CB\u540C\u6B65", commit.addEventListener("click", () => {
+          let localPath = input.value.trim();
+          if (localPath === "") {
+            error.textContent = "\u8BF7\u586B\u5199\u672C\u673A\u76EE\u5F55";
+            return;
+          }
+          commit.disabled = !0, cancel.disabled = !0, error.textContent = "", control("sync.bind", { workspaceTitle: name, localPath }).then((result) => {
+            if (diag("sync.bind", { workspace: name, ok: result?.ok !== !1 }), result?.ok === !1) {
+              error.textContent = result.text ?? "\u7ED1\u5B9A\u5931\u8D25", commit.disabled = !1, cancel.disabled = !1;
+              return;
+            }
+            ok.textContent = result?.text ?? "\u5DF2\u7ED1\u5B9A\uFF0C\u7A0D\u540E\u5F00\u59CB\u540C\u6B65", commit.textContent = "\u5B8C\u6210", commit.disabled = !1, commit.onclick = close;
+          }).catch((reason) => {
+            diag("sync.bind.error", { message: String(reason?.message ?? reason) }), error.textContent = String(reason?.message ?? reason), commit.disabled = !1, cancel.disabled = !1;
+          });
+        }), actions.append(cancel, commit), control("sync.binding", { workspaceTitle: name }).then((info) => {
+          info?.bound === !0 && typeof info.localPath == "string" && info.localPath !== "" && (input.value = info.localPath, hint.textContent = `\u5DF2\u7ED1\u5B9A\u5230 ${info.localPath}\uFF08\u6539\u52A8\u540E\u70B9\u300C\u5F00\u59CB\u540C\u6B65\u300D\u5373\u66F4\u65B0\uFF09`);
+        }).catch(() => {
+        }), dialog.append(title, hint, row, browse, error, ok, actions), setTimeout(() => input.focus(), 0), dialog;
+      });
+    }, openRemoteWorkspaceDialog = () => {
+      mountDialog((close) => {
+        let dialog = pageDocument.createElement("div");
+        dialog.className = "dshWsExtDialog";
+        let title = pageDocument.createElement("h2");
+        title.textContent = "\u6DFB\u52A0\u8FDC\u7AEF\u5DE5\u4F5C\u533A";
+        let hint = pageDocument.createElement("p");
+        hint.textContent = "\u586B\u5199\u8FDC\u7AEF\u4E3B\u673A\u4E0A\u7684\u7EDD\u5BF9\u8DEF\u5F84\uFF08\u4F8B\u5982 /data/projects/xxx\uFF09\uFF0C\u8FDC\u7AEF\u4F1A\u4EE5\u5B83\u4F5C\u4E3A\u5DE5\u4F5C\u533A\u6253\u5F00\u3002";
+        let { row, input } = fieldRow("\u8FDC\u7AEF\u7EDD\u5BF9\u8DEF\u5F84", ""), error = pageDocument.createElement("p");
+        error.className = "dshWsExtError";
+        let actions = pageDocument.createElement("div");
+        actions.className = "dshWsExtActions";
+        let cancel = pageDocument.createElement("button");
+        cancel.type = "button", cancel.textContent = "\u53D6\u6D88", cancel.addEventListener("click", close);
+        let commit = pageDocument.createElement("button");
+        return commit.type = "button", commit.className = "isPrimary", commit.textContent = "\u6253\u5F00", commit.addEventListener("click", () => {
+          let path = input.value.trim();
+          if (path === "") {
+            error.textContent = "\u8BF7\u586B\u5199\u8FDC\u7AEF\u8DEF\u5F84";
+            return;
+          }
+          commit.disabled = !0, targetDeviceId().then((deviceId) => {
+            if (deviceId === void 0) throw new Error2("\u5C1A\u672A\u8FDE\u63A5\u8FDC\u7AEF\u4E3B\u673A");
+            return control("workspace.open", { targetDeviceId: deviceId, path });
+          }).then(() => {
+            diag("workspace.open.remote", { path }), close();
+          }).catch((reason) => {
+            diag("workspace.open.remote.error", { message: String(reason?.message ?? reason) }), error.textContent = String(reason?.message ?? reason), commit.disabled = !1;
+          });
+        }), actions.append(cancel, commit), dialog.append(title, hint, row, error, actions), setTimeout(() => input.focus(), 0), dialog;
+      });
+    }, enhanceAddButtons = () => {
+      for (let label of ADD_WORKSPACE_LABELS) {
+        let native = pageDocument.querySelector(`button[aria-label="${label}"]`);
+        if (native === null || native.dataset.dshWsExtEnhanced === "1") continue;
+        native.dataset.dshWsExtEnhanced = "1", native.setAttribute("aria-label", LOCAL_ITEM_LABEL), native.setAttribute("title", LOCAL_ITEM_LABEL);
+        let remoteButton = native.cloneNode(!0);
+        remoteButton.removeAttribute("data-dsh-ws-ext-enhanced"), remoteButton.dataset.dshWsExt = "remote", remoteButton.setAttribute("aria-label", REMOTE_ITEM_LABEL), remoteButton.setAttribute("title", REMOTE_ITEM_LABEL);
+        let svg = remoteButton.querySelector("svg");
+        svg !== null && (svg.setAttribute("viewBox", "0 0 16 16"), svg.innerHTML = '<path d="M4.6 12.5h6.9a2.9 2.9 0 0 0 .3-5.78A4.2 4.2 0 0 0 3.9 5.6 2.6 2.6 0 0 0 4.6 12.5Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>'), remoteButton.addEventListener("click", (event) => {
+          event.preventDefault(), openRemoteWorkspaceDialog();
+        }), native.after(remoteButton), injected.add(remoteButton), diag("addButtons.injected", { label, mode: "local+remote", svgReplaced: svg !== null });
+      }
+      let rows = Array.from(pageDocument.querySelectorAll('[role="menuitem"]'));
+      rows.length > 0 && diag("addMenu.probe", { labels: rows.map((row) => (row.textContent ?? "").trim().slice(0, 40)).slice(0, 14) });
+      for (let row of rows) {
+        if (row.dataset.dshWsExtAddEnhanced === "1") continue;
+        let label = (row.textContent ?? "").trim();
+        if (!isAddWorkspaceLabel(label)) continue;
+        row.dataset.dshWsExtAddEnhanced = "1", row.textContent = LOCAL_ITEM_LABEL;
+        let remoteRow = row.cloneNode(!0);
+        remoteRow.removeAttribute("data-dsh-ws-ext-add-enhanced"), remoteRow.textContent = REMOTE_ITEM_LABEL, remoteRow.addEventListener("click", (event) => {
+          event.preventDefault(), event.stopPropagation(), pageDocument.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: !0 })), openRemoteWorkspaceDialog();
+        }), row.after(remoteRow), injected.add(remoteRow), diag("addMenuRows.injected", { matched: label });
+      }
+    }, injectSyncItem = (workspaceName) => {
+      if (!isRemoteWorkspace(workspaceName)) return;
+      let items = Array.from(pageDocument.querySelectorAll('[role="menuitem"]'));
+      if (items.length === 0 || items.some((item2) => item2.dataset.dshWsExtSync === "1")) return;
+      let template = items[items.length - 1], parent = template.parentElement;
+      if (parent === null) return;
+      let item = template.cloneNode(!0);
+      item.dataset.dshWsExtSync = "1", item.textContent = SYNC_ITEM_LABEL, item.addEventListener("click", (event) => {
+        event.preventDefault(), event.stopPropagation(), pageDocument.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: !0 })), pageDocument.body.click(), openSyncDialog(workspaceName);
+      }), parent.append(item), injected.add(item), diag("syncItem.injected", { workspace: workspaceName });
+    }, onCaptureClick = (event) => {
+      let button = event.target?.closest?.("button[aria-label]");
+      if (button == null) return;
+      let name = workspaceNameFromAria(button.getAttribute("aria-label") ?? "");
+      name !== void 0 && setTimeout(() => injectSyncItem(name), 0);
+    };
+    pageDocument.addEventListener("click", onCaptureClick, !0), disposers.push(() => pageDocument.removeEventListener("click", onCaptureClick, !0));
+    let ensureRefreshButton = () => {
+      let entry = pageDocument.querySelector(".dshRemoteSidebarEntry");
+      if (entry === null || entry.dataset.dshWsExtRefresh === "1") return;
+      entry.dataset.dshWsExtRefresh = "1";
+      let button = pageDocument.createElement("button");
+      button.type = "button", button.className = "dshWsExtRefresh", button.textContent = "\u5237\u65B0", button.title = "\u91CD\u65B0\u52A0\u8F7D\u754C\u9762\uFF1A\u8FDC\u7AEF\u5DE5\u4F5C\u533A\u4E0E\u4F1A\u8BDD\u4F1A\u91CD\u65B0\u62C9\u53D6", button.addEventListener("click", (event) => {
+        event.preventDefault(), event.stopPropagation(), diag("refresh.clicked"), page.location.reload();
+      }), entry.append(button), injected.add(button), diag("refreshButton.injected");
+    }, observer = new MutationObserver(() => {
+      enhanceAddButtons(), ensureRefreshButton();
+    });
+    return observer.observe(pageDocument.body, { childList: !0, subtree: !0 }), disposers.push(() => observer.disconnect()), enhanceAddButtons(), ensureRefreshButton(), diag("extras.installed"), () => {
+      for (let dispose of disposers.reverse()) dispose();
+      for (let node of injected) node.remove();
+      injected.clear();
+    };
+  }
+
   // packages/plugin/src/client.ts
   var clientModuleId = "ds-harness-remote", controlRouteBackoffStepsMs = [1e3, 2e3, 5e3, 1e4, 3e4], isHostcTunnel = (() => {
     try {
@@ -9242,7 +9442,34 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
             () => installRemoteUploadCarrier(service, statusFeed, originalPluginFetch.bind(page), pageDocument.baseURI, t),
             "ds-harness-remote: attachment upload carrier"
           );
-        }), ctx.effect(() => () => statusFeed.close(), "ds-harness-remote: status stream"), ctx.effect(() => subscribeRemoteRecovery(statusFeed, () => ctx.connection.reconnect?.()), "ds-harness-remote: carrier recovery"), isHostcTunnel || ctx.inject(["contextMenus"], (menuContext) => {
+        }), ctx.effect(() => () => statusFeed.close(), "ds-harness-remote: status stream"), ctx.effect(() => subscribeRemoteRecovery(statusFeed, () => ctx.connection.reconnect?.()), "ds-harness-remote: carrier recovery"), ctx.effect(() => {
+          let RELOAD_KEY = "ds-harness-remote:auto-switch-reload-at", lastReload = Number(page.sessionStorage.getItem(RELOAD_KEY) ?? 0), sawLocal = !1, done = !1, observe = (mode) => {
+            if (done) return;
+            if (mode === "local") {
+              sawLocal = !0;
+              return;
+            }
+            if (mode !== "remote" || !sawLocal || (done = !0, Date.now() - lastReload < 6e4)) return;
+            let reload = () => {
+              try {
+                page.sessionStorage.setItem(RELOAD_KEY, String(Date.now()));
+              } catch {
+              }
+              page.location.reload();
+            }, settle = () => {
+              page.setTimeout(reload, 3e3);
+            };
+            pageDocument.readyState === "complete" ? settle() : page.addEventListener("load", settle, { once: !0 });
+          };
+          return control("status").then((initial) => observe(initial?.mode)).catch(() => {
+          }), statusFeed.subscribe((status) => observe(status?.mode));
+        }, "ds-harness-remote: reload once after a Host-side mode switch"), ctx.effect(() => installWorkspaceExtras({
+          control: (endpoint, payload) => control(endpoint, payload),
+          diag: (event, data) => {
+            control("ui.diag", { event, ...data ?? {} }).catch(() => {
+            });
+          }
+        }), "ds-harness-remote: workspace extras"), isHostcTunnel || ctx.inject(["contextMenus"], (menuContext) => {
           let menus = menuContext.get("contextMenus");
           typeof menus?.register == "function" && menuContext.effect(() => installWorkspaceDownload(menus, statusFeed, control, t), "ds-harness-remote: stream original files");
         }), ctx.inject(["uiConversation", "sidebarRight"], (previewContext) => {

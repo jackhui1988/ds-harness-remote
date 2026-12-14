@@ -27,6 +27,14 @@ export interface Config {
   hostControl?: { enabled?: boolean }
   loopback?: { ports?: number[] }
   forceRelay?: boolean
+  /** Fork S3: on startup, silently reconnect to the remote Host using stored credentials. */
+  autoConnect?: boolean
+  /** Fork S3: pin the auto-connect target by device id; omit to auto-pick the single online foreign Host. */
+  autoConnectTarget?: string
+  /** Fork S3: wait this long after Host start before auto-connecting, so the page finishes booting first. */
+  autoConnectDelayMs?: number
+  /** Fork S3: after connecting, pre-select this remote workspace (exact title, then path, then id, then substring). */
+  defaultWorkspace?: string
   /**
    * Seconds to hold pending CodeX/ACP approvals after the initiating client disconnects
    * before automatically declining them. 0 disables detached approval hold; clamped to 0..600.
@@ -111,6 +119,10 @@ export interface ResolvedConfig {
   sidebar: { entry: SidebarEntryStyle }
   hostControl?: { enabled: boolean }
   loopback: { ports: number[] }
+  autoConnect: boolean
+  autoConnectTarget?: string
+  autoConnectDelayMs: number
+  defaultWorkspace?: string
   codex: ResolvedCodexConfig
   cursor: ResolvedCursorConfig
   acp?: ResolvedAcpConfig
@@ -145,6 +157,10 @@ export const entryConfigSchema: s<Config> = s.object({
   hostControl: s.object({ enabled: s.boolean() }),
   loopback: s.object({ ports: s.array(s.number()) }),
   forceRelay: s.boolean(),
+  autoConnect: s.boolean(),
+  autoConnectTarget: s.string(),
+  autoConnectDelayMs: s.number(),
+  defaultWorkspace: s.string(),
   detachedApprovalGraceSec: s.number(),
   rotatePinnedPeerKey: s.boolean(),
   logLevel: s.union(['debug', 'info', 'warn', 'error'] as const),
@@ -206,6 +222,10 @@ const configSchema = z.object({
   hostControl: z.object({ enabled: z.boolean().optional() }).strict().optional(),
   loopback: z.object({ ports: z.array(z.number().int().min(1024).max(65535)).max(16).optional() }).strict().optional(),
   forceRelay: z.boolean().optional(),
+  autoConnect: z.boolean().optional(),
+  autoConnectTarget: z.string().trim().max(128).optional(),
+  autoConnectDelayMs: z.number().int().min(0).max(120_000).optional(),
+  defaultWorkspace: z.string().trim().max(512).optional(),
   detachedApprovalGraceSec: z.number().finite().optional(),
   rotatePinnedPeerKey: z.boolean().optional(),
   logLevel: z.enum(['debug', 'info', 'warn', 'error']).optional(),
@@ -258,6 +278,18 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
     sidebar: { entry: parsed.sidebar?.entry ?? DEFAULT_SIDEBAR_ENTRY },
     loopback: { ports: [...new Set(parsed.loopback?.ports ?? [])] },
     forceRelay: parsed.forceRelay ?? false,
+    // Fork S3: env fallbacks survive the settings service rewriting the patch
+    // entry from its own snapshot (which drops manually inserted keys).
+    autoConnect: parsed.autoConnect ?? env.DSH_REMOTE_AUTOCONNECT === 'true',
+    autoConnectDelayMs: parsed.autoConnectDelayMs ?? 10_000,
+    ...(() => {
+      const target = parsed.autoConnectTarget ?? env.DSH_REMOTE_AUTOCONNECT_TARGET
+      return target === undefined || target.trim() === '' ? {} : { autoConnectTarget: target.trim() }
+    })(),
+    ...(() => {
+      const ws = parsed.defaultWorkspace ?? env.DSH_REMOTE_DEFAULT_WORKSPACE
+      return ws === undefined || ws.trim() === '' ? {} : { defaultWorkspace: ws.trim() }
+    })(),
     detachedApprovalGraceSec: clampDetachedApprovalGraceSec(parsed.detachedApprovalGraceSec),
     rotatePinnedPeerKey: parsed.rotatePinnedPeerKey ?? false,
     logLevel: parsed.logLevel ?? 'info',

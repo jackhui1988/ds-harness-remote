@@ -35,6 +35,7 @@ import { installWorkspaceDownload, type WorkspaceDownloadMenus } from './client/
 import { installMessageFilePreview, type MessageFileConversation, type MessageFileSidebar } from './client/message-file-preview.js'
 import { subscribeRemoteRecovery } from './client-recovery.js'
 import { hostcPageCookie } from './dsh-web-page.js'
+import { installWorkspaceExtras } from './workspace-extras.js'
 
 declare global {
   interface Window {
@@ -442,6 +443,53 @@ window.__ModuleLoader__.load({
       })
       ctx.effect(() => () => statusFeed.close(), 'ds-harness-remote: status stream')
       ctx.effect(() => subscribeRemoteRecovery(statusFeed, () => ctx.connection.reconnect?.()), 'ds-harness-remote: carrier recovery')
+      // Fork S3: the Host may switch itself to remote mode shortly AFTER this
+      // page booted (startup auto-connect). Streams opened while the Host was
+      // still local stay bound to the local gateway, so the page must reload
+      // once to adopt the merged target — the same reload the UI-driven connect
+      // performs. A page that boots already-remote never reloads.
+      ctx.effect(() => {
+        const RELOAD_KEY = 'ds-harness-remote:auto-switch-reload-at'
+        const lastReload = Number(window.sessionStorage.getItem(RELOAD_KEY) ?? 0)
+        let sawLocal = false
+        let done = false
+        const observe = (mode: string | undefined): void => {
+          if (done) return
+          if (mode === 'local') { sawLocal = true; return }
+          if (mode !== 'remote' || !sawLocal) return
+          done = true
+          // subscribe() replays the CURRENT snapshot, so a page that boots while
+          // the Host is already remote would otherwise reload forever. Reload only
+          // after this page actually observed local mode, and at most once a
+          // minute as a hard stop against any flicker loop.
+          if (Date.now() - lastReload < 60_000) return
+          // Auto-switch itself is unchanged. Only the moment of the refresh moves:
+          // reloading while the web document is still booting makes the Desktop
+          // shell report "web boot: N entries did not activate" and close the
+          // window. Wait for the document to finish loading (plus a settle beat)
+          // and then adopt the merged target.
+          const reload = (): void => {
+            try { window.sessionStorage.setItem(RELOAD_KEY, String(Date.now())) } catch { /* private mode */ }
+            window.location.reload()
+          }
+          const settle = (): void => { window.setTimeout(reload, 3000) }
+          if (document.readyState === 'complete') settle()
+          else window.addEventListener('load', settle, { once: true })
+        }
+        void control<RemoteStatus>('status')
+          .then((initial) => observe(initial?.mode as string | undefined))
+          .catch(() => { /* the feed still drives observation */ })
+        return statusFeed.subscribe((status) => observe(status?.mode as string | undefined))
+      }, 'ds-harness-remote: reload once after a Host-side mode switch')
+      // Fork S4: workspace-surface affordances the native sidebar has no slot for
+      // (explicit local/remote "add workspace" pair, and a per-remote-workspace
+      // "bind this machine's sync folder" menu entry).
+      ctx.effect(() => installWorkspaceExtras({
+        control: (endpoint: string, payload?: unknown) => control(endpoint, payload),
+        diag: (event: string, data?: Record<string, unknown>) => {
+          void control('ui.diag', { event, ...(data ?? {}) }).catch(() => undefined)
+        },
+      }), 'ds-harness-remote: workspace extras')
       if (!isHostcTunnel) ctx.inject(['contextMenus'], menuContext => {
         const menus = menuContext.get<WorkspaceDownloadMenus>('contextMenus')
         if (typeof menus?.register !== 'function') return

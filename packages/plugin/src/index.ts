@@ -4,7 +4,14 @@ import type { TransferServices } from './session-transfer.js'
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only: pulls the `ctx.settings` Context merge and the rc.1 forms type.
 import type { SettingsForms } from '@deepseek-ai/dsh-settings'
-import { ClientModeRuntime, type HostConnectionHandle } from './client-runtime.js'
+import {
+  ClientModeRuntime,
+  type DirectoryPickServiceLike,
+  type HostConnectionHandle,
+  type SyncBindServiceLike,
+} from './client-runtime.js'
+import { CLIENT_ONLY_BUILD } from './build-flags.js'
+import { harnessSessionGeneration } from './harness-version.js'
 import {
   Config,
   entryConfigSchema,
@@ -26,7 +33,7 @@ import { basename, dirname } from 'node:path'
 import { HostLogStore, resolveHostLogPath } from './host-log-store.js'
 import { SafeLogger, type LogLevel } from './logging.js'
 import { safeStartupError } from './safe-error.js'
-import { HostPluginRuntime } from './service.js'
+import { HostPluginRuntime, readLocalHarnessVersion } from './service.js'
 // Cross-device model sharing: the lending side plus the borrow coordinator.
 import {
   ModelShareHost,
@@ -268,7 +275,12 @@ async function activate(
     settingsBinding = await createSettingsBinding(ctx, settings, readConfig, entryId)
     // Reads resolve through the binding so the ≤0.1.6 scope's user layer (not the
     // raw composition seed) is honored; the rc.1 binding reads the live Config.
-    config = resolveConfig(settingsBinding?.get() ?? readConfig())
+    // Client-only artifact: the profile may still carry `role: host`/`both`, but
+    // this build never registers a Host, so force the client role and drop the
+    // host-control switch from the effective view.
+    config = CLIENT_ONLY_BUILD
+      ? { ...resolveConfig(settingsBinding?.get() ?? readConfig()), role: 'client', hostControl: { enabled: false } }
+      : resolveConfig(settingsBinding?.get() ?? readConfig())
     fallbackLogLevel = config.logLevel
     try {
       defaultIdentityDirectory = await prepareDefaultIdentityDirectory()
@@ -331,7 +343,7 @@ async function activate(
   let clientActive = false
   let closed = false
   let startup: Promise<void> | undefined
-  let replacement: Promise<{ client: ClientModeRuntime | undefined; host: HostPluginRuntime }> | undefined
+  let replacement: Promise<{ client: ClientModeRuntime | undefined; host: HostPluginRuntime | undefined }> | undefined
   let controlRuntime: PluginControlRuntime | undefined
   // Lending shares concurrency across connections; borrowing is owned by a
   // coordinator bound to the current Client runtime.
@@ -444,7 +456,11 @@ async function activate(
     const schedule = (safeGetService(ctx, 'schedule')
       ?? safeGetService(rootContext(ctx), 'schedule')) as ScheduleCreateService | undefined
 
-    const createRuntimes = (nextConfig: ResolvedConfig) => {
+    const createRuntimes = async (inputConfig: ResolvedConfig) => {
+      // Client-only artifact: never advertise this machine as a Remote Host.
+      const nextConfig: ResolvedConfig = CLIENT_ONLY_BUILD
+        ? { ...inputConfig, role: 'client', hostControl: { enabled: false } }
+        : inputConfig
       // A new Client runtime owns a fresh borrow coordinator; the previous one
       // was already closed by the caller, so start from a clean slot here.
       borrowCoordinator = undefined
@@ -452,12 +468,14 @@ async function activate(
       stopLendingWatch = undefined
       liveHostControlEnabled = nextConfig.hostControl?.enabled !== false
       liveModelShareEnabled = nextConfig.modelShare.enabled
-      const hostIdentities = new IdentityStore({
-        directory: nextConfig.serverUrl === undefined
-          ? defaultIdentityDirectory
-          : serverStorageDirectory(defaultIdentityDirectory, nextConfig.serverUrl, 'host'),
-        role: 'host',
-      })
+      const hostIdentities = CLIENT_ONLY_BUILD
+        ? undefined
+        : new IdentityStore({
+          directory: nextConfig.serverUrl === undefined
+            ? defaultIdentityDirectory
+            : serverStorageDirectory(defaultIdentityDirectory, nextConfig.serverUrl, 'host'),
+          role: 'host',
+        })
       // One store for both directions, and one lending factory per connection
       // (bound to the authenticated peer device).
       const modelShareEnabled = nextConfig.modelShare.enabled
@@ -488,7 +506,7 @@ async function activate(
             return host
           }
         : undefined
-      const nextRuntime = new HostPluginRuntime(
+      const nextRuntime = CLIENT_ONLY_BUILD || hostIdentities === undefined ? undefined : new HostPluginRuntime(
         nextConfig,
         hostIdentities,
         logger,
@@ -539,6 +557,19 @@ async function activate(
           directory: serverStorageDirectory(defaultIdentityDirectory, nextConfig.serverUrl, 'client'),
           role: 'client',
         })
+        // Session-format negotiation needs the local Harness version. Host builds
+        // read it from the Host runtime they start; the client-only artifact has
+        // no Host runtime, so it resolves the same fact up front and passes the
+        // synchronous getter on to the client runtime.
+        const localHarnessVersion = CLIENT_ONLY_BUILD
+          ? await readLocalHarnessVersion((message, data) => logger.warn(message, data))
+          : undefined
+        if (CLIENT_ONLY_BUILD) {
+          logger.info('client-only build: local Harness session generation', {
+            version: localHarnessVersion ?? null,
+            generation: harnessSessionGeneration(localHarnessVersion),
+          })
+        }
         nextClientRuntime = new ClientModeRuntime(
           nextConfig,
           clientIdentities,
@@ -546,6 +577,11 @@ async function activate(
           nativeTypertGateway,
           logger,
           nextRuntime,
+          undefined,
+          () => ctx.get('dshSync') as SyncBindServiceLike | undefined,
+          () => ctx.get('directoryPicker') as DirectoryPickServiceLike | undefined,
+          () => localHarnessVersion,
+          () => fallbackPeer,
         )
         // Model sharing copies an image's bytes to the lending Host, because
         // attachment ids are handles into one machine's storage. Resolve the
@@ -578,7 +614,7 @@ async function activate(
       return { runtime: nextRuntime, clientRuntime: nextClientRuntime, startBorrowCoordinator }
     }
     if (initialStorageError === undefined) {
-      const created = createRuntimes(config)
+      const created = await createRuntimes(config)
       runtime = created.runtime
       clientRuntime = created.clientRuntime
       startInitialBorrowCoordinator = created.startBorrowCoordinator
@@ -626,14 +662,14 @@ async function activate(
         if (closed) throw new Error('Remote plugin is closed')
         defaultIdentityDirectory = await prepareDefaultIdentityDirectory()
         controlRuntime?.setIdentityDirectory(defaultIdentityDirectory)
-        const fresh = createRuntimes(next)
+        const fresh = await createRuntimes(next)
         try {
-          await fresh.runtime.start()
+          if (fresh.runtime !== undefined) await fresh.runtime.start()
           await fresh.clientRuntime?.start()
           if (closed) throw new Error('Remote plugin is closed')
         } catch (error) {
           teardownModelShareCoordinators()
-          await Promise.allSettled([fresh.clientRuntime?.close(), fresh.runtime.close()])
+          await Promise.allSettled([fresh.clientRuntime?.close(), fresh.runtime?.close()])
           throw error
         }
         runtime = fresh.runtime
@@ -641,7 +677,9 @@ async function activate(
         clientActive = clientRuntime !== undefined
         fresh.startBorrowCoordinator()
         controlRuntime?.clearStartupFailure()
-        hostServiceProvided = syncOptionalService('dsHarnessRemote', runtime, hostServiceProvided)
+        if (runtime !== undefined) {
+          hostServiceProvided = syncOptionalService('dsHarnessRemote', runtime, hostServiceProvided)
+        }
         if (clientRuntime !== undefined) {
           clientServiceProvided = syncOptionalService('dsHarnessRemoteClient', clientRuntime, clientServiceProvided)
         }
@@ -736,7 +774,7 @@ async function activate(
     } else {
       try {
         startup = (async () => {
-          await runtime!.start()
+          if (runtime !== undefined) await runtime.start()
           if (clientRuntime !== undefined) {
             await clientRuntime.start()
             clientActive = true

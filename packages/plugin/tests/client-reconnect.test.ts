@@ -102,7 +102,7 @@ it('recovers the selected Host with bounded backoff and fresh reads without repl
   const f = await fixture()
   const first = f.remotes[0]!.carrier
   first.reply = false
-  const prompt = f.gateway.invoke({ namespace: 'session', method: 'prompt', args: { sessionId: 'existing-host-session' } })
+  const prompt = f.gateway.invoke({ namespace: 'session', method: 'prompt', args: { sessionId: 'remote:host-1:existing-host-session' } })
   const approval = f.gateway.dispatchRpc('$events/result', { args: {
     clientId: 'event-client', eventId: 'approval-1', outcome: { kind: 'result', value: 'allowed-once' },
   } }, new AbortController().signal)
@@ -218,7 +218,7 @@ it('reopens a read stream and loads Host history from the recovered carrier', as
     const opening = carrier.sent.find(request => (request.payload as { method?: string }).method === 'harness.remote.stream.open')
     return (opening?.payload as { params?: { streamId?: string } } | undefined)?.params?.streamId ?? ''
   }
-  const request = { args: { request: { sessionId: 'existing-host-session' } } }
+  const request = { args: { request: { sessionId: 'remote:host-1:existing-host-session' } } }
   const oldLifetime = new AbortController()
   const signal = new AbortController().signal
   first.responseFor = respond(3)

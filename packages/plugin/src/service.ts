@@ -21,6 +21,7 @@ import type { HostIdentity, IdentityStore } from './identity-store.js'
 import {
   harnessSessionGeneration,
   isLiveSessionEventsHarnessVersion,
+  normalizeHarnessVersion,
   readHarnessDistributionVersion,
 } from './harness-version.js'
 import type { SafeLogger } from './logging.js'
@@ -929,6 +930,26 @@ function shortId(value: string): string { return value.length <= 12 ? value : `$
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Read the local Harness CLI version without a Host runtime.
+ *
+ * The Remote client needs this to pick the Typert session generation
+ * (v1 vs v3) it presents to a peer. Host builds read it from the running
+ * HostPluginRuntime; the client-only artifact has no Host runtime, so it
+ * resolves the same fact directly from the distribution manifest.
+ *
+ * @param warn - Diagnostics sink for an unresolvable version.
+ * @returns The normalized Harness version, or undefined when unknown.
+ */
+export async function readLocalHarnessVersion(
+  warn?: (message: string, data?: Record<string, unknown>) => void,
+): Promise<string | undefined> {
+  const reportedVersion = normalizeHarnessVersion(await readHarnessDistributionVersion())
+  if (reportedVersion !== undefined && reportedVersion !== '0.0.1') return reportedVersion
+  warn?.('Harness version is unavailable')
+  return undefined
 }
 
 async function waitForStartupGrace(startTask: () => Promise<void>, graceMs: number): Promise<boolean> {
