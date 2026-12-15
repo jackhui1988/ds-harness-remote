@@ -76161,7 +76161,7 @@ function parseIpv6(value) {
 }
 
 // packages/plugin/src/version.ts
-var PLUGIN_VERSION = "0.6.11-fork.1";
+var PLUGIN_VERSION = "0.6.11-fork.2";
 
 // packages/plugin/src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -77397,7 +77397,7 @@ async function waitForCheck(connector, signal) {
 // packages/plugin/src/client-runtime.ts
 import { existsSync as existsSync3, mkdirSync as mkdirSync3, readFileSync as readFileSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { join as join9 } from "node:path";
+import { basename as basename5, dirname as dirname6, join as join9 } from "node:path";
 
 // packages/plugin/src/desktop-workspace-download.ts
 import { randomUUID as randomUUID3 } from "node:crypto";
@@ -104763,8 +104763,12 @@ var ClientModeRuntime = class {
     };
   }
   /**
-   * Fork diagnostics file under the identity directory. A client-only or test
-   * identity store may carry no directory; diagnostics are then simply skipped.
+   * Fork diagnostics file under `$DSH_HOME/remote-diagnostics/<server-hash>/`.
+   *
+   * Identity directories are validated strictly by the 0.6.x storage ownership
+   * check (`Unexpected entry`), so diagnostics must never be written beside
+   * `device.json` / `device.key`. A client-only or test identity store may carry
+   * no directory; diagnostics are then simply skipped.
    */
   diagPath(file2) {
     let directory;
@@ -104773,7 +104777,16 @@ var ClientModeRuntime = class {
     } catch {
       directory = void 0;
     }
-    return directory === void 0 || directory.length === 0 ? void 0 : join9(directory, file2);
+    if (directory === void 0 || directory.length === 0) return void 0;
+    try {
+      const home = process.env.DSH_HOME ?? join9(homedir3(), ".dsh");
+      const key = basename5(dirname6(directory)) || basename5(directory) || "default";
+      const target3 = join9(home, "remote-diagnostics", key);
+      mkdirSync3(target3, { recursive: true });
+      return join9(target3, file2);
+    } catch {
+      return void 0;
+    }
   }
   /** Local Harness version used for session-format negotiation. */
   currentLocalHarnessVersion() {
@@ -106821,7 +106834,7 @@ var DetachedApprovalBudget = class {
 // packages/plugin/src/acp/backend-probe-cache.ts
 import { createHash as createHash6, randomUUID as randomUUID14 } from "node:crypto";
 import { mkdir as mkdir5, readFile as readFile6, rename as rename4, rm as rm4, writeFile as writeFile4 } from "node:fs/promises";
-import { dirname as dirname6, join as join10 } from "node:path";
+import { dirname as dirname7, join as join10 } from "node:path";
 var DEFAULT_NEGATIVE_PROBE_TTL_MS = 24 * 60 * 60 * 1e3;
 var PROTOTYPE_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
 var FUTURE_CLOCK_SKEW_MS = 6e4;
@@ -106920,7 +106933,7 @@ var BackendProbeCache = class _BackendProbeCache {
     const next = this.writeChain.catch(() => void 0).then(async () => {
       const temp = `${filePath}.${process.pid}.${randomUUID14()}.tmp`;
       try {
-        await mkdir5(dirname6(filePath), { recursive: true });
+        await mkdir5(dirname7(filePath), { recursive: true });
         await writeFile4(temp, snapshot2, "utf8");
         await rename4(temp, filePath);
       } catch {
@@ -109546,7 +109559,7 @@ var HostAttentionTracker = class {
 };
 
 // packages/plugin/src/codex/sanitizers.ts
-import { basename as basename5, isAbsolute as isAbsolute4 } from "node:path";
+import { basename as basename6, isAbsolute as isAbsolute4 } from "node:path";
 function parseCallEnvelope(input4) {
   if (!isRecord16(input4) || typeof input4.method !== "string" || !("params" in input4) || Object.keys(input4).some((key) => key !== "method" && key !== "params")) {
     throw new RpcError("INVALID_MESSAGE", "The Codex call envelope is invalid.");
@@ -109933,7 +109946,7 @@ function computeThreadMetaUpdate(prev, thread, cwd2) {
   return next.title === void 0 && next.cwd === void 0 ? void 0 : next;
 }
 function buildAttentionSessionInfo(threadId, meta3) {
-  const workspaceLabel = meta3?.cwd === void 0 ? void 0 : basename5(meta3.cwd) || meta3.cwd;
+  const workspaceLabel = meta3?.cwd === void 0 ? void 0 : basename6(meta3.cwd) || meta3.cwd;
   return {
     backend: "codex",
     mode: "agent",
@@ -111952,7 +111965,7 @@ import { open as open5 } from "node:fs/promises";
 import { spawn as spawn3 } from "node:child_process";
 import { constants as constants3 } from "node:fs";
 import { access as access2, lstat as lstat5, open as open4, realpath as realpath2, stat as stat6 } from "node:fs/promises";
-import { basename as basename6, dirname as dirname7, isAbsolute as isAbsolute6, join as join12, normalize, parse as parse3, relative, resolve as resolve4, sep as sep2 } from "node:path";
+import { basename as basename7, dirname as dirname8, isAbsolute as isAbsolute6, join as join12, normalize, parse as parse3, relative, resolve as resolve4, sep as sep2 } from "node:path";
 var EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 var ROOT_CACHE_TTL_MS = 5e3;
 var ROOT_CACHE_MAX_ENTRIES = 64;
@@ -112043,7 +112056,7 @@ async function resolveGitExecutable(options = {}) {
     if (excludedDirs.size > 0) {
       try {
         const realCandidate = await realpath2(candidate);
-        if (excludedDirs.has(normalizeDirForCompare(dirname7(realCandidate), platform3))) continue;
+        if (excludedDirs.has(normalizeDirForCompare(dirname8(realCandidate), platform3))) continue;
       } catch {
         continue;
       }
@@ -112520,7 +112533,7 @@ var WorkspaceGitHost = class {
       return resolved2;
     }
     if (this.cachedGitBin !== void 0) {
-      const binDir = dirname7(this.cachedGitBin);
+      const binDir = dirname8(this.cachedGitBin);
       if (!await isSameDirectory(binDir, cwd2, this.platform)) {
         return this.cachedGitBin;
       }
@@ -112639,11 +112652,11 @@ var WorkspaceGitHost = class {
       const trimmed = backlink.trim();
       if (trimmed.length > 0) {
         const resolvedBacklink = resolve4(canonicalGitDir, trimmed);
-        const expectedName = basename6(resolvedBacklink);
+        const expectedName = basename7(resolvedBacklink);
         const nameMatches = this.platform === "win32" ? expectedName.toLowerCase() === ".git" : expectedName === ".git";
         if (nameMatches) {
           try {
-            const backlinkParent = await realpath2(dirname7(resolvedBacklink));
+            const backlinkParent = await realpath2(dirname8(resolvedBacklink));
             if (normalizeDirForCompare(backlinkParent, this.platform) === normalizeDirForCompare(canonicalToplevel, this.platform)) {
               return;
             }
@@ -114960,7 +114973,7 @@ function formatCandidateDiffLines(candidateLines, maxBytes2, maxLines) {
 
 // packages/plugin/src/codex/workspace-authority.ts
 import { readdir as readdir4, realpath as realpath4, stat as stat7 } from "node:fs/promises";
-import { basename as basename7, isAbsolute as isAbsolute7, posix as posix3, relative as relative2, resolve as resolve5, win32 as win324 } from "node:path";
+import { basename as basename8, isAbsolute as isAbsolute7, posix as posix3, relative as relative2, resolve as resolve5, win32 as win324 } from "node:path";
 
 // packages/plugin/src/workspace-path-guard.ts
 import { realpath as realpath3 } from "node:fs/promises";
@@ -115626,7 +115639,7 @@ function normalizeCodexPathForCompare(path) {
   return path.replace(/[\\/]+$/u, "") || path;
 }
 function codexDirectoryCrumbs(root2, path) {
-  const crumbs2 = [{ name: basename7(root2) || root2, path: root2, hidden: false }];
+  const crumbs2 = [{ name: basename8(root2) || root2, path: root2, hidden: false }];
   const remainder = relative2(root2, path);
   if (remainder === "") return crumbs2;
   let current = root2;
@@ -119856,7 +119869,7 @@ var AcpWorkspaceTools = class {
 import { randomUUID as randomUUID20 } from "node:crypto";
 import { readdir as readdir6, realpath as realpath9, stat as stat9 } from "node:fs/promises";
 import { homedir as homedir7 } from "node:os";
-import { basename as basename9, isAbsolute as isAbsolute12, join as join19, relative as relative6, resolve as resolve9 } from "node:path";
+import { basename as basename10, isAbsolute as isAbsolute12, join as join19, relative as relative6, resolve as resolve9 } from "node:path";
 
 // packages/plugin/src/acp/adapters/claude-process.ts
 import { Buffer as Buffer9 } from "node:buffer";
@@ -120642,7 +120655,7 @@ function agySelectionArgs(catalog, modelId, effort) {
 // packages/plugin/src/acp/adapters/antigravity/image-store.ts
 import { promises as fs, realpathSync as realpathSync2, constants as constants6 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join as join15, basename as basename8 } from "node:path";
+import { join as join15, basename as basename9 } from "node:path";
 import { createHash as createHash8, randomUUID as randomUUID19 } from "node:crypto";
 var EXTENSIONS = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
 var IMAGE_NAME = /^[0-9a-f-]{36}\.(png|jpg|webp|gif)$/;
@@ -120719,7 +120732,7 @@ function agyImageReferences(text) {
   }
 }
 async function readAgyImage(sessionId, path, root2 = AGY_IMAGE_ROOT) {
-  const name2 = basename8(path);
+  const name2 = basename9(path);
   if (!IMAGE_NAME.test(name2) || path !== join15(root2, sessionFolder(sessionId), name2)) return void 0;
   try {
     await privateDirectory(root2);
@@ -123701,7 +123714,7 @@ function safeMethod2(input4) {
 
 // packages/plugin/src/acp/workspace-store.ts
 import { mkdir as mkdir6, readFile as readFile9, rename as rename5, writeFile as writeFile5 } from "node:fs/promises";
-import { dirname as dirname8, join as join18 } from "node:path";
+import { dirname as dirname9, join as join18 } from "node:path";
 var PROTOTYPE_KEYS2 = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
 function emptyBackends() {
   return /* @__PURE__ */ Object.create(null);
@@ -123768,7 +123781,7 @@ var AcpWorkspaceStore = class _AcpWorkspaceStore {
     const filePath = this.filePath;
     const snapshot2 = JSON.stringify(this.data, null, 2);
     const next = this.writeChain.catch(() => void 0).then(async () => {
-      await mkdir6(dirname8(filePath), { recursive: true });
+      await mkdir6(dirname9(filePath), { recursive: true });
       const temp = `${filePath}.${process.pid}.tmp`;
       await writeFile5(temp, snapshot2, "utf8");
       await rename5(temp, filePath);
@@ -124325,7 +124338,7 @@ var AcpRemoteGateway = class {
       assertCurrent();
       const title = typeof call.params.title === "string" ? call.params.title : void 0;
       const entry = await this.workspaceStore.upsertWorkspace(backend, canonical, title);
-      return { path: entry.path, title: entry.title ?? (basename9(entry.path) || "workspace"), updatedAt: entry.updatedAt };
+      return { path: entry.path, title: entry.title ?? (basename10(entry.path) || "workspace"), updatedAt: entry.updatedAt };
     }
     if (call.method === "dsh/workspaceRename") {
       const backend = String(call.params.backend);
@@ -124346,7 +124359,7 @@ var AcpRemoteGateway = class {
         assertCurrent();
       }
       const entry = await this.workspaceStore.renameWorkspace(backend, targetPath, String(call.params.title));
-      return { path: entry.path, title: entry.title ?? (basename9(entry.path) || "workspace"), updatedAt: entry.updatedAt };
+      return { path: entry.path, title: entry.title ?? (basename10(entry.path) || "workspace"), updatedAt: entry.updatedAt };
     }
     if (call.method === "dsh/workspaceDelete") {
       const backend = String(call.params.backend);
@@ -124470,14 +124483,14 @@ var AcpRemoteGateway = class {
         const canonical = await this.requireExistingDirectory(item.path).catch(() => void 0);
         assertCurrent();
         if (!canonical || deletedPaths.has(canonical)) continue;
-        merged.set(canonical, { path: canonical, title: item.title ?? (basename9(canonical) || "workspace") });
+        merged.set(canonical, { path: canonical, title: item.title ?? (basename10(canonical) || "workspace") });
       }
       if (this.isNativeCatalogBackend(requestedBackend)) {
         const sessions = await this.refreshCatalogSessionsCoalesced(requestedBackend);
         for (const item of sessions) {
           if (deletedPaths.has(item.cwd)) continue;
           if (!merged.has(item.cwd)) {
-            merged.set(item.cwd, { path: item.cwd, title: basename9(item.cwd) || "workspace" });
+            merged.set(item.cwd, { path: item.cwd, title: basename10(item.cwd) || "workspace" });
           }
         }
         if (merged.size === 0 && deletedPaths.size === 0 && (requestedBackend === "opencode" || requestedBackend === "cursor" || requestedBackend === "antigravity")) {
@@ -124487,7 +124500,7 @@ var AcpRemoteGateway = class {
             assertCurrent();
             if (canonical && !deletedPaths.has(canonical)) defaultCandidates.add(canonical);
           }
-          return [...defaultCandidates].map((path) => ({ path, title: basename9(path) || "workspace" }));
+          return [...defaultCandidates].map((path) => ({ path, title: basename10(path) || "workspace" }));
         }
         return [...merged.values()];
       }
@@ -124510,7 +124523,7 @@ var AcpRemoteGateway = class {
       }
       for (const candidate of candidates) {
         if (!deletedPaths.has(candidate) && !merged.has(candidate)) {
-          merged.set(candidate, { path: candidate, title: basename9(candidate) || "workspace" });
+          merged.set(candidate, { path: candidate, title: basename10(candidate) || "workspace" });
         }
       }
       const results = await Promise.all([...merged.values()].map(async (entry) => {
@@ -126225,7 +126238,7 @@ var AcpRemoteGateway = class {
   attentionSessionInfo(backend, sessionId) {
     const cwd2 = this.sessionCwds.get(sessionId)?.cwd;
     const title = this.sessionTitles.get(sessionId);
-    const workspaceLabel = cwd2 === void 0 ? void 0 : basename9(cwd2) || cwd2;
+    const workspaceLabel = cwd2 === void 0 ? void 0 : basename10(cwd2) || cwd2;
     return {
       backend: "acp",
       acpAdapter: backend,
@@ -126622,7 +126635,7 @@ function buildCrumbs(path, home) {
   let current = path;
   while (true) {
     crumbs2.unshift({
-      name: current === home ? "~" : basename9(current) || current,
+      name: current === home ? "~" : basename10(current) || current,
       path: current,
       hidden: false
     });
@@ -126841,7 +126854,7 @@ import { execFile as execFile5, execFileSync as execFileSync2 } from "node:child
 import { existsSync as existsSync5, constants as constants7, accessSync as accessSync2, statSync as statSync4 } from "node:fs";
 import { access as access5, stat as stat10 } from "node:fs/promises";
 import { homedir as homedir8 } from "node:os";
-import { dirname as dirname9, join as join20, posix as posix4, win32 as win325 } from "node:path";
+import { dirname as dirname10, join as join20, posix as posix4, win32 as win325 } from "node:path";
 import { promisify as promisify5 } from "node:util";
 var execFileAsync2 = promisify5(execFile5);
 var BUILTIN_ACP_SPECS = Object.freeze({
@@ -127159,7 +127172,7 @@ async function findExistingBinaryAsync(id7, options = {}) {
   return void 0;
 }
 function nodeNpmCliCandidates(nodeExecPath) {
-  const nodeDir = dirname9(nodeExecPath);
+  const nodeDir = dirname10(nodeExecPath);
   return [
     join20(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"),
     join20(nodeDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
@@ -128261,12 +128274,12 @@ function fail4(error62) {
 }
 
 // packages/plugin/src/index.ts
-import { basename as basename11, dirname as dirname13 } from "node:path";
+import { basename as basename12, dirname as dirname14 } from "node:path";
 
 // packages/plugin/src/host-log-store.ts
 import { mkdir as mkdir7, open as open7, readFile as readFile10, rename as rename6, rm as rm5, stat as stat11, writeFile as writeFile6 } from "node:fs/promises";
 import { homedir as homedir9 } from "node:os";
-import { dirname as dirname10, join as join21 } from "node:path";
+import { dirname as dirname11, join as join21 } from "node:path";
 var DEFAULT_MAX_ENTRIES = 1e3;
 var DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024;
 var DEFAULT_MAX_BACKUPS = 2;
@@ -128427,7 +128440,7 @@ var HostLogStore = class {
   async appendToDisk(payload) {
     const target3 = this.filePath;
     if (!this.dirEnsured) {
-      await mkdir7(dirname10(target3), { recursive: true, mode: 448 });
+      await mkdir7(dirname11(target3), { recursive: true, mode: 448 });
       this.dirEnsured = true;
     }
     if (!this.sizeVerified) {
@@ -128465,7 +128478,7 @@ var HostLogStore = class {
   async clearDisk() {
     const target3 = this.filePath;
     if (!this.dirEnsured) {
-      await mkdir7(dirname10(target3), { recursive: true, mode: 448 });
+      await mkdir7(dirname11(target3), { recursive: true, mode: 448 });
       this.dirEnsured = true;
     }
     await writeFile6(target3, "", { encoding: "utf8", mode: 384 });
@@ -132776,12 +132789,12 @@ function closeCode(code) {
 import { randomUUID as randomUUID25 } from "node:crypto";
 import { homedir as homedir11 } from "node:os";
 import { lstat as lstat8, realpath as realpath12, stat as stat15 } from "node:fs/promises";
-import { dirname as dirname12, isAbsolute as isAbsolute15, join as join25, parse as parse6, relative as relative7, resolve as resolve12, sep as sep5 } from "node:path";
+import { dirname as dirname13, isAbsolute as isAbsolute15, join as join25, parse as parse6, relative as relative7, resolve as resolve12, sep as sep5 } from "node:path";
 
 // packages/plugin/src/remote-directory-browser.ts
 import { mkdir as mkdir8, realpath as realpath11, readdir as readdir7, stat as stat14 } from "node:fs/promises";
 import { homedir as homedir10, platform as platform2 } from "node:os";
-import { basename as basename10, dirname as dirname11, isAbsolute as isAbsolute14, join as join24, parse as parse5, resolve as resolve11 } from "node:path";
+import { basename as basename11, dirname as dirname12, isAbsolute as isAbsolute14, join as join24, parse as parse5, resolve as resolve11 } from "node:path";
 var MAX_ENTRIES = 500;
 async function ensureHostWorkspaceDirectory(path) {
   const validPath = await assertAllowedWorkspacePath(path);
@@ -132830,8 +132843,8 @@ function crumbs(path) {
   const segments = [];
   let current = path;
   while (current !== root2) {
-    segments.unshift(basename10(current));
-    current = dirname11(current);
+    segments.unshift(basename11(current));
+    current = dirname12(current);
   }
   for (const segment of segments) {
     current = resolve11(current, segment);
@@ -134641,7 +134654,7 @@ var HarnessRemoteBridge = class {
       }
       const safeBaseRel = await verify(external?.path ?? rawBaseFile);
       const baseCandidate = resolve12(root2, safeBaseRel);
-      const baseDir = dirname12(baseCandidate);
+      const baseDir = dirname13(baseCandidate);
       const targetCandidate = resolve12(baseDir, path);
       safeRel = await verify(targetCandidate, completeByteRead);
     } else {
@@ -138367,8 +138380,8 @@ function extractProfileFromDirectoryPath(candidate) {
   if (typeof candidate !== "string") return void 0;
   const trimmed = candidate.trim().replace(/[\\/]+$/, "");
   if (trimmed.length === 0) return void 0;
-  if (basename11(dirname13(trimmed)) === "profiles") {
-    const segment = basename11(trimmed);
+  if (basename12(dirname14(trimmed)) === "profiles") {
+    const segment = basename12(trimmed);
     if (segment.length > 0) return segment;
   }
   return void 0;

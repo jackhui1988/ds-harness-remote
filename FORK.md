@@ -4,7 +4,7 @@ This repository is a hard fork of [`ds-harness-remote`](https://github.com/liguo
 It keeps the upstream plugin contract (same plugin id `com.r2049.ds-harness-remote`, same
 `/ds-harness-remote` control prefix), so installing it replaces the upstream plugin on a machine.
 
-Baseline: upstream `0.6.11`. Current fork version: `0.6.11-fork.1`.
+Baseline: upstream `0.6.11`. Current fork version: `0.6.11-fork.2`.
 
 Upstream `0.5.20 → 0.6.11` added DSH 0.3 compatibility (peer ranges accepting
 `>=0.3.0-alpha.1`, Session V3 retained for later Harness versions, the DSH 0.3
@@ -39,7 +39,7 @@ manually inserted keys can be dropped. These therefore also read environment var
 
 ## Diagnostics (headless)
 
-Written next to this plugin's client identity directory (`$DSH_HOME/remote/servers/<hash>/client/`):
+Written under `$DSH_HOME/remote-diagnostics/<server-hash>/` (never inside the strictly validated identity directory):
 
 - `merged-debug.json` — what the merge layer actually saw: follow baselines (local/remote item
   counts, tagged samples), stream/dispatch counters, errors.
@@ -70,17 +70,17 @@ Prebuilt artifacts for this version (after `npm pack`):
 
 | Artifact | Use |
 | --- | --- |
-| `ds-harness-remote-0.6.11-fork.1-host.tgz` | Linux Host (`CLIENT_ONLY_BUILD=false`) |
-| `ds-harness-remote-0.6.11-fork.1-client.tgz` | Windows / macOS / other Remote clients (`CLIENT_ONLY_BUILD=true`) |
+| `ds-harness-remote-0.6.11-fork.2-host.tgz` | Linux Host (`CLIENT_ONLY_BUILD=false`) |
+| `ds-harness-remote-0.6.11-fork.2-client.tgz` | Windows / macOS / other Remote clients (`CLIENT_ONLY_BUILD=true`) |
 
 Install on Windows / macOS with DSH 0.3.0:
 
 ```powershell
-dsh plugin --profile <profile> add "D:\path\ds-harness-remote-0.6.11-fork.1-client.tgz"
+dsh plugin --profile <profile> add "D:\path\ds-harness-remote-0.6.11-fork.2-client.tgz"
 ```
 
 ```bash
-dsh plugin --profile <profile> add /path/ds-harness-remote-0.6.11-fork.1-client.tgz
+dsh plugin --profile <profile> add /path/ds-harness-remote-0.6.11-fork.2-client.tgz
 ```
 
 The client build logs `client-only build: local Harness session generation`
@@ -117,6 +117,13 @@ host 构建；客户端 tgz 是临时把常量改为 `true` 重新构建后打�
 把 DSH 0.2.1 新增的第 4 个参数（本地 Peer）透传给 `localDispatch`，否则 `assertPeerLive`
 读 `undefined.signal`，本地 `/api/*` 全部 `gateway/internal`。这项修复的上游等价物
 （owner peer / fallback peer）已进入 0.6.11 基线，0.6.11-fork.1 改用上游实现。
+
+## 0.6.11-fork.2 变更
+
+- 诊断文件从 `$DSH_HOME/remote/servers/<hash>/client/` 迁到
+  `$DSH_HOME/remote-diagnostics/<hash>/`：0.6.x 的存储归属校验会把身份目录里的
+  未知文件（旧的 `ui-diag.json`）判成 `STORAGE_CONFLICT` 并拒绝启动 Remote 插件。
+  升级时删除/移走旧身份目录里的 `ui-diag.json` 即可。
 
 ## 0.6.11-fork.1 变更（上游 0.6.11 + fork 功能）
 

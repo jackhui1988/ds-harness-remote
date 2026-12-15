@@ -1,7 +1,7 @@
 import type { ServerResponse } from 'node:http'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { DesktopWorkspaceDownload } from './desktop-workspace-download.js'
 import { parseCodexSessionId } from './codex/session-id.js'
 import { uploadRemoteBuffer } from './remote-file-upload.js'
@@ -730,15 +730,26 @@ export class ClientModeRuntime {
   }
 
   /**
-   * Fork diagnostics file under the identity directory. A client-only or test
-   * identity store may carry no directory; diagnostics are then simply skipped.
+   * Fork diagnostics file under `$DSH_HOME/remote-diagnostics/<server-hash>/`.
+   *
+   * Identity directories are validated strictly by the 0.6.x storage ownership
+   * check (`Unexpected entry`), so diagnostics must never be written beside
+   * `device.json` / `device.key`. A client-only or test identity store may carry
+   * no directory; diagnostics are then simply skipped.
    */
   private diagPath(file: string): string | undefined {
     let directory: string | undefined
     try {
       directory = (this.identities as { directory?: string }).directory
     } catch { directory = undefined }
-    return directory === undefined || directory.length === 0 ? undefined : join(directory, file)
+    if (directory === undefined || directory.length === 0) return undefined
+    try {
+      const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+      const key = basename(dirname(directory)) || basename(directory) || 'default'
+      const target = join(home, 'remote-diagnostics', key)
+      mkdirSync(target, { recursive: true })
+      return join(target, file)
+    } catch { return undefined }
   }
 
   /** Local Harness version used for session-format negotiation. */
