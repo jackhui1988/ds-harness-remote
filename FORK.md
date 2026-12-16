@@ -4,7 +4,7 @@ This repository is a hard fork of [`ds-harness-remote`](https://github.com/liguo
 It keeps the upstream plugin contract (same plugin id `com.r2049.ds-harness-remote`, same
 `/ds-harness-remote` control prefix), so installing it replaces the upstream plugin on a machine.
 
-Baseline: upstream `0.6.11`. Current fork version: `0.6.11-fork.4`.
+Baseline: upstream `0.6.11`. Current fork version: `0.6.11-fork.5`.
 
 Upstream `0.5.20 → 0.6.11` added DSH 0.3 compatibility (peer ranges accepting
 `>=0.3.0-alpha.1`, Session V3 retained for later Harness versions, the DSH 0.3
@@ -71,17 +71,17 @@ Prebuilt artifacts for this version (after `npm pack`):
 
 | Artifact | Use |
 | --- | --- |
-| `ds-harness-remote-0.6.11-fork.4-host.tgz` | Linux Host (`CLIENT_ONLY_BUILD=false`) |
-| `ds-harness-remote-0.6.11-fork.4-client.tgz` | Windows / macOS / other Remote clients (`CLIENT_ONLY_BUILD=true`) |
+| `ds-harness-remote-0.6.11-fork.5-host.tgz` | Linux Host (`CLIENT_ONLY_BUILD=false`) |
+| `ds-harness-remote-0.6.11-fork.5-client.tgz` | Windows / macOS / other Remote clients (`CLIENT_ONLY_BUILD=true`) |
 
 Install on Windows / macOS with DSH 0.3.0:
 
 ```powershell
-dsh plugin --profile <profile> add "D:\path\ds-harness-remote-0.6.11-fork.4-client.tgz"
+dsh plugin --profile <profile> add "D:\path\ds-harness-remote-0.6.11-fork.5-client.tgz"
 ```
 
 ```bash
-dsh plugin --profile <profile> add /path/ds-harness-remote-0.6.11-fork.4-client.tgz
+dsh plugin --profile <profile> add /path/ds-harness-remote-0.6.11-fork.5-client.tgz
 ```
 
 The client build logs `client-only build: local Harness session generation`
@@ -118,6 +118,15 @@ host 构建；客户端 tgz 是临时把常量改为 `true` 重新构建后打�
 把 DSH 0.2.1 新增的第 4 个参数（本地 Peer）透传给 `localDispatch`，否则 `assertPeerLive`
 读 `undefined.signal`，本地 `/api/*` 全部 `gateway/internal`。这项修复的上游等价物
 （owner peer / fallback peer）已进入 0.6.11 基线，0.6.11-fork.1 改用上游实现。
+
+## 0.6.11-fork.5 变更
+
+- 修复 Compact 侧栏入口（portalled 到账号/设置行）中「刷新」与「退出」错位/重叠：
+  - `.dshRemoteSidebarEntry` 增加 `position: relative`，注入的「刷新」按钮不再相对
+    整条 triggerRow 绝对定位。
+  - 账号行内的入口改为流式 flex 布局：模式按钮让出固定右侧留白，label 可收缩省略；
+    「刷新」「退出」成为行内固定宽度按钮，高度 32px 与账号行对齐；入口 wrapper 的
+    对话宽度上限从 50% 调到 60%，仍给原生「更多/设置」入口留出空间。
 
 ## 0.6.11-fork.4 变更
 
