@@ -6360,6 +6360,17 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
       // DesktopUpdateIndicator palette (8% brand fill, 20% brand border, 12px/500
       // suffix); icon-only rail/compact entries get the official 6px brand dot.
       ".dshRemoteSidebarEntry.isWide.hasUpdate .dshRemoteModeButton{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dsw-alias-brand-primary-new-colorprimary-new-color,var(--dsw-alias-brand-primary)) 20%,transparent);background:color-mix(in srgb,var(--dsw-alias-brand-primary-new-colorprimary-new-color,var(--dsw-alias-brand-primary)) 8%,transparent);color:var(--dsw-alias-brand-primary-new-colorprimary-new-color,var(--dsw-alias-brand-primary));font-weight:500}.dshRemoteSidebarEntry .dshRemoteModeButton,.dshRemoteAccountEntry .dshRemoteAccountEntryButton{position:relative}.dshRemoteUpdateSuffix{flex:0 0 auto;margin-left:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:18px;font-weight:500}.dshRemoteUpdateDot{position:absolute;inset-inline-end:2px;top:2px;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-brand-primary-new-colorprimary-new-color,var(--dsw-alias-brand-primary))}",
+      // Compact entry inside the native account/settings trigger row. This
+      // stylesheet is injected after workspace-extras, so these equal-specificity
+      // overrides win over the wide/footer geometry above. Refresh and Exit stay
+      // in flow and the update suffix is hidden to leave room for the host label.
+      ".dshRemoteSidebarEntry.isAccountRow{display:flex;align-items:center;gap:2px;width:auto;max-width:100%;min-width:0;height:32px;margin:0}",
+      ".dshRemoteSidebarEntry.isWide.isAccountRow{display:flex;align-items:center;gap:2px;width:auto;max-width:100%;min-width:0;height:32px;flex:0 1 auto}",
+      ".dshRemoteSidebarEntry.isWide.isAccountRow .dshRemoteModeButton{flex:1 1 auto;width:auto;min-width:0;height:32px;min-height:32px;padding:0 4px;gap:4px;overflow:hidden}",
+      ".dshRemoteSidebarEntry.isWide.isAccountRow .dshRemoteComputerIcon{width:16px;height:16px;flex:0 0 16px;margin-inline-start:0}",
+      ".dshRemoteSidebarEntry.isAccountRow .dshRemoteSidebarLabel{min-width:0;max-width:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+      ".dshRemoteSidebarEntry.isAccountRow .dshRemoteUpdateSuffix{display:none}",
+      ".dshRemoteSidebarEntry.isAccountRow .dshRemoteExitLink{order:2;flex:0 0 auto;min-width:0;width:auto;height:32px;margin-inline-start:0;padding:0 4px;font-size:12px;line-height:18px}",
       ".dshRemoteSectionHeading{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:10px}.dshRemoteSectionTitle{min-width:0;display:flex;align-items:center;gap:10px}.dshRemoteSectionTitle>strong{font-size:14px}.dshRemoteManageHosts{color:var(--dsw-alias-label-secondary);font-size:12px;text-decoration:none;white-space:nowrap}.dshRemoteManageHosts:hover{color:var(--dsw-alias-label-primary);text-decoration:underline}.dshRemoteSectionActions{display:flex;align-items:center;gap:14px}.dshRemoteSectionActions>button{border:0;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;padding:5px 0;font-size:12px}.dshRemoteSectionActions>button:hover:not(:disabled){color:var(--dsw-alias-label-primary);text-decoration:underline}",
       ".dshRemoteSectionTitle{flex:1}.dshRemoteSectionTitle>.dshRemoteConnectedMenu{margin-left:auto}",
       ".dshRemoteAcpSetting{display:block!important;width:100%}.dshRemoteAcpSetting>summary{display:flex;align-items:center;justify-content:space-between;gap:16px;width:100%;cursor:pointer;list-style:none}.dshRemoteAcpSetting>summary::-webkit-details-marker{display:none}.dshRemoteAcpSummaryText{min-width:0;flex:1}.dshRemoteAcpSummaryText strong{display:block;line-height:1.45}.dshRemoteAcpSummaryText p{margin:4px 0 0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:1.45}.dshRemoteDocLink{color:var(--dsw-alias-brand-primary);font-weight:500;text-decoration:none}.dshRemoteDocLink:hover{text-decoration:underline;text-underline-offset:3px}.dshRemoteDocLink:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px;border-radius:3px}.dshRemoteAcpSummaryMeta{flex:0 0 auto;display:inline-flex;align-items:center;gap:10px}.dshRemoteAcpCountText{font-size:12px;font-weight:500;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-tertiary)}.dshRemoteAcpChevron{flex:0 0 auto;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-tertiary);transition:transform .18s ease-out,color .15s}.dshRemoteAcpSetting>summary:hover .dshRemoteAcpChevron{color:var(--dsw-alias-label-primary)}.dshRemoteAcpSetting[open]>summary .dshRemoteAcpChevron{transform:rotate(180deg)}",
@@ -9017,14 +9028,10 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
       ".dshWsExtRefresh{position:absolute;top:50%;right:56px;transform:translateY(-50%);z-index:1;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;cursor:pointer}",
       ".dshWsExtRefresh:hover{color:var(--dsw-alias-label-primary);text-decoration:underline}",
       // Compact entry (account row): the row already holds the native Settings/
-      // account trigger. Keep Refresh and Exit in flow beside a shrinking label
-      // instead of reserving 96px and floating Refresh over the neighbours.
-      ".dshRemoteSidebarEntry.isWide.isAccountRow .dshRemoteModeButton.dshRemoteModeButton{padding:0 4px;gap:4px;height:32px;min-height:32px}",
-      ".dshRemoteSidebarEntry.isWide.isAccountRow .dshRemoteComputerIcon{margin-inline-start:0}",
-      ".dshRemoteSidebarEntry.isAccountRow{display:flex;align-items:center;gap:2px;width:auto;max-width:100%;min-width:0;height:32px}",
-      ".dshRemoteSidebarEntry.isAccountRow .dshRemoteSidebarLabel{max-width:none}",
-      ".dshRemoteSidebarEntry.isAccountRow .dshRemoteExitLink{flex:0 0 auto;min-width:0;width:auto;height:32px;padding:0 4px;font-size:12px;line-height:18px}",
-      ".dshRemoteSidebarEntry.isAccountRow .dshWsExtRefresh{position:static;transform:none;flex:0 0 auto;height:32px;padding:0 4px;font-size:12px;line-height:18px;white-space:nowrap}"
+      // account trigger. Keep Refresh in flow beside a shrinking label instead of
+      // reserving 96px and floating it over the exit/label. The remaining account
+      // row geometry lives in shell.ts, which is injected after this stylesheet.
+      ".dshRemoteSidebarEntry.isAccountRow .dshWsExtRefresh{order:1;position:static;transform:none;flex:0 0 auto;height:32px;padding:0 4px;font-size:12px;line-height:18px;white-space:nowrap}"
     ].join(""), pageDocument.head.append(style), disposers.push(() => style.remove());
     let targetDeviceId = async () => {
       let status = await control("status").catch(() => {

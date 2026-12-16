@@ -121,14 +121,10 @@ export function installWorkspaceExtras(options: WorkspaceExtrasOptions): () => v
     '.dshWsExtRefresh{position:absolute;top:50%;right:56px;transform:translateY(-50%);z-index:1;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;cursor:pointer}',
     '.dshWsExtRefresh:hover{color:var(--dsw-alias-label-primary);text-decoration:underline}',
     // Compact entry (account row): the row already holds the native Settings/
-    // account trigger. Keep Refresh and Exit in flow beside a shrinking label
-    // instead of reserving 96px and floating Refresh over the neighbours.
-    '.dshRemoteSidebarEntry.isWide.isAccountRow .dshRemoteModeButton.dshRemoteModeButton{padding:0 4px;gap:4px;height:32px;min-height:32px}',
-    '.dshRemoteSidebarEntry.isWide.isAccountRow .dshRemoteComputerIcon{margin-inline-start:0}',
-    '.dshRemoteSidebarEntry.isAccountRow{display:flex;align-items:center;gap:2px;width:auto;max-width:100%;min-width:0;height:32px}',
-    '.dshRemoteSidebarEntry.isAccountRow .dshRemoteSidebarLabel{max-width:none}',
-    '.dshRemoteSidebarEntry.isAccountRow .dshRemoteExitLink{flex:0 0 auto;min-width:0;width:auto;height:32px;padding:0 4px;font-size:12px;line-height:18px}',
-    '.dshRemoteSidebarEntry.isAccountRow .dshWsExtRefresh{position:static;transform:none;flex:0 0 auto;height:32px;padding:0 4px;font-size:12px;line-height:18px;white-space:nowrap}',
+    // account trigger. Keep Refresh in flow beside a shrinking label instead of
+    // reserving 96px and floating it over the exit/label. The remaining account
+    // row geometry lives in shell.ts, which is injected after this stylesheet.
+    '.dshRemoteSidebarEntry.isAccountRow .dshWsExtRefresh{order:1;position:static;transform:none;flex:0 0 auto;height:32px;padding:0 4px;font-size:12px;line-height:18px;white-space:nowrap}',
   ].join('')
   document.head.append(style)
   disposers.push(() => style.remove())
