@@ -4,7 +4,7 @@ This repository is a hard fork of [`ds-harness-remote`](https://github.com/liguo
 It keeps the upstream plugin contract (same plugin id `com.r2049.ds-harness-remote`, same
 `/ds-harness-remote` control prefix), so installing it replaces the upstream plugin on a machine.
 
-Baseline: upstream `0.6.11`. Current fork version: `0.6.11-fork.3`.
+Baseline: upstream `0.6.11`. Current fork version: `0.6.11-fork.4`.
 
 Upstream `0.5.20 → 0.6.11` added DSH 0.3 compatibility (peer ranges accepting
 `>=0.3.0-alpha.1`, Session V3 retained for later Harness versions, the DSH 0.3
@@ -71,17 +71,17 @@ Prebuilt artifacts for this version (after `npm pack`):
 
 | Artifact | Use |
 | --- | --- |
-| `ds-harness-remote-0.6.11-fork.3-host.tgz` | Linux Host (`CLIENT_ONLY_BUILD=false`) |
-| `ds-harness-remote-0.6.11-fork.3-client.tgz` | Windows / macOS / other Remote clients (`CLIENT_ONLY_BUILD=true`) |
+| `ds-harness-remote-0.6.11-fork.4-host.tgz` | Linux Host (`CLIENT_ONLY_BUILD=false`) |
+| `ds-harness-remote-0.6.11-fork.4-client.tgz` | Windows / macOS / other Remote clients (`CLIENT_ONLY_BUILD=true`) |
 
 Install on Windows / macOS with DSH 0.3.0:
 
 ```powershell
-dsh plugin --profile <profile> add "D:\path\ds-harness-remote-0.6.11-fork.3-client.tgz"
+dsh plugin --profile <profile> add "D:\path\ds-harness-remote-0.6.11-fork.4-client.tgz"
 ```
 
 ```bash
-dsh plugin --profile <profile> add /path/ds-harness-remote-0.6.11-fork.3-client.tgz
+dsh plugin --profile <profile> add /path/ds-harness-remote-0.6.11-fork.4-client.tgz
 ```
 
 The client build logs `client-only build: local Harness session generation`
@@ -118,6 +118,32 @@ host 构建；客户端 tgz 是临时把常量改为 `true` 重新构建后打�
 把 DSH 0.2.1 新增的第 4 个参数（本地 Peer）透传给 `localDispatch`，否则 `assertPeerLive`
 读 `undefined.signal`，本地 `/api/*` 全部 `gateway/internal`。这项修复的上游等价物
 （owner peer / fallback peer）已进入 0.6.11 基线，0.6.11-fork.1 改用上游实现。
+
+## 0.6.11-fork.4 变更
+
+- **本地外壳统一归本地（合并模式）**：左侧栏面板（插件 / 自动化 / 更多）及其
+  client UI 模块本来就由本地 DSH 加载，因此这些面板的管理/配置接口固定路由到
+  local，而不再默认走远端：
+  `pluginManager/*`、`pluginInventory/*`、`pluginRegistryProbe/*`、
+  `pluginMarket/*`、`schedule/*`、`settings/*`、`llm/*`、`credentials/*`、
+  `models/initializeDefaultModel`。
+  - 修复远端模式下「插件 → 添加插件」报
+    `METHOD_NOT_ALLOWED: The requested Harness Remote endpoint is not allowed.`：
+    `pluginManager/inspect` 属于本地插件管理（`installBundle`/`removeBundle`
+    等本来就是 owner-only），现在整个插件管理页操作本地 DSH。
+  - 插件页显示的插件列表、插件配置表单（settings）、自动化任务、模型/凭据设置
+    与本地侧边栏条目归属一致；workspace/session 数据仍按 id 归属走 local 或
+    remote 合并路由，模型目录 `models/catalog` 仍保持两端合并。
+  - `$events` 在保持远端事件原样打标转发的同时，额外转发本地外壳事件
+    （`plugin-manager/*`、`settings/*`、`schedule/*`、`credentials/*`、`llm/*`），
+    使本地外壳修改后能及时刷新；其他本地事件（如本地 session 事件）仍不转发。
+  - 远端 Host 的插件面板/管理仍应通过远端 Host 自己的 DSH Web UI；插件面板
+    的 client JS 不会被下载到本地执行（安全与版本边界）。本地 RDP 等 OS 动作
+    需要本地安装对应插件（如 `dsh-aliyun-desk`），不能靠远端面板触发。
+- 注意：`settings/*` 等设置页数据现在读取本地 DSH；如需修改远端 Host 的模型/
+  凭据/插件配置，请打开远端 Host 的 DSH Web UI。`agentPresets/*`、
+  `permissionPresets/*`、`skills/*` 等仍维持原有远端/合并路由（会话与工作区
+  创建时按远端 Host 能力使用）。
 
 ## 0.6.11-fork.3 变更
 

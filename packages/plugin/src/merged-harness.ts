@@ -15,10 +15,19 @@
  *     because the native client treats them as full replacements.
  *
  * Slice S1 limitations (documented, fixed in S2):
- *   - `$events` forwards REMOTE only, so live sidebar activity for LOCAL
- *     sessions does not update until reload. Chat itself uses session/follow,
- *     which is prefix-routed and fully works for both sides.
+ *   - `$events` forwards REMOTE stream frames plus LOCAL shell-topic events
+ *     (plugin-manager / settings / schedule / credentials / llm); other local
+ *     events are not forwarded, so live sidebar activity for LOCAL sessions
+ *     still depends on the workspace/session streams. Chat itself uses
+ *     session/follow, which is prefix-routed and fully works for both sides.
  *   - Legacy apiProxy transport is not merged (remoteGateway/Typert only).
+ *
+ * Local shell ownership (fork.4): sidebar panels (Plugins / Automation / More)
+ * and the client modules rendering them are loaded by the LOCAL DSH process.
+ * Their management/config endpoints (pluginManager, pluginInventory,
+ * pluginRegistryProbe, pluginMarket, schedule, settings, llm, credentials,
+ * models/initializeDefaultModel) therefore route to LOCAL so the shell stays
+ * internally consistent; workspace/session data remains owner-routed/merged.
  */
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
@@ -34,6 +43,46 @@ const TAG = 'remote:'
 export const REMOTE_TITLE_MARKER = '[云端] '
 /** Local workspaces are labelled; a remote workspace BOUND to a local folder is not. */
 export const LOCAL_TITLE_MARKER = '[本地] '
+
+/**
+ * Local shell surfaces: sidebar panels (Plugins / Automation / More) and the
+ * client modules that render them are loaded by THIS DSH process. Their
+ * management/configuration APIs must resolve against the same process so a
+ * local plugin list is not paired with remote settings or remote installs.
+ * Workspace/session data stays owner-routed/merged.
+ */
+const LOCAL_SHELL_ENDPOINT_PREFIXES = [
+  'pluginManager/',
+  'pluginInventory/',
+  'pluginRegistryProbe/',
+  'pluginMarket/',
+  'schedule/',
+  'settings/',
+  'llm/',
+  'credentials/',
+] as const
+const LOCAL_SHELL_ENDPOINTS = new Set(['models/initializeDefaultModel'])
+/** Event names emitted by the local shell surfaces above (`$events`). */
+const LOCAL_SHELL_EVENT_PREFIXES = [
+  'plugin-manager/',
+  'settings/',
+  'schedule/',
+  'credentials/',
+  'llm/',
+] as const
+
+function isLocalShellEndpoint(endpoint: string): boolean {
+  return LOCAL_SHELL_ENDPOINTS.has(endpoint)
+    || LOCAL_SHELL_ENDPOINT_PREFIXES.some(prefix => endpoint.startsWith(prefix))
+}
+
+function isLocalShellEvent(frame: unknown): boolean {
+  if (frame === null || typeof frame !== 'object' || Array.isArray(frame)) return false
+  const record = frame as { type?: unknown; event?: unknown }
+  if (record.type !== 'emit' || record.event === null || typeof record.event !== 'object') return false
+  const name = (record.event as { name?: unknown }).name
+  return typeof name === 'string' && LOCAL_SHELL_EVENT_PREFIXES.some(prefix => name.startsWith(prefix))
+}
 
 function withMarker(marker: string, title: unknown): string {
   const text = typeof title === 'string' ? title : String(title ?? '')
@@ -514,6 +563,8 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     const req = requestArg(payload)
     if (endpoint === 'workspace/follow') return 'both'
     if (MERGE_LISTS.has(endpoint)) return 'both'
+    // Local UI shell panels and their management/configuration APIs stay local.
+    if (isLocalShellEndpoint(endpoint)) return 'local'
     // DSH 0.3 moved the global model catalog from `session/modelCatalog` to
     // `models/catalog`. Both are global reads; the composer picker must still
     // see BOTH hosts' models, so route them through the merged catalog below
@@ -582,6 +633,7 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
 
   async open(endpoint: string, payload: unknown, signal: AbortSignal): Promise<AsyncIterable<unknown>> {
     if (endpoint === 'workspace/follow') return this.mergedWorkspaceFollow(payload, signal)
+    if (endpoint === '$events') return this.mergedEvents(payload, signal)
     const owner = this.route(endpoint, payload)
     this.stats.streams[owner === 'local' ? 'local' : 'remote']++
     this.stats.streamsOpened[endpoint] = (this.stats.streamsOpened[endpoint] ?? 0) + 1
@@ -629,6 +681,62 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     if (rv === undefined) return { ok: true, value: lv }
     if (lv === undefined) return { ok: true, value: this.tagPayload(rv) }
     return { ok: true, value: mergeModelCatalogs(lv, this.tagPayload(rv) as CatalogShape) }
+  }
+
+  /**
+   * Remote events keep the existing tagging and replay semantics. Local events
+   * are forwarded only for local shell topics (plugin manager, settings,
+   * schedule, credentials, llm) so the local shell refreshes after its own
+   * changes without mixing local session/workspace events into the remote
+   * event stream.
+   */
+  private async mergedEvents(payload: unknown, signal: AbortSignal): Promise<AsyncIterable<unknown>> {
+    const failures: unknown[] = []
+    const openSide = async (run: () => Promise<AsyncIterable<unknown>>): Promise<AsyncIterable<unknown> | undefined> => {
+      try {
+        return await run()
+      } catch (error) {
+        failures.push(error)
+        return undefined
+      }
+    }
+    const [localStream, remoteStream] = await Promise.all([
+      openSide(() => this.local.open('$events', payload, signal)),
+      openSide(() => this.remote.open('$events', this.stripPayload(payload), signal)),
+    ])
+    if (localStream === undefined && remoteStream === undefined) {
+      throw failures[0] ?? new Error('$events is unavailable on both hosts')
+    }
+    const queue = new FrameQueue()
+    const localIt = localStream === undefined ? undefined : localStream[Symbol.asyncIterator]()
+    const remoteIt = remoteStream === undefined ? undefined : remoteStream[Symbol.asyncIterator]()
+    let active = (localIt === undefined ? 0 : 1) + (remoteIt === undefined ? 0 : 1)
+    const pump = async (iterator: AsyncIterator<unknown>, remoteSide: boolean): Promise<void> => {
+      try {
+        while (!signal.aborted) {
+          const next = await iterator.next()
+          if (next.done) break
+          if (remoteSide) {
+            queue.push(tagRemoteValues(next.value, this.deviceId))
+          } else if (isLocalShellEvent(next.value)) {
+            queue.push(next.value)
+          }
+        }
+      } catch (error) {
+        if (!signal.aborted) this.noteError(remoteSide ? '$events:remote' : '$events:local', error)
+      } finally {
+        if (--active === 0) queue.close()
+      }
+    }
+    signal.addEventListener('abort', () => {
+      queue.close()
+      void localIt?.return?.()
+      void remoteIt?.return?.()
+    }, { once: true })
+    if (localIt !== undefined) void pump(localIt, false)
+    if (remoteIt !== undefined) void pump(remoteIt, true)
+    if (active === 0) queue.close()
+    return queue.iterate()
   }
 
   private async mergedWorkspaceFollow(payload: unknown, signal: AbortSignal): Promise<AsyncIterable<unknown>> {

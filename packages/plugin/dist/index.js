@@ -76167,7 +76167,7 @@ function parseIpv6(value) {
 }
 
 // packages/plugin/src/version.ts
-var PLUGIN_VERSION = "0.6.11-fork.3";
+var PLUGIN_VERSION = "0.6.11-fork.4";
 
 // packages/plugin/src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -92931,6 +92931,34 @@ import { join as join4 } from "node:path";
 var TAG = "remote:";
 var REMOTE_TITLE_MARKER = "[\u4E91\u7AEF] ";
 var LOCAL_TITLE_MARKER = "[\u672C\u5730] ";
+var LOCAL_SHELL_ENDPOINT_PREFIXES = [
+  "pluginManager/",
+  "pluginInventory/",
+  "pluginRegistryProbe/",
+  "pluginMarket/",
+  "schedule/",
+  "settings/",
+  "llm/",
+  "credentials/"
+];
+var LOCAL_SHELL_ENDPOINTS = /* @__PURE__ */ new Set(["models/initializeDefaultModel"]);
+var LOCAL_SHELL_EVENT_PREFIXES = [
+  "plugin-manager/",
+  "settings/",
+  "schedule/",
+  "credentials/",
+  "llm/"
+];
+function isLocalShellEndpoint(endpoint) {
+  return LOCAL_SHELL_ENDPOINTS.has(endpoint) || LOCAL_SHELL_ENDPOINT_PREFIXES.some((prefix) => endpoint.startsWith(prefix));
+}
+function isLocalShellEvent(frame) {
+  if (frame === null || typeof frame !== "object" || Array.isArray(frame)) return false;
+  const record16 = frame;
+  if (record16.type !== "emit" || record16.event === null || typeof record16.event !== "object") return false;
+  const name2 = record16.event.name;
+  return typeof name2 === "string" && LOCAL_SHELL_EVENT_PREFIXES.some((prefix) => name2.startsWith(prefix));
+}
 function withMarker(marker, title) {
   const text = typeof title === "string" ? title : String(title ?? "");
   return text.startsWith(marker) ? text : `${marker}${text}`;
@@ -93313,6 +93341,7 @@ var MergedHarnessTarget = class {
     const req = requestArg2(payload);
     if (endpoint === "workspace/follow") return "both";
     if (MERGE_LISTS.has(endpoint)) return "both";
+    if (isLocalShellEndpoint(endpoint)) return "local";
     if (endpoint === "models/catalog") {
       const sid = req.sessionId ?? req.address?.sessionId;
       return isTagged(sid) ? "remote" : "local";
@@ -93371,6 +93400,7 @@ var MergedHarnessTarget = class {
   }
   async open(endpoint, payload, signal) {
     if (endpoint === "workspace/follow") return this.mergedWorkspaceFollow(payload, signal);
+    if (endpoint === "$events") return this.mergedEvents(payload, signal);
     const owner = this.route(endpoint, payload);
     this.stats.streams[owner === "local" ? "local" : "remote"]++;
     this.stats.streamsOpened[endpoint] = (this.stats.streamsOpened[endpoint] ?? 0) + 1;
@@ -93410,6 +93440,61 @@ var MergedHarnessTarget = class {
     if (rv === void 0) return { ok: true, value: lv };
     if (lv === void 0) return { ok: true, value: this.tagPayload(rv) };
     return { ok: true, value: mergeModelCatalogs(lv, this.tagPayload(rv)) };
+  }
+  /**
+   * Remote events keep the existing tagging and replay semantics. Local events
+   * are forwarded only for local shell topics (plugin manager, settings,
+   * schedule, credentials, llm) so the local shell refreshes after its own
+   * changes without mixing local session/workspace events into the remote
+   * event stream.
+   */
+  async mergedEvents(payload, signal) {
+    const failures = [];
+    const openSide = async (run2) => {
+      try {
+        return await run2();
+      } catch (error62) {
+        failures.push(error62);
+        return void 0;
+      }
+    };
+    const [localStream, remoteStream] = await Promise.all([
+      openSide(() => this.local.open("$events", payload, signal)),
+      openSide(() => this.remote.open("$events", this.stripPayload(payload), signal))
+    ]);
+    if (localStream === void 0 && remoteStream === void 0) {
+      throw failures[0] ?? new Error("$events is unavailable on both hosts");
+    }
+    const queue = new FrameQueue();
+    const localIt = localStream === void 0 ? void 0 : localStream[Symbol.asyncIterator]();
+    const remoteIt = remoteStream === void 0 ? void 0 : remoteStream[Symbol.asyncIterator]();
+    let active2 = (localIt === void 0 ? 0 : 1) + (remoteIt === void 0 ? 0 : 1);
+    const pump2 = async (iterator, remoteSide) => {
+      try {
+        while (!signal.aborted) {
+          const next = await iterator.next();
+          if (next.done) break;
+          if (remoteSide) {
+            queue.push(tagRemoteValues(next.value, this.deviceId));
+          } else if (isLocalShellEvent(next.value)) {
+            queue.push(next.value);
+          }
+        }
+      } catch (error62) {
+        if (!signal.aborted) this.noteError(remoteSide ? "$events:remote" : "$events:local", error62);
+      } finally {
+        if (--active2 === 0) queue.close();
+      }
+    };
+    signal.addEventListener("abort", () => {
+      queue.close();
+      void localIt?.return?.();
+      void remoteIt?.return?.();
+    }, { once: true });
+    if (localIt !== void 0) void pump2(localIt, false);
+    if (remoteIt !== void 0) void pump2(remoteIt, true);
+    if (active2 === 0) queue.close();
+    return queue.iterate();
   }
   async mergedWorkspaceFollow(payload, signal) {
     this.stats.follow.opened++;

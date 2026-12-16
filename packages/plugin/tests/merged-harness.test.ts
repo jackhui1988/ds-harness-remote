@@ -120,6 +120,21 @@ describe('routing', () => {
     expect(lc.length).toBe(1); expect(rc.length).toBe(0)
   })
 
+  it('routes local shell panels and their management/config endpoints to local', async () => {
+    for (const endpoint of [
+      'pluginManager/listBundles', 'pluginManager/inspect', 'pluginManager/installBundle',
+      'pluginInventory/list', 'pluginRegistryProbe/fastest', 'pluginMarket/search',
+      'schedule/list', 'schedule/create', 'settings/describe', 'settings/mutate',
+      'llm/listProviders', 'credentials/describe', 'models/initializeDefaultModel',
+    ]) {
+      const lc: Call[] = []; const rc: Call[] = []
+      const merged = new MergedHarnessTarget(fakeRemote(rc, () => ({ ok: true, value: {} })), fakeLocal(lc), DEV)
+      await merged.dispatch(endpoint, args({}), signal)
+      expect(rc.length).toBe(0)
+      expect(lc.map(call => call.endpoint)).toEqual([endpoint])
+    }
+  })
+
   it('unknown endpoints default to remote (preserves stock remote-mode behavior)', async () => {
     const lc: Call[] = []; const rc: Call[] = []
     const merged = new MergedHarnessTarget(fakeRemote(rc, () => ({ ok: true, value: {} })), fakeLocal(lc), DEV)
@@ -262,6 +277,43 @@ describe('merged workspace/follow stream', () => {
     const snap: any = merged.debugSnapshot()
     expect(snap.follow.baselineRemote).toBe(1)
     expect(snap.follow.errors.some((e: any) => e.where === 'local-open')).toBe(true)
+  })
+
+  it('merges local shell events into $events while filtering other local events', async () => {
+    const remoteFrames = [
+      { type: 'ready', clientId: 'c1', host: { home: '/remote' } },
+      { type: 'emit', event: { name: 'api-session/added', args: [{ id: 'session-12345678-1234-1234-1234-123456789abc' }] } },
+    ]
+    const localFrames = [
+      { type: 'ready', clientId: 'c0', host: { home: '/local' } },
+      { type: 'emit', event: { name: 'plugin-manager/changed', args: [{ reason: 'install' }] } },
+      { type: 'emit', event: { name: 'settings/document-updated', args: ['plugins', 2] } },
+      { type: 'emit', event: { name: 'schedule/changed', args: [] } },
+      { type: 'emit', event: { name: 'api-session/added', args: [{ id: 'local-session' }] } },
+    ]
+    const local = {
+      supportsCarrier: true,
+      failure: (e: unknown) => ({ code: 'x', message: String(e), details: {} }),
+      invoke: async () => { throw new Error('unused') },
+      dispatch: async () => ({ ok: true }),
+      open: async () => (async function* () { yield* localFrames })(),
+    } as unknown as LocalTypertGateway
+    const remote: RemoteTypertGatewayTarget = {
+      invoke: async () => { throw new Error('unused') },
+      dispatch: async () => ({ ok: true }),
+      open: async () => (async function* () { yield* remoteFrames })(),
+    }
+    const merged = new MergedHarnessTarget(remote, local, DEV)
+    const out: any[] = []
+    for await (const frame of await merged.open('$events', {}, new AbortController().signal)) out.push(frame)
+    const names = out.filter(frame => frame?.type === 'emit').map(frame => frame.event.name)
+    expect(names).toContain('plugin-manager/changed')
+    expect(names).toContain('settings/document-updated')
+    expect(names).toContain('schedule/changed')
+    const sessionEvents = out.filter(frame => frame?.type === 'emit' && frame.event.name === 'api-session/added')
+    expect(sessionEvents).toHaveLength(1)
+    expect(sessionEvents[0].event.args[0].id).toBe(tagId(DEV, 'session-12345678-1234-1234-1234-123456789abc'))
+    expect(out.some(frame => frame?.type === 'ready' && frame.host?.home === '/remote')).toBe(true)
   })
 
   it('$events frames get remote ids tagged so session rows match workspace rosters', async () => {
