@@ -28,6 +28,11 @@ const FETCH_TIMEOUT_MS = 10_000
 const RECHECK_INTERVAL_MS = 24 * 60 * 60 * 1000
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/
 
+/** Fork builds ship from the fork's GitHub tags, not npm; upstream `latest` is not an upgrade. */
+export function isForkVersion(version: string): boolean {
+  return /-fork(?:[.-]|$)/.test(version)
+}
+
 /**
  * Startup and daily lookup of the plugin's latest published version against
  * the npm registry. The check is fire-and-forget: failures are logged at
@@ -51,7 +56,7 @@ export class PluginUpdateChecker {
 
   /** Run the first check and re-check daily. Safe to call more than once. */
   start(): void {
-    if (this.stopped || this.timer !== undefined) return
+    if (this.stopped || this.timer !== undefined || isForkVersion(PLUGIN_VERSION)) return
     void this.check().catch(() => undefined)
     this.timer = setInterval(() => { void this.check().catch(() => undefined) }, RECHECK_INTERVAL_MS)
     this.timer.unref?.()
@@ -73,6 +78,9 @@ export class PluginUpdateChecker {
   }
 
   private async run(): Promise<void> {
+    // A fork's version (x.y.z-fork.N) is never replaced by the upstream npm
+    // release it is based on; keep the update banner and self-upgrade silent.
+    if (isForkVersion(PLUGIN_VERSION)) return
     try {
       const latest = await this.fetchLatestVersion()
       if (latest === undefined) return

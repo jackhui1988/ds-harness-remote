@@ -65,6 +65,7 @@ const LOCAL_SHELL_ENDPOINTS = new Set(['models/initializeDefaultModel'])
 /** Event names emitted by the local shell surfaces above (`$events`). */
 const LOCAL_SHELL_EVENT_PREFIXES = [
   'plugin-manager/',
+  'plugin-market/',
   'settings/',
   'schedule/',
   'credentials/',
@@ -417,6 +418,8 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
   /** Fork S8: this machine's own merged-view order. Overrides never forward. */
   private overrideOrder: string[] | undefined
   private readonly liveQueues = new Set<{ push: (frame: unknown) => void }>()
+  /** Pending forwarded-event waterfall -> the gateway (local/remote) + clientId that owns it. */
+  private readonly forwardedEventOrigins = new Map<string, { side: 'local' | 'remote'; clientId: string }>()
   private lastSeenOrder: readonly string[] = []
   private readonly lastSeenIds = new Set<string>()
 
@@ -594,6 +597,14 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
   }
 
   async dispatch(endpoint: string, payload: unknown, signal: AbortSignal): Promise<TypertRpcResult> {
+    if (endpoint === '$events/result') {
+      const answer = this.rewriteEventResult(payload)
+      if (answer !== undefined) {
+        return answer.side === 'local'
+          ? this.local.dispatch(endpoint, answer.payload, signal)
+          : this.remote.dispatch(endpoint, answer.payload, signal)
+      }
+    }
     const owner = this.route(endpoint, payload)
     if (owner === 'both') return this.dispatchMergedList(endpoint, payload, signal)
     if (endpoint === 'session/prompt' && owner === 'remote') payload = await this.stageRefs(payload)
@@ -710,20 +721,90 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
     const queue = new FrameQueue()
     const localIt = localStream === undefined ? undefined : localStream[Symbol.asyncIterator]()
     const remoteIt = remoteStream === undefined ? undefined : remoteStream[Symbol.asyncIterator]()
+    const readOpening = async (
+      iterator: AsyncIterator<unknown> | undefined,
+      side: 'local' | 'remote',
+    ): Promise<{ ready?: unknown; first?: unknown }> => {
+      if (iterator === undefined) return {}
+      try {
+        const next = await iterator.next()
+        if (next.done) return {}
+        const value = next.value as { type?: unknown } | null
+        if (value !== null && typeof value === 'object' && value.type === 'ready') return { ready: value }
+        return { first: value }
+      } catch (error) {
+        if (!signal.aborted) this.noteError(`$events:${side}:open`, error)
+        return {}
+      }
+    }
+    const [localOpening, remoteOpening] = await Promise.all([
+      readOpening(localIt, 'local'),
+      readOpening(remoteIt, 'remote'),
+    ])
+    const localReady = localOpening.ready as { clientId?: unknown } | undefined
+    const remoteReady = remoteOpening.ready as { clientId?: unknown } | undefined
+    const localClientId = typeof localReady?.clientId === 'string' ? localReady.clientId : undefined
+    const remoteClientId = typeof remoteReady?.clientId === 'string' ? remoteReady.clientId : undefined
+    // The browser's Remote event consumer accepts exactly ONE ready frame and
+    // uses its clientId for every `$events/result` callback. Prefer the Remote
+    // Host's ready frame (existing behaviour), and rewrite callback clientIds
+    // per event origin in `dispatch('$events/result')`.
+    const exposedReady = remoteReady ?? localReady
+    if (exposedReady === undefined) {
+      queue.close()
+      return queue.iterate()
+    }
+    queue.push(exposedReady)
+    const remember = (frame: unknown, side: 'local' | 'remote', clientId: string | undefined): void => {
+      if (frame === null || typeof frame !== 'object') return
+      const record = frame as { type?: unknown; eventId?: unknown }
+      if (typeof record.eventId !== 'string') return
+      if (record.type === 'cancel') this.forwardedEventOrigins.delete(record.eventId)
+      else if (record.type === 'waterfall' && clientId !== undefined) {
+        this.forwardedEventOrigins.set(record.eventId, { side, clientId })
+        if (this.forwardedEventOrigins.size > 512) {
+          const oldest = this.forwardedEventOrigins.keys().next().value
+          if (typeof oldest === 'string') this.forwardedEventOrigins.delete(oldest)
+        }
+      }
+    }
+    const forward = (value: unknown, side: 'local' | 'remote', clientId: string | undefined): void => {
+      if (value !== null && typeof value === 'object' && (value as { type?: unknown }).type === 'ready') return
+      if (side === 'remote') {
+        remember(value, 'remote', clientId)
+        queue.push(tagRemoteValues(value, this.deviceId))
+        return
+      }
+      const record = value as { type?: unknown; event?: unknown } | null
+      const type = record !== null && typeof record === 'object' ? record.type : undefined
+      const eventName = record !== null && typeof record === 'object'
+        && record.event !== null && typeof record.event === 'object'
+        ? (record.event as { name?: unknown }).name
+        : undefined
+      // Local shell notifications plus agent-scoped waterfalls
+      // (approval/request, user-questions/request) and their cancellation.
+      const shellEmit = type === 'emit' && typeof eventName === 'string'
+        && LOCAL_SHELL_EVENT_PREFIXES.some(prefix => eventName.startsWith(prefix))
+      if (!shellEmit && type !== 'waterfall' && type !== 'cancel') return
+      remember(value, 'local', clientId)
+      queue.push(value)
+    }
+    if (localOpening.first !== undefined) forward(localOpening.first, 'local', localClientId)
+    if (remoteOpening.first !== undefined) forward(remoteOpening.first, 'remote', remoteClientId)
     let active = (localIt === undefined ? 0 : 1) + (remoteIt === undefined ? 0 : 1)
-    const pump = async (iterator: AsyncIterator<unknown>, remoteSide: boolean): Promise<void> => {
+    const pump = async (
+      iterator: AsyncIterator<unknown>,
+      side: 'local' | 'remote',
+      clientId: string | undefined,
+    ): Promise<void> => {
       try {
         while (!signal.aborted) {
           const next = await iterator.next()
           if (next.done) break
-          if (remoteSide) {
-            queue.push(tagRemoteValues(next.value, this.deviceId))
-          } else if (isLocalShellEvent(next.value)) {
-            queue.push(next.value)
-          }
+          forward(next.value, side, clientId)
         }
       } catch (error) {
-        if (!signal.aborted) this.noteError(remoteSide ? '$events:remote' : '$events:local', error)
+        if (!signal.aborted) this.noteError(side === 'remote' ? '$events:remote' : '$events:local', error)
       } finally {
         if (--active === 0) queue.close()
       }
@@ -733,10 +814,29 @@ export class MergedHarnessTarget implements RemoteTypertGatewayTarget {
       void localIt?.return?.()
       void remoteIt?.return?.()
     }, { once: true })
-    if (localIt !== undefined) void pump(localIt, false)
-    if (remoteIt !== undefined) void pump(remoteIt, true)
+    if (localIt !== undefined) void pump(localIt, 'local', localClientId)
+    if (remoteIt !== undefined) void pump(remoteIt, 'remote', remoteClientId)
     if (active === 0) queue.close()
     return queue.iterate()
+  }
+
+  /**
+   * `$events/result` carries the ready frame's clientId; the waterfall may have
+   * come from either Host. Rewrite clientId to the originating gateway and send
+   * the answer to that gateway so local approvals and remote approvals both
+   * settle on the Host that asked.
+   */
+  private rewriteEventResult(payload: unknown): { side: 'local' | 'remote'; payload: unknown } | undefined {
+    if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return undefined
+    const args = (payload as { args?: unknown }).args
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) return undefined
+    const fields = args as Record<string, unknown>
+    const eventId = fields.eventId
+    if (typeof eventId !== 'string') return undefined
+    const origin = this.forwardedEventOrigins.get(eventId)
+    if (origin === undefined) return undefined
+    this.forwardedEventOrigins.delete(eventId)
+    return { side: origin.side, payload: { ...(payload as Record<string, unknown>), args: { ...fields, clientId: origin.clientId } } }
   }
 
   private async mergedWorkspaceFollow(payload: unknown, signal: AbortSignal): Promise<AsyncIterable<unknown>> {

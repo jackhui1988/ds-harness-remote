@@ -76167,7 +76167,7 @@ function parseIpv6(value) {
 }
 
 // packages/plugin/src/version.ts
-var PLUGIN_VERSION = "0.6.11-fork.6";
+var PLUGIN_VERSION = "0.6.11-fork.7";
 
 // packages/plugin/src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -92944,6 +92944,7 @@ var LOCAL_SHELL_ENDPOINT_PREFIXES = [
 var LOCAL_SHELL_ENDPOINTS = /* @__PURE__ */ new Set(["models/initializeDefaultModel"]);
 var LOCAL_SHELL_EVENT_PREFIXES = [
   "plugin-manager/",
+  "plugin-market/",
   "settings/",
   "schedule/",
   "credentials/",
@@ -92951,13 +92952,6 @@ var LOCAL_SHELL_EVENT_PREFIXES = [
 ];
 function isLocalShellEndpoint(endpoint) {
   return LOCAL_SHELL_ENDPOINTS.has(endpoint) || LOCAL_SHELL_ENDPOINT_PREFIXES.some((prefix) => endpoint.startsWith(prefix));
-}
-function isLocalShellEvent(frame) {
-  if (frame === null || typeof frame !== "object" || Array.isArray(frame)) return false;
-  const record16 = frame;
-  if (record16.type !== "emit" || record16.event === null || typeof record16.event !== "object") return false;
-  const name2 = record16.event.name;
-  return typeof name2 === "string" && LOCAL_SHELL_EVENT_PREFIXES.some((prefix) => name2.startsWith(prefix));
 }
 function withMarker(marker, title) {
   const text = typeof title === "string" ? title : String(title ?? "");
@@ -93208,6 +93202,8 @@ var MergedHarnessTarget = class {
   /** Fork S8: this machine's own merged-view order. Overrides never forward. */
   overrideOrder;
   liveQueues = /* @__PURE__ */ new Set();
+  /** Pending forwarded-event waterfall -> the gateway (local/remote) + clientId that owns it. */
+  forwardedEventOrigins = /* @__PURE__ */ new Map();
   lastSeenOrder = [];
   lastSeenIds = /* @__PURE__ */ new Set();
   /** Fork S11: rewrite local file refs in a remote-bound prompt, staging copies as needed. */
@@ -93366,6 +93362,12 @@ var MergedHarnessTarget = class {
     return "remote";
   }
   async dispatch(endpoint, payload, signal) {
+    if (endpoint === "$events/result") {
+      const answer = this.rewriteEventResult(payload);
+      if (answer !== void 0) {
+        return answer.side === "local" ? this.local.dispatch(endpoint, answer.payload, signal) : this.remote.dispatch(endpoint, answer.payload, signal);
+      }
+    }
     const owner = this.route(endpoint, payload);
     if (owner === "both") return this.dispatchMergedList(endpoint, payload, signal);
     if (endpoint === "session/prompt" && owner === "remote") payload = await this.stageRefs(payload);
@@ -93468,20 +93470,73 @@ var MergedHarnessTarget = class {
     const queue = new FrameQueue();
     const localIt = localStream === void 0 ? void 0 : localStream[Symbol.asyncIterator]();
     const remoteIt = remoteStream === void 0 ? void 0 : remoteStream[Symbol.asyncIterator]();
+    const readOpening = async (iterator, side) => {
+      if (iterator === void 0) return {};
+      try {
+        const next = await iterator.next();
+        if (next.done) return {};
+        const value = next.value;
+        if (value !== null && typeof value === "object" && value.type === "ready") return { ready: value };
+        return { first: value };
+      } catch (error62) {
+        if (!signal.aborted) this.noteError(`$events:${side}:open`, error62);
+        return {};
+      }
+    };
+    const [localOpening, remoteOpening] = await Promise.all([
+      readOpening(localIt, "local"),
+      readOpening(remoteIt, "remote")
+    ]);
+    const localReady = localOpening.ready;
+    const remoteReady = remoteOpening.ready;
+    const localClientId = typeof localReady?.clientId === "string" ? localReady.clientId : void 0;
+    const remoteClientId = typeof remoteReady?.clientId === "string" ? remoteReady.clientId : void 0;
+    const exposedReady = remoteReady ?? localReady;
+    if (exposedReady === void 0) {
+      queue.close();
+      return queue.iterate();
+    }
+    queue.push(exposedReady);
+    const remember = (frame, side, clientId) => {
+      if (frame === null || typeof frame !== "object") return;
+      const record16 = frame;
+      if (typeof record16.eventId !== "string") return;
+      if (record16.type === "cancel") this.forwardedEventOrigins.delete(record16.eventId);
+      else if (record16.type === "waterfall" && clientId !== void 0) {
+        this.forwardedEventOrigins.set(record16.eventId, { side, clientId });
+        if (this.forwardedEventOrigins.size > 512) {
+          const oldest = this.forwardedEventOrigins.keys().next().value;
+          if (typeof oldest === "string") this.forwardedEventOrigins.delete(oldest);
+        }
+      }
+    };
+    const forward = (value, side, clientId) => {
+      if (value !== null && typeof value === "object" && value.type === "ready") return;
+      if (side === "remote") {
+        remember(value, "remote", clientId);
+        queue.push(tagRemoteValues(value, this.deviceId));
+        return;
+      }
+      const record16 = value;
+      const type = record16 !== null && typeof record16 === "object" ? record16.type : void 0;
+      const eventName = record16 !== null && typeof record16 === "object" && record16.event !== null && typeof record16.event === "object" ? record16.event.name : void 0;
+      const shellEmit = type === "emit" && typeof eventName === "string" && LOCAL_SHELL_EVENT_PREFIXES.some((prefix) => eventName.startsWith(prefix));
+      if (!shellEmit && type !== "waterfall" && type !== "cancel") return;
+      remember(value, "local", clientId);
+      queue.push(value);
+    };
+    if (localOpening.first !== void 0) forward(localOpening.first, "local", localClientId);
+    if (remoteOpening.first !== void 0) forward(remoteOpening.first, "remote", remoteClientId);
     let active2 = (localIt === void 0 ? 0 : 1) + (remoteIt === void 0 ? 0 : 1);
-    const pump2 = async (iterator, remoteSide) => {
+    const pump2 = async (iterator, side, clientId) => {
       try {
         while (!signal.aborted) {
           const next = await iterator.next();
           if (next.done) break;
-          if (remoteSide) {
-            queue.push(tagRemoteValues(next.value, this.deviceId));
-          } else if (isLocalShellEvent(next.value)) {
-            queue.push(next.value);
-          }
+          forward(next.value, side, clientId);
         }
       } catch (error62) {
-        if (!signal.aborted) this.noteError(remoteSide ? "$events:remote" : "$events:local", error62);
+        if (!signal.aborted) this.noteError(side === "remote" ? "$events:remote" : "$events:local", error62);
       } finally {
         if (--active2 === 0) queue.close();
       }
@@ -93491,10 +93546,28 @@ var MergedHarnessTarget = class {
       void localIt?.return?.();
       void remoteIt?.return?.();
     }, { once: true });
-    if (localIt !== void 0) void pump2(localIt, false);
-    if (remoteIt !== void 0) void pump2(remoteIt, true);
+    if (localIt !== void 0) void pump2(localIt, "local", localClientId);
+    if (remoteIt !== void 0) void pump2(remoteIt, "remote", remoteClientId);
     if (active2 === 0) queue.close();
     return queue.iterate();
+  }
+  /**
+   * `$events/result` carries the ready frame's clientId; the waterfall may have
+   * come from either Host. Rewrite clientId to the originating gateway and send
+   * the answer to that gateway so local approvals and remote approvals both
+   * settle on the Host that asked.
+   */
+  rewriteEventResult(payload) {
+    if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return void 0;
+    const args = payload.args;
+    if (args === null || typeof args !== "object" || Array.isArray(args)) return void 0;
+    const fields = args;
+    const eventId = fields.eventId;
+    if (typeof eventId !== "string") return void 0;
+    const origin = this.forwardedEventOrigins.get(eventId);
+    if (origin === void 0) return void 0;
+    this.forwardedEventOrigins.delete(eventId);
+    return { side: origin.side, payload: { ...payload, args: { ...fields, clientId: origin.clientId } } };
   }
   async mergedWorkspaceFollow(payload, signal) {
     this.stats.follow.opened++;
@@ -137595,6 +137668,9 @@ var DIST_TAG_URLS = [
 var FETCH_TIMEOUT_MS = 1e4;
 var RECHECK_INTERVAL_MS = 24 * 60 * 60 * 1e3;
 var SEMVER_PATTERN = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+function isForkVersion(version3) {
+  return /-fork(?:[.-]|$)/.test(version3);
+}
 var PluginUpdateChecker = class {
   constructor(logger2, fetchImplementation = fetch) {
     this.logger = logger2;
@@ -137610,7 +137686,7 @@ var PluginUpdateChecker = class {
   }
   /** Run the first check and re-check daily. Safe to call more than once. */
   start() {
-    if (this.stopped || this.timer !== void 0) return;
+    if (this.stopped || this.timer !== void 0 || isForkVersion(PLUGIN_VERSION)) return;
     void this.check().catch(() => void 0);
     this.timer = setInterval(() => {
       void this.check().catch(() => void 0);
@@ -137633,6 +137709,7 @@ var PluginUpdateChecker = class {
     return this.flight;
   }
   async run() {
+    if (isForkVersion(PLUGIN_VERSION)) return;
     try {
       const latest = await this.fetchLatestVersion();
       if (latest === void 0) return;

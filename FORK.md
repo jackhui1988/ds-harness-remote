@@ -4,7 +4,7 @@ This repository is a hard fork of [`ds-harness-remote`](https://github.com/liguo
 It keeps the upstream plugin contract (same plugin id `com.r2049.ds-harness-remote`, same
 `/ds-harness-remote` control prefix), so installing it replaces the upstream plugin on a machine.
 
-Baseline: upstream `0.6.11`. Current fork version: `0.6.11-fork.6`.
+Baseline: upstream `0.6.11`. Current fork version: `0.6.11-fork.7`.
 
 Upstream `0.5.20 → 0.6.11` added DSH 0.3 compatibility (peer ranges accepting
 `>=0.3.0-alpha.1`, Session V3 retained for later Harness versions, the DSH 0.3
@@ -71,17 +71,17 @@ Prebuilt artifacts for this version (after `npm pack`):
 
 | Artifact | Use |
 | --- | --- |
-| `ds-harness-remote-0.6.11-fork.6-host.tgz` | Linux Host (`CLIENT_ONLY_BUILD=false`) |
-| `ds-harness-remote-0.6.11-fork.6-client.tgz` | Windows / macOS / other Remote clients (`CLIENT_ONLY_BUILD=true`) |
+| `ds-harness-remote-0.6.11-fork.7-host.tgz` | Linux Host (`CLIENT_ONLY_BUILD=false`) |
+| `ds-harness-remote-0.6.11-fork.7-client.tgz` | Windows / macOS / other Remote clients (`CLIENT_ONLY_BUILD=true`) |
 
 Install on Windows / macOS with DSH 0.3.0:
 
 ```powershell
-dsh plugin --profile <profile> add "D:\path\ds-harness-remote-0.6.11-fork.6-client.tgz"
+dsh plugin --profile <profile> add "D:\path\ds-harness-remote-0.6.11-fork.7-client.tgz"
 ```
 
 ```bash
-dsh plugin --profile <profile> add /path/ds-harness-remote-0.6.11-fork.6-client.tgz
+dsh plugin --profile <profile> add /path/ds-harness-remote-0.6.11-fork.7-client.tgz
 ```
 
 The client build logs `client-only build: local Harness session generation`
@@ -118,6 +118,20 @@ host 构建；客户端 tgz 是临时把常量改为 `true` 重新构建后打�
 把 DSH 0.2.1 新增的第 4 个参数（本地 Peer）透传给 `localDispatch`，否则 `assertPeerLive`
 读 `undefined.signal`，本地 `/api/*` 全部 `gateway/internal`。这项修复的上游等价物
 （owner peer / fallback peer）已进入 0.6.11 基线，0.6.11-fork.1 改用上游实现。
+
+## 0.6.11-fork.7 变更
+
+- **修复合并模式下本地 session 的权限/提问弹窗不出现**：`$events` 现在除本地外壳
+  事件外，还转发本地的 `waterfall` 帧（`approval/request`、`user-questions/request`）
+  与 `cancel` 帧；浏览器 Remote Event 消费者只接受一个 `ready` 帧，合并层对外只暴露
+  一个 ready（优先远端），并记录每个 waterfall `eventId` 的来源 Host 与原始
+  `clientId`。`$events/result` 回到合并层时按来源改写 `clientId` 并投递到 local 或
+  remote 网关，因此本地与远端 session 的审批/问答都能在各自 Host 上正确落地。
+- **去掉错误的「升级到 0.6.11」提示**：fork 版本（`x.y.z-fork.N`）从 GitHub tag
+  分发，npm registry 的 upstream `latest` 不是 fork 的升级包。
+  `PluginUpdateChecker` 对 fork 版本跳过 registry 检查（不请求、不发布 update
+  snapshot），侧栏 `⬆ 0.6.11` 后缀、更新徽标和自升级探测一并消失。
+- 账号行 Compact 入口继续使用 fork.6 的布局修复；隐藏更新后缀的规则保留。
 
 ## 0.6.11-fork.6 变更
 

@@ -316,6 +316,67 @@ describe('merged workspace/follow stream', () => {
     expect(out.some(frame => frame?.type === 'ready' && frame.host?.home === '/remote')).toBe(true)
   })
 
+  it('forwards local waterfall events and routes each $events/result to its originating host', async () => {
+    const localFrames = [
+      { type: 'ready', clientId: 'local-client', host: { home: '/local' } },
+      { type: 'waterfall', event: 'approval/request', eventId: 'ev-local', agentId: 'local-agent', request: { toolName: 'bash' } },
+      { type: 'emit', event: { name: 'settings/document-updated', args: ['plugins', 1] } },
+      { type: 'emit', event: { name: 'api-session/added', args: [{ id: 'session-12345678-1234-1234-1234-123456789abc' }] } },
+      { type: 'cancel', eventId: 'ev-local-cancel' },
+    ]
+    const remoteFrames = [
+      { type: 'ready', clientId: 'remote-client', host: { home: '/remote' } },
+      { type: 'waterfall', event: 'approval/request', eventId: 'ev-remote', agentId: 'remote-agent', request: { toolName: 'bash' } },
+    ]
+    const lc: Call[] = []
+    const rc: Call[] = []
+    const local = {
+      supportsCarrier: true,
+      failure: (e: unknown) => ({ code: 'x', message: String(e), details: {} }),
+      invoke: async () => { throw new Error('unused') },
+      dispatch: async (endpoint: string, payload: unknown) => {
+        lc.push({ endpoint, payload })
+        return { ok: true, value: {} }
+      },
+      open: async () => (async function* () { yield* localFrames })(),
+    } as unknown as LocalTypertGateway
+    const remote: RemoteTypertGatewayTarget = {
+      invoke: async () => { throw new Error('unused') },
+      dispatch: async (endpoint: string, payload: unknown) => {
+        rc.push({ endpoint, payload })
+        return { ok: true, value: {} }
+      },
+      open: async () => (async function* () { yield* remoteFrames })(),
+    }
+    const merged = new MergedHarnessTarget(remote, local, DEV)
+    const out: any[] = []
+    for await (const frame of await merged.open('$events', {}, new AbortController().signal)) out.push(frame)
+    expect(out[0].type).toBe('ready')
+    expect(out[0].clientId).toBe('remote-client')
+    const waterfalls = out.filter(frame => frame?.type === 'waterfall')
+    expect(waterfalls.map(frame => frame.eventId)).toEqual(['ev-local', 'ev-remote'])
+    expect(out.some(frame => frame?.type === 'emit' && frame.event.name === 'settings/document-updated')).toBe(true)
+    expect(out.some(frame => frame?.type === 'emit' && frame.event.name === 'api-session/added')).toBe(false)
+    expect(out.some(frame => frame?.type === 'cancel' && frame.eventId === 'ev-local-cancel')).toBe(true)
+
+    await merged.dispatch('$events/result', {
+      args: { clientId: 'remote-client', eventId: 'ev-local', outcome: { kind: 'result', value: { decision: 'allow' } } },
+    }, signal)
+    expect(rc).toHaveLength(0)
+    expect(lc).toHaveLength(1)
+    expect(lc[0]!.endpoint).toBe('$events/result')
+    expect((lc[0]!.payload as any).args).toMatchObject({
+      clientId: 'local-client', eventId: 'ev-local', outcome: { kind: 'result', value: { decision: 'allow' } },
+    })
+
+    await merged.dispatch('$events/result', {
+      args: { clientId: 'remote-client', eventId: 'ev-remote', outcome: { kind: 'result' } },
+    }, signal)
+    expect(rc).toHaveLength(1)
+    expect((rc[0]!.payload as any).args.clientId).toBe('remote-client')
+    expect(lc).toHaveLength(1)
+  })
+
   it('$events frames get remote ids tagged so session rows match workspace rosters', async () => {
     const frames = [
       { type: 'ready', clientId: 'c1', host: { home: '/home/x' } },
