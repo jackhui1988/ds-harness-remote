@@ -51,6 +51,8 @@ import { subprocessTerminalSpawner, type HostSubprocessLike } from './codex-work
 import { TypertGatewaySwitch } from './typert-gateway-switch.js'
 import { createPluginRouteDispatcher, type PluginRouteConnectionLike } from './plugin-route-dispatcher.js'
 import { installRemoteDiscoveryTools } from './remote-tools.js'
+import { createPeerToolExecutor, type ShellExecutorLike } from './peer-tools.js'
+import { installClientPeerTools } from './client-peer-tools.js'
 import { runHmrSafe, type HmrContextLike } from './hmr-safe-settings.js'
 import { PluginUpdateChecker } from './update-check.js'
 import { LocalPluginUpgrade, type PluginManagerUpdate } from './plugin-self-update.js'
@@ -443,6 +445,13 @@ async function activate(
         },
       }
     }
+    // Cross-device peer tools execute on this machine through its shell and
+    // local Harness session API. Off unless explicitly opted in on this machine.
+    const peerToolsEnabled = config.peerTools?.enabled === true
+    const peerToolExecutor = peerToolsEnabled ? createPeerToolExecutor({
+      getShell: () => (safeGetService(ctx, 'shell') ?? safeGetService(rootContext(ctx), 'shell')) as ShellExecutorLike | undefined,
+      getGateway: () => localTypertGateway,
+    }) : undefined
     if (requireRemoteEvents) await assertRemoteEventSource(localTypertGateway)
     // The Host `subprocess` service owns PTY allocation, containment, and process
     // termination for remote terminals. Profiles without it fall back to the plain
@@ -549,6 +558,7 @@ async function activate(
             return undefined
           }
         },
+        peerToolExecutor,
       )
 
       let nextClientRuntime: ClientModeRuntime | undefined
@@ -582,6 +592,7 @@ async function activate(
           () => ctx.get('directoryPicker') as DirectoryPickServiceLike | undefined,
           () => localHarnessVersion,
           () => fallbackPeer,
+          peerToolExecutor,
         )
         // Model sharing copies an image's bytes to the lending Host, because
         // attachment ids are handles into one machine's storage. Resolve the
@@ -818,7 +829,19 @@ async function activate(
       await logStore.flush()
     }
   }, 'ds-harness-remote lifecycle')
-  if (config.remoteTools?.enabled) installRemoteDiscoveryTools(ctx, () => closed || !clientActive ? undefined : clientRuntime)
+  if (config.remoteTools?.enabled) {
+    installRemoteDiscoveryTools(
+      ctx,
+      () => closed || !clientActive ? undefined : clientRuntime,
+      config.peerTools?.enabled === true
+        ? () => closed || !clientActive ? undefined : clientRuntime
+        : undefined,
+    )
+    // Host -> Client tools exist only in builds that can run as a Remote Host.
+    if (!CLIENT_ONLY_BUILD && config.peerTools?.enabled === true) {
+      installClientPeerTools(ctx, () => closed ? undefined : runtime)
+    }
+  }
 }
 
 function mountControlEffect(

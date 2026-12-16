@@ -59,6 +59,7 @@ import { BackendProbeCache } from './acp/backend-probe-cache.js'
 import { AcpWorkspaceStore } from './acp/workspace-store.js'
 import type { AcpPeerBridge, PublishAcpFrame } from './acp/peer-bridge.js'
 import { RpcError, workspaceFileFailure } from './safe-error.js'
+import { PeerToolChannel, PeerToolError, type PeerToolExecutor, type PeerToolOperation } from './peer-tools.js'
 import { CodexWorkspaceBridge, CodexWorkspaceState, type RemoteTerminalSpawner } from './codex-workspace-bridge.js'
 
 export interface HostConnectedClient {
@@ -88,6 +89,7 @@ const CODEX_STARTUP_GRACE_MS = 1_500
 export class HostPluginRuntime {
   readonly connections: ConnectionController
   private readonly terminalOwners = new Map<string, string>()
+  private readonly peerToolChannels = new Map<string, PeerToolChannel>()
   private readonly uploadBudget = new WorkspaceUploadBudget()
   private readonly loopbackHosts = new Set<LoopbackHost>()
   private terminalEnabled: boolean
@@ -142,6 +144,8 @@ export class HostPluginRuntime {
     // simply lends nothing instead of failing to start.
     private readonly modelShareFactory?: (deviceId: string) => ModelShareHost | undefined,
     readArchivedSessionIds?: ReadArchivedSessionIds,
+    /** Local shell/session executor for cross-device peer tools, when enabled. */
+    private readonly peerToolExecutor?: PeerToolExecutor,
   ) {
     this.terminalEnabled = config.terminal.enabled
     this.loopbackPorts = [...config.loopback.ports]
@@ -326,6 +330,21 @@ export class HostPluginRuntime {
         connectionId: context.connectionId, peerIdentityKey: context.peerIdentityKey,
         identity: () => this.currentIdentity(), mode: context.transportMode,
       }) : undefined
+      let peerTools: PeerToolChannel | undefined
+      if (this.peerToolExecutor !== undefined) {
+        peerTools = new PeerToolChannel({
+          deviceId: context.peerDeviceId,
+          connectionId: context.connectionId,
+          sendEvent: (event, data) => send(createEvent(event, data)),
+          executeLocal: this.peerToolExecutor,
+          onClosed: () => {
+            if (this.peerToolChannels.get(context.peerDeviceId) === peerTools) {
+              this.peerToolChannels.delete(context.peerDeviceId)
+            }
+          },
+        })
+        this.peerToolChannels.set(context.peerDeviceId, peerTools)
+      }
       return new RpcRouter(
         undefined,
         this.logger,
@@ -360,6 +379,7 @@ export class HostPluginRuntime {
         ),
         context.enableLargeSecureMessages,
         this.modelShareFactory?.(context.peerDeviceId),
+        peerTools,
       )
     }, this.logger)
     if (config.serverUrl !== undefined) {
@@ -521,6 +541,43 @@ export class HostPluginRuntime {
 
   async hasUsableStoredAuthorization(): Promise<boolean> {
     return this.serverApi?.hasUsableStoredAuthorization() ?? false
+  }
+
+  /** Connected Clients with their peer-tools readiness, for Host-side tools. */
+  listClientPeers(): Array<HostConnectedClient & { peerTools: boolean }> {
+    return this.listConnectedClients().map(client => ({
+      ...client,
+      peerTools: this.peerToolChannels.get(client.deviceId)?.capable === true,
+    }))
+  }
+
+  /** Host -> Client peer tool invocation used by the `client_*` tools. */
+  async callClientPeerTool(
+    clientId: string | undefined,
+    operation: PeerToolOperation,
+    args: unknown,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    const peers = this.connections.connectedPeers()
+    let deviceId = clientId
+    if (deviceId === undefined) {
+      const capable = peers.filter(peer => this.peerToolChannels.get(peer.deviceId)?.capable === true)
+      if (capable.length === 1) {
+        deviceId = capable[0]!.deviceId
+      } else if (capable.length === 0) {
+        throw new PeerToolError('CLIENT_PEER_TOOLS_UNAVAILABLE', 'No connected Client supports peer tools. Update the Client plugin and reconnect it.')
+      } else {
+        throw new PeerToolError('CLIENT_ID_REQUIRED', `Multiple Clients support peer tools (${capable.map(peer => peer.deviceId).join(', ')}); pass clientId.`)
+      }
+    }
+    if (!peers.some(peer => peer.deviceId === deviceId)) {
+      throw new PeerToolError('CLIENT_NOT_CONNECTED', 'The requested Client is not connected.')
+    }
+    const channel = this.peerToolChannels.get(deviceId)
+    if (channel === undefined || !channel.capable) {
+      throw new PeerToolError('CLIENT_PEER_TOOLS_UNAVAILABLE', 'The requested Client does not support peer tools yet. Update it and reconnect.')
+    }
+    return channel.requestClient(operation, args, signal)
   }
 
   private listConnectedClients(): HostConnectedClient[] {

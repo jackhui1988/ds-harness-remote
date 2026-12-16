@@ -1,6 +1,7 @@
 import { buildAgentRoutes } from './routes-agents.js'
 import { buildFeatureRoutes } from './routes-features.js'
 import { buildHarnessRoutes } from './routes-harness.js'
+import { buildPeerToolRoutes } from './routes-peer-tools.js'
 import { buildTransportRoutes } from './routes-transport.js'
 import type { NormalizedRpcRouterDeps, RouteEntries, RouteHandler } from './types.js'
 
@@ -21,5 +22,6 @@ export function buildRouteRegistry(deps: NormalizedRpcRouterDeps): Map<string, R
     ...buildHarnessRoutes(deps),
     ...buildAgentRoutes(deps),
     ...buildFeatureRoutes(deps),
+    ...buildPeerToolRoutes(deps),
   ])
 }

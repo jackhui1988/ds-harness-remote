@@ -946,6 +946,22 @@ catalog、Host 未注册 `api/bot`（404）、Host carrier 不可用（503）及
 Host 的 Bot/Agent 界面模式仅为页面本地偏好，不影响 `api/bot` 的注册；Host 需在连接的
 同一 DSH 实例/profile 中启用 `ds-bot`。
 
+### 16.5 peer.tools.*（跨设备工具）
+
+`remote.peer.tools.v1` 仅在两端都开启 `peerTools.enabled`（或 `DSH_REMOTE_PEER_TOOLS=true`）时可用。Host 只在自身 `peerTools` 启用时于 `harness.transport.describe` 宣告该 capability；Client 只有在看到该 capability 后才发送 `peer.tools.*` RPC 与 `peer.tools.hello`，Host 只有在收到 `peer.tools.hello` 后才向该连接发送 `peer.tool.request`。
+
+- `peer.tools.hello`：空参数；Client 宣告本连接支持跨设备工具。返回 `{ supported: true }`。
+- `peer.tools.call`：Client → Host。参数严格为 `{ operation, args }`，`operation` 仅允许 `run_command`、`spawn_subagent`、`list_workspaces`：
+  - `run_command` 的 `args` 为 `{ command, workdir?, timeoutMs? }`，`command` 1–16,384 字符，`workdir` ≤4,096 字符，`timeoutMs` 1,000–600,000 毫秒；Host 用本机 shell executor 的默认 sandbox 策略执行，不做交互审批，单流输出截断到 64,000 字符。
+  - `spawn_subagent` 的 `args` 为 `{ workspaceId, prompt }`，`prompt` ≤64 KiB；Host 经官方 `session/create` + `session/prompt` 新建独立会话并排队任务，返回 `{ workspaceId, sessionId, requestId, accepted: true }`；不是当前会话的子 agent。
+  - `list_workspaces` 的空参数返回 `{ workspaces: [{ workspaceId, path, title }] }`，来自官方 `workspace/follow` baseline，最多 512 项。
+  参数按严格 schema 校验；未知 operation、多余字段或非法值返回 `INVALID_MESSAGE`。实现错误只用安全错误码/说明返回，不转发原始异常文本。
+- `peer.tool.request`（Host → Client event）：data 严格为 `{ requestId, operation, args }`，operation/args 约束同上。Client 最多同时执行 16 个；重复 `requestId` 或超限以 `peer.tools.result` 失败回执回复。Client 必须以同一个已认证连接返回 `peer.tools.result`：`{ requestId, ok, result?, error? }`，`error` 仅含 `code` 与 `message`。
+- `peer.tools.result`（Client → Host）：只由对应连接匹配 `requestId`；未知、重复或已关闭的 `requestId` 忽略并返回 `{ accepted: false }`，不得影响其他连接。Host 在调用方中止或超时时发送 `peer.tool.cancel`（data `{ requestId }`，Client 中止对应本地操作），并在连接关闭时使全部在途请求失败。
+- `peer.tool.cancel`（Host → Client event）：只取消同一连接上匹配的 `requestId`。
+
+Host 侧单连接最多 32 个在途 Host → Client 请求，请求总超时 660 秒；连接替换、断开或关闭时不得重放。命令与任务都属于有副作用的调用，调用方结果未知时不得自动重试。Client 的 `remote_run_command` / `remote_spawn_subagent` 与 Host 的 `client_run_command` / `client_spawn_subagent` 工具只是这些固定 operation 的模型侧入口，不提供任意服务反射或任意 Harness RPC 透传。
+
 ## 17. Capability
 
 以下示例节选 Noise 认证后 `harness.transport.describe` 的能力项。`transport.relay` 等传输能力在 §10.3 的 Control 握手中协商。
@@ -1944,7 +1960,7 @@ Web 在选择、拖拽或粘贴文件后开始上传，每个输入栏最多保�
 冻结 Android 原型事件（`session.created`、`session.updated`、`message.created`、
 `message.delta`、`tool.started`、`tool.updated`、`tool.finished`、
 `permission.requested`、`permission.resolved`、`agent.status`、`connection.stats`）
-已退出协议，Host 不得发送，Client 不得依赖。历史类型概览见 §18。可选的 Attention Inbox 和传输升级分别使用 `attention.follow.event` 和 `remote.transport.upgrade.ice`。
+已退出协议，Host 不得发送，Client 不得依赖。历史类型概览见 §18。可选的 Attention Inbox 和传输升级分别使用 `attention.follow.event` 和 `remote.transport.upgrade.ice`。启用 `remote.peer.tools.v1` 后，Host 才可发送 `peer.tool.request` / `peer.tool.cancel`（§16.5），Client 不得在未宣告该 capability 的连接上处理或发送对应 RPC。
 
 Event envelope：
 

@@ -342,6 +342,9 @@ export const rpcMethods = [
   'acp.session.cancel',
   'acp.session.set_mode',
   'plugin.route.call',
+  'peer.tools.hello',
+  'peer.tools.result',
+  'peer.tools.call',
 ] as const
 
 export const remoteEvents = [
@@ -359,6 +362,8 @@ export const remoteEvents = [
   'acp.session.closed',
   'remote.transport.upgrade.ice',
   'attention.follow.event',
+  'peer.tool.request',
+  'peer.tool.cancel',
 ] as const
 
 export const errorCodes = [

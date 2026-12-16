@@ -24,6 +24,12 @@ describe('plugin config', () => {
     expect(resolveConfig({ remoteTools: { enabled: false } }, {}).remoteTools?.enabled).toBe(false)
   })
 
+  it('keeps cross-device peer tools off unless explicitly enabled on this machine', () => {
+    expect(resolveConfig({}, {}).peerTools?.enabled).toBe(false)
+    expect(resolveConfig({ peerTools: { enabled: true } }, {}).peerTools?.enabled).toBe(true)
+    expect(resolveConfig({}, { DSH_REMOTE_PEER_TOOLS: 'true' }).peerTools?.enabled).toBe(true)
+  })
+
   it('allows the default-on Codex domain to be disabled and rejects obsolete workspace filters', () => {
     expect(resolveConfig({ codex: { enabled: false } }, {})).toMatchObject({
       codex: { enabled: false, binary: 'codex' },

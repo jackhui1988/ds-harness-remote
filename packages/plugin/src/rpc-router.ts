@@ -39,6 +39,8 @@ export class RpcRouter {
     this.deps.sessionTransfer?.close()
     // Buffered borrower streams die with the connection.
     this.deps.modelShare?.closeAll()
+    // In-flight Host -> Client peer tool requests fail with the connection.
+    this.deps.peerTools?.closeAll()
     await Promise.all([
       this.deps.harnessRemote?.closeAll(),
       this.deps.codex?.closeAll(),

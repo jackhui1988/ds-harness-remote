@@ -4,7 +4,7 @@ This repository is a hard fork of [`ds-harness-remote`](https://github.com/liguo
 It keeps the upstream plugin contract (same plugin id `com.r2049.ds-harness-remote`, same
 `/ds-harness-remote` control prefix), so installing it replaces the upstream plugin on a machine.
 
-Baseline: upstream `0.6.11`. Current fork version: `0.6.11-fork.2`.
+Baseline: upstream `0.6.11`. Current fork version: `0.6.11-fork.3`.
 
 Upstream `0.5.20 → 0.6.11` added DSH 0.3 compatibility (peer ranges accepting
 `>=0.3.0-alpha.1`, Session V3 retained for later Harness versions, the DSH 0.3
@@ -36,6 +36,7 @@ manually inserted keys can be dropped. These therefore also read environment var
 | `DSH_REMOTE_AUTOCONNECT=true` | reconnect to the remote Host on startup |
 | `DSH_REMOTE_AUTOCONNECT_TARGET=<deviceId>` | pin which Host to auto-connect to |
 | `DSH_REMOTE_DEFAULT_WORKSPACE=<title or path>` | workspace to land in after auto-connect |
+| `DSH_REMOTE_PEER_TOOLS=true` | opt in to cross-device peer tools (`peerTools.enabled`, off by default) |
 
 ## Diagnostics (headless)
 
@@ -70,17 +71,17 @@ Prebuilt artifacts for this version (after `npm pack`):
 
 | Artifact | Use |
 | --- | --- |
-| `ds-harness-remote-0.6.11-fork.2-host.tgz` | Linux Host (`CLIENT_ONLY_BUILD=false`) |
-| `ds-harness-remote-0.6.11-fork.2-client.tgz` | Windows / macOS / other Remote clients (`CLIENT_ONLY_BUILD=true`) |
+| `ds-harness-remote-0.6.11-fork.3-host.tgz` | Linux Host (`CLIENT_ONLY_BUILD=false`) |
+| `ds-harness-remote-0.6.11-fork.3-client.tgz` | Windows / macOS / other Remote clients (`CLIENT_ONLY_BUILD=true`) |
 
 Install on Windows / macOS with DSH 0.3.0:
 
 ```powershell
-dsh plugin --profile <profile> add "D:\path\ds-harness-remote-0.6.11-fork.2-client.tgz"
+dsh plugin --profile <profile> add "D:\path\ds-harness-remote-0.6.11-fork.3-client.tgz"
 ```
 
 ```bash
-dsh plugin --profile <profile> add /path/ds-harness-remote-0.6.11-fork.2-client.tgz
+dsh plugin --profile <profile> add /path/ds-harness-remote-0.6.11-fork.3-client.tgz
 ```
 
 The client build logs `client-only build: local Harness session generation`
@@ -117,6 +118,28 @@ host 构建；客户端 tgz 是临时把常量改为 `true` 重新构建后打�
 把 DSH 0.2.1 新增的第 4 个参数（本地 Peer）透传给 `localDispatch`，否则 `assertPeerLive`
 读 `undefined.signal`，本地 `/api/*` 全部 `gateway/internal`。这项修复的上游等价物
 （owner peer / fallback peer）已进入 0.6.11 基线，0.6.11-fork.1 改用上游实现。
+
+## 0.6.11-fork.3 变更
+
+- **跨设备工具（默认关闭，两端都要开启）**：新增配置 `peerTools.enabled`（或环境变量
+  `DSH_REMOTE_PEER_TOOLS=true`），并在 `harness.transport.describe` 宣告
+  `remote.peer.tools.v1` capability（`capability` 只在启用时出现）。
+  - Client -> Host（`remote_*` 工具套件，启用后随既有 14 个工具一起在 @Host 提及/发现后注入）：
+    `remote_run_command` 在 Remote Host 上执行 shell 命令；`remote_spawn_subagent`
+    在 Host 的指定 workspace 新建独立 Harness 会话并排队任务，返回 `sessionId`。
+  - Host -> Client（Host 进程内的工具，启用后对 Host 侧 Agent 可见）：
+    `client_list_connected`、`client_list_workspaces`、`client_run_command`、
+    `client_spawn_subagent`。
+  - 传输：Client -> Host 走认证 RPC `peer.tools.call`；Host -> Client 走
+    `peer.tool.request` / `peer.tool.cancel` 事件 + Client 回传的 `peer.tools.result`
+    RPC；Client 连接后以 `peer.tools.hello` 宣告，Host 只在收到宣告后才发送客户端请求。
+  - 边界：命令用目标机 `ctx.shell` 的默认 sandbox 策略（无目标端交互审批），输出每流截断
+    64,000 字符；参数严格校验，`timeoutMs` 1,000–600,000；Host 侧最多 32 个在途请求、
+    Client 侧最多 16 个并发，单请求超时 660s；连接断开/替换时在途请求 fail-closed，
+    不自动重放。`spawn_subagent` 不是当前会话的子 agent，只是目标机上的新独立会话。
+- 注意：`peerTools.enabled` / `remoteTools.enabled` 在插件启动时读取，改配置后重启 DSH 生效。
+- 协议与工具文档同步更新：`docs/protocol.md` §16.5 / §20、`docs/remote-tools.md`、
+  `docs/design/plugin/functional-design.md`。
 
 ## 0.6.11-fork.2 变更
 

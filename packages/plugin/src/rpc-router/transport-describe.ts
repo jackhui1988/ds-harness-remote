@@ -20,6 +20,7 @@ import {
 } from '@ds-harness-remote/protocol'
 import { z } from 'zod'
 import { MODEL_SHARE_CAPABILITY } from '../model-share/protocol.js'
+import { PEER_TOOL_CAPABILITY } from '../peer-tools.js'
 import { TRANSPORT_UPGRADE_CAPABILITY } from '../transport-upgrade.js'
 import type { NormalizedRpcRouterDeps } from './types.js'
 
@@ -79,6 +80,8 @@ function collectPeerFeatureCapabilities(deps: NormalizedRpcRouterDeps): string[]
   if (deps.attention !== undefined) extras.push(ATTENTION_INBOX_CAPABILITY)
   // Clients gate the whole feature on this flag. Only advertise lending when this Host can serve it.
   if (deps.modelShare !== undefined) extras.push(MODEL_SHARE_CAPABILITY)
+  // Both peers must opt in before either side sends peer.tools.* RPC/events.
+  if (deps.peerTools !== undefined) extras.push(PEER_TOOL_CAPABILITY)
   return extras
 }
 

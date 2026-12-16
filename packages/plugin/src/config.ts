@@ -22,6 +22,12 @@ export interface Config {
   deviceName?: string
   terminal?: { enabled?: boolean }
   remoteTools?: { enabled?: boolean }
+  /**
+   * Opt-in cross-device peer tools. Only when enabled on BOTH machines may a
+   * Host agent run commands / start sessions on a connected Client and a Client
+   * agent do the same on the Host. Off by default.
+   */
+  peerTools?: { enabled?: boolean }
   /** Where the Desktop client shows the Remote entry: beside Settings or in the account row. */
   sidebar?: { entry?: SidebarEntryStyle }
   hostControl?: { enabled?: boolean }
@@ -116,6 +122,7 @@ export interface ResolvedConfig {
   }
   terminal: { enabled: boolean }
   remoteTools?: { enabled: boolean }
+  peerTools?: { enabled: boolean }
   sidebar: { entry: SidebarEntryStyle }
   hostControl?: { enabled: boolean }
   loopback: { ports: number[] }
@@ -153,6 +160,7 @@ export const entryConfigSchema: s<Config> = s.object({
   deviceName: s.string(),
   terminal: s.object({ enabled: s.boolean() }),
   remoteTools: s.object({ enabled: s.boolean() }),
+  peerTools: s.object({ enabled: s.boolean() }),
   sidebar: s.object({ entry: s.union(['standard', 'compact'] as const) }),
   hostControl: s.object({ enabled: s.boolean() }),
   loopback: s.object({ ports: s.array(s.number()) }),
@@ -218,6 +226,7 @@ const configSchema = z.object({
   deviceName: z.string().trim().min(1).max(80).optional(),
   terminal: z.object({ enabled: z.boolean().optional() }).strict().optional(),
   remoteTools: z.object({ enabled: z.boolean().optional() }).strict().optional(),
+  peerTools: z.object({ enabled: z.boolean().optional() }).strict().optional(),
   sidebar: z.object({ entry: z.enum(['standard', 'compact']).optional() }).strict().optional(),
   hostControl: z.object({ enabled: z.boolean().optional() }).strict().optional(),
   loopback: z.object({ ports: z.array(z.number().int().min(1024).max(65535)).max(16).optional() }).strict().optional(),
@@ -275,6 +284,7 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
     hostControl: { enabled: parsed.hostControl?.enabled ?? true },
     terminal: { enabled: parsed.terminal?.enabled ?? (env.DSH_REMOTE_TERMINAL_ENABLED === undefined || env.DSH_REMOTE_TERMINAL_ENABLED === 'true') },
     remoteTools: { enabled: parsed.remoteTools?.enabled ?? true },
+    peerTools: { enabled: parsed.peerTools?.enabled ?? env.DSH_REMOTE_PEER_TOOLS === 'true' },
     sidebar: { entry: parsed.sidebar?.entry ?? DEFAULT_SIDEBAR_ENTRY },
     loopback: { ports: [...new Set(parsed.loopback?.ports ?? [])] },
     forceRelay: parsed.forceRelay ?? false,

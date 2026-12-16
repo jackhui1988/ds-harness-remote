@@ -3,6 +3,7 @@ import { RemoteClientCore, remoteWorkspaceTypeAvailable } from '@ds-harness-remo
 import { MAX_REMOTE_CAPABILITY_ENTRIES, parseRemoteWorkspaceTypes } from '@ds-harness-remote/protocol'
 import type { RemoteHostFeatures } from './client-runtime-contract.js'
 import { ClientModeError, isRecord } from './client-runtime-contract.js'
+import { PEER_TOOL_CAPABILITY } from './peer-tools.js'
 
 /** Empty profile before authenticated capability discovery. */
 export function remoteHostFeatures(clientVersion?: string): RemoteHostFeatures {
@@ -86,6 +87,7 @@ export async function probeRemoteHostFeatures(
     ...(workspaceTypes === undefined ? {} : { workspaceTypes: workspaceTypes.map(item =>
       item.available && !capabilities.has(item.capability) ? { ...item, available: false } : item) }),
     pluginRoute: capabilities.has('plugin.route.v1'),
+    ...(capabilities.has(PEER_TOOL_CAPABILITY) ? { peerTools: true } : {}),
   }
 }
 

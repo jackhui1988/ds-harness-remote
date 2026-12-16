@@ -45,6 +45,8 @@ export interface RemoteHostFeatures {
   acpHistoryPage?: boolean
   workspaceTypes?: readonly RemoteWorkspaceTypeDescription[]
   pluginRoute: boolean
+  /** Peer tools: bidirectional Host/Client command and session spawning. */
+  peerTools?: boolean
 }
 
 export interface CodexLoopbackStream {

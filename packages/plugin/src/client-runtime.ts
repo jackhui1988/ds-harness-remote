@@ -60,6 +60,16 @@ import {
 } from './session-history-cache.js'
 import { safeErrorCode } from './safe-error.js'
 import { RemoteSessionTools, type SessionToolOperation } from './remote-session-tools.js'
+import {
+  PEER_TOOL_CANCEL_EVENT,
+  PEER_TOOL_REQUEST_EVENT,
+  PEER_TOOL_REQUEST_TIMEOUT_MS,
+  PeerToolError,
+  peerToolCancelSchema,
+  peerToolRequestSchema,
+  type PeerToolExecutor,
+  type PeerToolOperation,
+} from './peer-tools.js'
 import type { AccountVerification, OAuthProvider } from './server-api.js'
 import { ClientServerApi } from './server-api.js'
 import type { TypertGatewayLike } from './typert-gateway-contract.js'
@@ -395,11 +405,85 @@ export class ClientModeRuntime {
     }
   }
   private readonly sessionTools = new RemoteSessionTools((hostId, signal, query) => this.withToolRemote(hostId, signal, query))
+  private readonly peerToolClientsAttached = new WeakSet<object>()
 
   runSessionTool(operation: SessionToolOperation, args: unknown, signal: AbortSignal): Promise<unknown> {
     this.assertHostAuthorizationForDeviceDiscovery()
     if (this.closed) throw new ClientModeError('CANCELLED', 'The Remote runtime is closed.')
     return this.sessionTools.run(operation, args, signal)
+  }
+
+  /** Client -> Host peer tool invocation over the authenticated RPC channel. */
+  runHostPeerTool(hostId: string, operation: PeerToolOperation, args: unknown, signal: AbortSignal): Promise<unknown> {
+    this.assertHostAuthorizationForDeviceDiscovery()
+    if (this.closed) throw new ClientModeError('CANCELLED', 'The Remote runtime is closed.')
+    return this.withToolRemote(hostId, signal, async (remote, active) => {
+      if (remote.features.peerTools !== true) {
+        throw new ClientModeError('FEATURE_NOT_SUPPORTED', 'The Remote Host does not support peer tools. Update the plugin on both machines.')
+      }
+      return remote.client.rpc('peer.tools.call', { operation, args }, active, { timeoutMs: PEER_TOOL_REQUEST_TIMEOUT_MS })
+    })
+  }
+
+  /** Attach the Host -> Client request handler to one authenticated carrier. */
+  private attachPeerToolClient(client: RemoteClientCore): void {
+    if (this.peerToolExecutor === undefined || this.peerToolClientsAttached.has(client)) return
+    this.peerToolClientsAttached.add(client)
+    const running = new Map<string, AbortController>()
+    client.onEvent(event => {
+      if (event.event === PEER_TOOL_REQUEST_EVENT) {
+        void this.handleHostPeerToolRequest(client, event.data, running)
+      } else if (event.event === PEER_TOOL_CANCEL_EVENT) {
+        const parsed = peerToolCancelSchema.safeParse(event.data)
+        if (parsed.success) {
+          running.get(parsed.data.requestId)?.abort(new PeerToolError('PEER_TOOL_CANCELLED', 'The Host cancelled the operation.'))
+        }
+      }
+    })
+    // Announce only after the Host advertised the capability in transport.describe.
+    void client.rpc('peer.tools.hello', {}, undefined, { timeoutMs: 10_000 }).catch(() => undefined)
+  }
+
+  private async handleHostPeerToolRequest(
+    client: RemoteClientCore,
+    raw: unknown,
+    running: Map<string, AbortController>,
+  ): Promise<void> {
+    const parsed = peerToolRequestSchema.safeParse(raw)
+    if (!parsed.success) return
+    const { requestId, operation, args } = parsed.data
+    const failResult = async (code: string, message: string): Promise<void> => {
+      await this.sendHostPeerToolResult(client, { requestId, ok: false, error: { code, message } })
+    }
+    if (running.has(requestId)) return failResult('PEER_TOOL_DUPLICATE', 'This peer request id is already running.')
+    if (running.size >= 16) return failResult('PEER_TOOL_BUSY', 'This Client is already running too many peer operations.')
+    const controller = new AbortController()
+    running.set(requestId, controller)
+    let payload: Record<string, unknown>
+    try {
+      if (this.peerToolExecutor === undefined) {
+        throw new PeerToolError('PEER_TOOLS_UNAVAILABLE', 'Peer tools are not enabled on this Client.')
+      }
+      const result = await this.peerToolExecutor.execute(
+        operation,
+        args,
+        AbortSignal.any([controller.signal, AbortSignal.timeout(PEER_TOOL_REQUEST_TIMEOUT_MS)]),
+      )
+      payload = { requestId, ok: true, result }
+    } catch (error) {
+      payload = error instanceof PeerToolError
+        ? { requestId, ok: false, error: { code: error.code, message: error.message } }
+        : { requestId, ok: false, error: { code: 'PEER_TOOL_FAILED', message: 'The operation failed on this Client.' } }
+    } finally {
+      running.delete(requestId)
+    }
+    await this.sendHostPeerToolResult(client, payload)
+  }
+
+  private async sendHostPeerToolResult(client: RemoteClientCore, payload: Record<string, unknown>): Promise<void> {
+    try {
+      await client.rpc('peer.tools.result', payload, undefined, { timeoutMs: 30_000 })
+    } catch { /* the carrier may have closed while the operation ran */ }
   }
 
   /**
@@ -667,6 +751,8 @@ export class ClientModeRuntime {
     private readonly localHarnessVersionProvider?: () => string | undefined,
     /** Owner Peer factory for local carrier calls (the merged view's local half). */
     private readonly fallbackPeerProvider?: () => unknown,
+    /** Local executor for Host -> Client peer tool requests. */
+    private readonly peerToolExecutor?: PeerToolExecutor,
   ) {
     const owner = this
     this.reconnect = new ClientReconnect(config.reconnect)
@@ -685,6 +771,9 @@ export class ClientModeRuntime {
         owner.beforeGatewayConnect(gatewayBaseUrl, targetDeviceId, signal, options),
       onGatewayParallelConnections: (gatewayBaseUrl, supported) =>
         owner.onGatewayParallelConnections(gatewayBaseUrl, supported),
+      onRemoteReady: (client, features) => {
+        if (features.peerTools === true) owner.attachPeerToolClient(client)
+      },
       bindDialProgress: (targetDeviceId, signal, attach, initialRunId) =>
         owner.bindDialProgress(targetDeviceId, signal, attach, initialRunId),
     })

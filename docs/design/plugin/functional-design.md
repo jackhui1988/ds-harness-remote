@@ -27,6 +27,7 @@
 | `client-runtime.ts` / `client.ts` | 加密 capability、工作区类型、选择与内存 carrier |
 | `workspace-bridge.ts` / `codex-workspace-bridge.ts` | 有界只读文件和按会话隔离的 CodeX 工具 scope |
 | `terminal-policy.ts` | Host 开关、设备归属、连接输入权 |
+| `peer-tools.ts` / `client-peer-tools.ts` | 可选跨设备工具：能力协商、有界命令执行与目标端独立会话创建 |
 | `remote-terminal-controller.ts` / `remote-terminal-provider.ts` | CodeX / ACP 终端 owner、shell 探测、PTY、有界屏幕与订阅、retain/idle 和并发清理 |
 | `loopback-host.ts` / `loopback-preview.ts` | Host 白名单请求与 Client 本机独立预览 origin |
 | `codex/` | App Server、authority、allowlist、虚拟 carrier、审批 |
@@ -60,6 +61,7 @@ Plugin 仅负责认证、方法过滤、RPC 关联、流生命周期和传输，
   5. Remote Tools `remote_download_file` 写本机独立 `Downloads/dsh-remote-*`（≤50 MiB），操作仅内存去重，`unknown` 禁重发。
   6. `session.transfer.import.v1` 仅向目标 Harness 新建已验证会话并归入现有工作区，经其会话准备与持久化服务执行。
   7. `plugin/git-worktree/worktree` 只接受已注册的主 Git 仓库根目录，并只返回源仓库 `.dsh/gitworktree` 下的工作树目录。
+- `remote.peer.tools.v1` 默认关闭，只有两端都显式开启 `peerTools.enabled`（或 `DSH_REMOTE_PEER_TOOLS=true`）才在 `harness.transport.describe` 宣告。Client → Host 用固定 `peer.tools.hello|call|result`，Host → Client 用 `peer.tool.request|cancel` 事件加 `peer.tools.result` 回执；参数严格 schema、并发/超时/输出上限固定，连接断开即 fail-closed，不自动重放。目标端命令使用本机 shell executor 的默认 sandbox 策略且无交互审批；`spawn_subagent` 仅经官方 `session/create` + `session/prompt` 新建独立会话，不反射任意服务。
 - `remote.history.compact.v1` 按连接配置且不改源记录（`compact-bot-round.ts` 保 `replies` 并标 `truncated: true`，128 Ki 字符预算）。
 - `/compact` 走 `packages/plugin/src/remote-compaction-operations.ts`：`(deviceId, sessionId, requestId)` 幂等、同会话单活 `AGENT_BUSY`、全局 ≤32 `RATE_LIMITED`、30m 预算；取消/超时查 `session/events` 确认，`succeeded` 优先，`unconfirmed` 禁 Client 重提。
 

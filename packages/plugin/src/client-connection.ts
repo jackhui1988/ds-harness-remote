@@ -7,6 +7,7 @@ import { probeRemoteHostFeatures } from './client-capabilities.js'
 import type {
   ConnectedRemote,
   ConnectionProgressState,
+  RemoteHostFeatures,
   TransportAttempt,
 } from './client-runtime-contract.js'
 import {
@@ -39,6 +40,8 @@ export interface ClientConnectionContext {
   readonly rtcFactoryProvider: (options?: WeriftFactoryOptions) => Promise<RtcPeerConnectionFactory | undefined>
   readonly logger: SafeLogger
   readonly identities: IdentityStore
+  /** Called once per established Remote carrier after capability discovery. */
+  readonly onRemoteReady?: (client: RemoteClientCore, features: RemoteHostFeatures) => void
   readonly beforeGatewayConnect?: (
     gatewayBaseUrl: string,
     targetDeviceId: string,
@@ -229,6 +232,7 @@ export class ClientConnection {
       }
       const features = await probeRemoteHostFeatures(connectedClient, serverDevice.clientVersion)
       signal?.throwIfAborted()
+      this.context.onRemoteReady?.(connectedClient, features)
       if (closed) throw closeError ?? new ClientModeError('TRANSPORT_CLOSED', 'The Remote connection closed during discovery.', true)
       connectSucceeded = true
       return {
